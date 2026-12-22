@@ -1,0 +1,117 @@
+{
+  "map_id": "100000000",
+  "prefix": "",
+  "box_w": 210,
+  "box_h": 94,
+  "ref_w": 495,
+  "ref_h": 94,
+  "canvas_panel_w": 436.92,
+  "canvas_panel_h": 94.48,
+  "origin_panel": [
+    58.08,
+    0.0
+  ],
+  "segments": [
+    {
+      "dir": "20261218_162744",
+      "frames": 3881,
+      "placed": 1940,
+      "missed": 0,
+      "last_panel": [
+        60.0,
+        0.0
+      ]
+    },
+    {
+      "dir": "20261218_163734",
+      "frames": 1253,
+      "placed": 626,
+      "missed": 0,
+      "last_panel": [
+        144.0,
+        0.0
+      ]
+    },
+    {
+      "dir": "20261218_164207",
+      "frames": 1825,
+      "placed": 912,
+      "missed": 0,
+      "last_panel": [
+        285.0,
+        0.0
+      ]
+    },
+    {
+      "dir": "20261218_164647",
+      "frames": 1795,
+      "placed": 897,
+      "missed": 0,
+      "last_panel": [
+        285.0,
+        0.0
+      ]
+    },
+    {
+      "dir": "20261218_165248",
+      "frames": 1650,
+      "placed": 824,
+      "missed": 0,
+      "last_panel": [
+        285.0,
+        0.0
+      ]
+    },
+    {
+      "dir": "20261218_165710",
+      "frames": 49,
+      "placed": 24,
+      "missed": 0,
+      "last_panel": [
+        285.0,
+        0.0
+      ]
+    },
+    {
+      "dir": "20261218_170815",
+      "frames": 77,
+      "placed": 36,
+      "missed": 1,
+      "last_panel": [
+        285.0,
+        0.0
+      ]
+    },
+    {
+      "dir": "20261218_185646",
+      "frames": 2047,
+      "placed": 1023,
+      "missed": 2,
+      "last_panel": [
+        242.0,
+        0.0
+      ]
+    },
+    {
+      "dir": "20261218_200932",
+      "frames": 16488,
+      "placed": 8229,
+      "missed": 7495,
+      "last_panel": [
+        60.0,
+        9.0
+      ]
+    },
+    {
+      "dir": "20261218_211141",
+      "frames": 3944,
+      "placed": 1968,
+      "missed": 210,
+      "last_panel": [
+        58.0,
+        0.0
+      ]
+    }
+  ],
+  "note": "窗口左上角在参考图中的坐标=(loc_x, loc_y)，canvas 面板坐标=loc - origin_panel；纵向不卷轴的地图 loc_y 恒 0"
+}

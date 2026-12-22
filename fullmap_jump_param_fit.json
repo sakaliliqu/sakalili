@@ -1,0 +1,41 @@
+{
+  "csv": "e:\\w11\\自动\\2026-11-16\\yolo-screen-detector\\outputs\\fullmap_jump_param.csv",
+  "trials": 11,
+  "modes": {
+    "air_dir": 3,
+    "push_dir": 3,
+    "run_dir": 3,
+    "vertical": 2
+  },
+  "current": {
+    "VY0": 555.0,
+    "G": 2000.0,
+    "A_PUSH": 1800.0,
+    "V_MAX": 125.0
+  },
+  "vertical": {
+    "rms_px": 7.718794209429516,
+    "lag_s": 0.17,
+    "vy0": 489.6848194113879,
+    "G": 1744.8938733315215,
+    "t_apex_s": 0.2806387407828041,
+    "H_max_px": 68.71226555003337,
+    "n": 114,
+    "peak_med_px": 80.0
+  },
+  "push_dir": {
+    "rms_px": 10.118751944430814,
+    "lag_s": 0.15,
+    "t_acc_s": 0.025,
+    "v_max": 92.18969148383826,
+    "a_push": 3687.5876593535304,
+    "n": 28
+  },
+  "run_dir": {
+    "ground_px_s": 122.49999997504395,
+    "air_px_s": 119.835580899917
+  },
+  "air_dir": {
+    "post_press_speed_px_s": 2.35084356258609
+  }
+}

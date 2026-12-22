@@ -1,0 +1,27 @@
+{
+  "map_id": "104030001",
+  "prefix": "",
+  "box_w": 161,
+  "box_h": 76,
+  "ref_w": 161,
+  "ref_h": 76,
+  "canvas_panel_w": 161.79,
+  "canvas_panel_h": 76.02,
+  "origin_panel": [
+    -0.79,
+    0.0
+  ],
+  "segments": [
+    {
+      "dir": "20261219_102840",
+      "frames": 57,
+      "placed": 26,
+      "missed": 1,
+      "last_panel": [
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "note": "窗口左上角在参考图中的坐标=(loc_x, loc_y)，canvas 面板坐标=loc - origin_panel；纵向不卷轴的地图 loc_y 恒 0"
+}

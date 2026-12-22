@@ -1,0 +1,145 @@
+{
+  "attack_key": "a",
+  "realme_id": "Namiy",
+  "realme_facing_l": "left",
+  "realme_facing_m": "middle",
+  "realme_facing_r": "right",
+  "realme_hat_enabled": true,
+  "realme_hat_hsv": [
+    174,
+    172,
+    52
+  ],
+  "attack_mode": "single",
+  "group_attack_key": "z",
+  "jump_key": "c",
+  "teleport_key": "g",
+  "input_backend": "serial",
+  "serial_port": "COM4",
+  "grind_mode": "multi_layer",
+  "tolerance_px": 70,
+  "patrol_range_w_px": 1200,
+  "patrol_range_h_px": 250,
+  "patrol_teleport_enabled": false,
+  "patrol_teleport_dist_px": 150,
+  "patrol_teleport_order": "dir_then_key",
+  "platform_center": {
+    "x": 68.0,
+    "y": 52.83,
+    "nx": 0.5,
+    "ny": 0.69518,
+    "zone_w": 136,
+    "zone_h": 76
+  },
+  "rest_enabled": false,
+  "rest_point": {
+    "x": 113.17,
+    "y": 90.5,
+    "nx": 0.78046,
+    "ny": 0.71825,
+    "zone_w": 145,
+    "zone_h": 126
+  },
+  "rest_grind_s": 296,
+  "rest_rest_s": 60,
+  "rest_radius_px": 6.0,
+  "rest_jump_start_px": 10.0,
+  "rope_line": {
+    "p1": [
+      76.71241830065358,
+      19.5
+    ],
+    "p2": [
+      76.71241830065358,
+      29.470588235294144
+    ],
+    "zone_w": 194,
+    "zone_h": 74
+  },
+  "rope_lines": [
+    {
+      "p1": [
+        76.71241830065358,
+        19.5
+      ],
+      "p2": [
+        76.71241830065358,
+        29.470588235294144
+      ],
+      "zone_w": 194,
+      "zone_h": 74
+    },
+    {
+      "p1": [
+        86.8138888888889,
+        34.25
+      ],
+      "p2": [
+        86.8138888888889,
+        43.5
+      ],
+      "zone_w": 194,
+      "zone_h": 74
+    },
+    {
+      "p1": [
+        59.74736842105264,
+        43.42105263157896
+      ],
+      "p2": [
+        59.74736842105264,
+        34.5
+      ],
+      "zone_w": 194,
+      "zone_h": 74
+    }
+  ],
+  "teleport_points": [],
+  "drop_points": [
+    {
+      "x": 64.0,
+      "y": 19.833333333333332,
+      "zone_w": 194,
+      "zone_h": 74
+    },
+    {
+      "x": 74.0,
+      "y": 34.833333333333336,
+      "zone_w": 194,
+      "zone_h": 74
+    }
+  ],
+  "safe_zones": [],
+  "attack_range": {
+    "up": 15,
+    "down": 15,
+    "left": 50,
+    "right": 50
+  },
+  "timed_keys": [
+    {
+      "enabled": true,
+      "key": "1",
+      "hold": 0.1,
+      "interval": 600.0
+    },
+    {
+      "enabled": true,
+      "key": "2",
+      "hold": 0.11,
+      "interval": 60.0
+    },
+    {
+      "enabled": true,
+      "key": "3",
+      "hold": 0.15,
+      "interval": 250.0
+    },
+    {
+      "enabled": false,
+      "key": "4",
+      "hold": 0.02,
+      "interval": 300.0
+    }
+  ]
+}

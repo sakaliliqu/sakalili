@@ -1,0 +1,61 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.venv-train/
+
+# 备份与临时文件
+*.bak*
+*.tmp
+*.legacy
+*.part
+*.log
+logs/
+debug.log
+
+# 模型权重（体积大，自行下载或训练后放入 models/）
+models/*
+!models/.gitkeep
+
+# 本机运行时状态与配置（含窗口句柄、串口、坐标等本机信息）
+key_config.json
+capture_config.json
+zones.json
+hpmp_state.json
+minimap_state.json
+mouse_cursor_state.json
+um_state.json
+pointer_trail.json
+runtime_demand.json
+app/runtime_demand.json
+realme_final_selection.json
+*.json.tmp
+
+# 敏感信息
+wechat_webhook.txt
+
+# 采集 / 标定 / 训练数据
+*.csv
+fullmap_scroll_seq/
+ugp1_traj/
+verify_serial_cursor/
+.screenshots/
+train/dataset/
+train/me_set2/
+train/runs/
+examples/bak_*/
+app/bak_*/
+
+# 构建产物
+build/
+dist/
+*.exe
+*.spec
+
+# ugp1 原生依赖（按 app/ugp1/__init__.py 说明自行放置 bin/libcrypto-3.dll）
+app/ugp1/bin/
+
+# 编辑器
+.vscode/
+.idea/

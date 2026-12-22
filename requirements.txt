@@ -1,0 +1,16 @@
+# 界面
+PySide6>=6.5
+
+# 屏幕抓取 / 输入监听
+mss>=9.0
+pynput>=1.7.6
+
+# 数值与图像
+numpy>=1.24
+opencv-python>=4.9
+
+# YOLO（会自动带上 torch；Windows 上 PyPI 的 torch 就是 CPU 版本）
+ultralytics>=8.2
+torch>=2.6
+# ONNX Runtime GPU 加速（需与 torch 的 CUDA 主版本匹配，1.23.x 对应 CUDA 12）
+onnxruntime-gpu==1.23.2

@@ -1,0 +1,150 @@
+{
+  "attack_key": "z",
+  "realme_id": "Sakalili",
+  "realme_facing_l": "left",
+  "realme_facing_m": "right",
+  "realme_facing_r": "middle",
+  "realme_hat_enabled": true,
+  "realme_hat_hsv": [
+    40,
+    206,
+    182
+  ],
+  "attack_mode": "group",
+  "group_attack_key": "z",
+  "jump_key": "c",
+  "teleport_key": "g",
+  "input_backend": "serial",
+  "serial_port": "COM4",
+  "grind_mode": "dual_layer",
+  "tolerance_px": 100,
+  "patrol_range_w_px": 800,
+  "patrol_range_h_px": 250,
+  "patrol_teleport_enabled": true,
+  "patrol_teleport_dist_px": 150,
+  "patrol_teleport_order": "dir_then_key",
+  "platform_center": {
+    "x": 68.0,
+    "y": 52.83,
+    "nx": 0.5,
+    "ny": 0.69518,
+    "zone_w": 136,
+    "zone_h": 76
+  },
+  "rest_enabled": false,
+  "rest_point": {
+    "x": 113.17,
+    "y": 90.5,
+    "nx": 0.78046,
+    "ny": 0.71825,
+    "zone_w": 145,
+    "zone_h": 126
+  },
+  "rest_grind_s": 296,
+  "rest_rest_s": 60,
+  "rest_radius_px": 6.0,
+  "rest_jump_start_px": 10.0,
+  "rope_line": {
+    "p1": [
+      40.783625730994146,
+      46.36842105263156
+    ],
+    "p2": [
+      40.783625730994146,
+      37.5
+    ],
+    "zone_w": 129,
+    "zone_h": 76
+  },
+  "rope_lines": [
+    {
+      "p1": [
+        40.783625730994146,
+        46.36842105263156
+      ],
+      "p2": [
+        40.783625730994146,
+        37.5
+      ],
+      "zone_w": 129,
+      "zone_h": 76
+    },
+    {
+      "p1": [
+        63.60000000000002,
+        47.5
+      ],
+      "p2": [
+        63.60000000000002,
+        34.5
+      ],
+      "zone_w": 129,
+      "zone_h": 76
+    }
+  ],
+  "teleport_points": [
+    {
+      "x": 24.166666666666668,
+      "y": 52.166666666666664,
+      "zone_w": 129,
+      "zone_h": 76
+    },
+    {
+      "x": 24.166666666666668,
+      "y": 41.833333333333336,
+      "zone_w": 129,
+      "zone_h": 76
+    }
+  ],
+  "drop_points": [],
+  "safe_zones": [
+    {
+      "x": 8.833333333333334,
+      "y": 45.5,
+      "w": 101.66666666666667,
+      "h": 15.0,
+      "zone_w": 129,
+      "zone_h": 76
+    },
+    {
+      "x": 19.833333333333332,
+      "y": 27.833333333333332,
+      "w": 76.33333333333334,
+      "h": 14.000000000000004,
+      "zone_w": 129,
+      "zone_h": 76
+    }
+  ],
+  "attack_range": {
+    "up": 50,
+    "down": 50,
+    "left": 150,
+    "right": 150
+  },
+  "timed_keys": [
+    {
+      "enabled": true,
+      "key": "1",
+      "hold": 0.1,
+      "interval": 600.0
+    },
+    {
+      "enabled": false,
+      "key": "2",
+      "hold": 0.11,
+      "interval": 60.0
+    },
+    {
+      "enabled": false,
+      "key": "3",
+      "hold": 0.15,
+      "interval": 250.0
+    },
+    {
+      "enabled": false,
+      "key": "4",
+      "hold": 0.02,
+      "interval": 300.0
+    }
+  ]
+}

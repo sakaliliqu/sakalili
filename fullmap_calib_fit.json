@@ -1,0 +1,23 @@
+{
+  "rows": 1827,
+  "sessions": 1,
+  "segments": 4,
+  "median_dt_s": 0.046,
+  "mm_vmax_px_s": 7.828,
+  "mm_vmax_range": [
+    7.745,
+    7.929
+  ],
+  "seg_speed_median_px_s": 7.063,
+  "mm_accel_px_s2": 78.28,
+  "ramp_s": 0.1,
+  "mm_key_on_delay_s": 0.24,
+  "mm_key_off_delay_s": 0.4,
+  "mm_drag_px_s2": 19.57,
+  "brake_distance_px": 3.13,
+  "fit_rmse_px": 0.381,
+  "samples_accel": 4,
+  "samples_drag": 4,
+  "mm_step_px": 1.0,
+  "mm_step_p90": 1.27
+}

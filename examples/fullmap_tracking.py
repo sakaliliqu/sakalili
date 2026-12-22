@@ -1,0 +1,280 @@
+"""P5：YOLO 结果的行为层补偿（朝向仲裁、MOT、新鲜度与攻击盒）。
+
+坐标均为外层主视口屏幕像素；本模块不读配置、不注入按键，便于离线硬断言。
+"""
+from __future__ import annotations
+
+import math
+import time
+
+
+class FacingArbiter:
+    """02 §4.2 双门限；YOLO 左右类别置信度作为左右模板分数的替代证据。"""
+
+    def __init__(self):
+        self.current = None
+        self.pending = None
+        self.pending_count = 0
+        self.lock_until = 0.0
+        self.lock_value = None
+
+    def lock(self, facing, now, duration=0.45):
+        if facing in ("left", "right"):
+            self.current = facing
+            self.lock_value = facing
+        self.pending = None
+        self.pending_count = 0
+        self.lock_until = max(self.lock_until, float(now) + max(0.0, float(duration)))
+
+    def update(self, left_score=0.0, right_score=0.0, now=None, hardware=None):
+        now = time.perf_counter() if now is None else float(now)
+        if hardware in ("left", "right"):
+            self.current = hardware
+            self.pending = None
+            self.pending_count = 0
+            return hardware
+        if now < self.lock_until:
+            return self.lock_value or self.current
+        left = max(0.0, float(left_score))
+        right = max(0.0, float(right_score))
+        best = max(left, right)
+        diff = abs(left - right)
+        if best < 0.60 or diff < 0.025:
+            self.pending = None
+            self.pending_count = 0
+            return self.current
+        candidate = "left" if left > right else "right"
+        if best >= 0.75 and diff >= 0.10:
+            self.current = candidate
+            self.pending = None
+            self.pending_count = 0
+            return candidate
+        if candidate == self.current:
+            self.pending = None
+            self.pending_count = 0
+            return candidate
+        if self.pending == candidate:
+            self.pending_count += 1
+        else:
+            self.pending = candidate
+            self.pending_count = 1
+        if self.pending_count >= 2:
+            self.current = candidate
+            self.pending = None
+            self.pending_count = 0
+        return self.current
+
+
+class TrackedMob:
+    def __init__(self, track_id, bbox, score, name, ts):
+        x, y, w, h = [float(v) for v in bbox]
+        self.track_id = int(track_id)
+        self.cx, self.cy = x + w / 2.0, y + h / 2.0
+        self.w, self.h = w, h
+        self.vx = self.vy = 0.0
+        self.score = float(score)
+        self.name = str(name)
+        self.last_update_ts = float(ts)
+        self.last_track_ts = float(ts)
+        self.time_since_update_sec = 0.0
+        self.consecutive_full_scan_misses = 0
+        self.hits = 1
+
+    @property
+    def bbox(self):
+        return (self.cx - self.w / 2.0, self.cy - self.h / 2.0, self.w, self.h)
+
+    def predict(self, dt_sec, ts):
+        dt = max(0.0, float(dt_sec))
+        decay = max(0.2, 1.0 - dt * 3.0)
+        self.cx += self.vx * dt * 60.0 * decay
+        self.cy += self.vy * dt * 60.0 * decay
+        self.time_since_update_sec += dt
+        self.last_track_ts = float(ts)
+
+    def update(self, bbox, score, name, ts):
+        x, y, w, h = [float(v) for v in bbox]
+        new_cx, new_cy = x + w / 2.0, y + h / 2.0
+        dt = max(0.005, float(ts) - self.last_update_ts)
+        inst_vx = (new_cx - self.cx) / (dt * 60.0)
+        inst_vy = (new_cy - self.cy) / (dt * 60.0)
+        self.vx = 0.35 * self.vx + 0.65 * inst_vx
+        self.vy = 0.35 * self.vy + 0.65 * inst_vy
+        self.cx = 0.75 * new_cx + 0.25 * self.cx
+        self.cy = 0.75 * new_cy + 0.25 * self.cy
+        self.w = 0.7 * w + 0.3 * self.w
+        self.h = 0.7 * h + 0.3 * self.h
+        self.score = float(score)
+        self.name = str(name)
+        self.hits += 1
+        self.time_since_update_sec = 0.0
+        self.last_update_ts = float(ts)
+        self.last_track_ts = float(ts)
+        self.consecutive_full_scan_misses = 0
+
+    def is_fresh_for_attack(self, now, max_age=0.50, track_max_age=0.30,
+                            max_misses=20):
+        age = float(now) - self.last_update_ts
+        if age > float(max_age):
+            return False
+        if float(now) - self.last_track_ts <= float(track_max_age) and age <= float(max_age):
+            return True
+        return self.consecutive_full_scan_misses <= int(max_misses) and age <= float(max_age)
+
+
+class MonsterTracker:
+    def __init__(self, buffer_s=0.120, assoc_px=65.0):
+        self.buffer_s = max(0.0, float(buffer_s))
+        self.assoc_px = max(0.0, float(assoc_px))
+        self.tracks = []
+        self.next_id = 1
+        self.last_ts = None
+        # 03 §8.2：切图/换分辨率递增 generation，旧图晚到的检测批直接丢弃。
+        self.generation = 0
+
+    def bump_generation(self, generation=None):
+        """切图时调用：旧轨迹不得跨图继承，last_ts 也一并清空。"""
+        self.generation = (self.generation + 1
+                           if generation is None else int(generation))
+        self.tracks = []
+        self.last_ts = None
+        return self.generation
+
+    def update(self, detections, ts, generation=None):
+        ts = float(ts)
+        if generation is not None and int(generation) != self.generation:
+            self.bump_generation(int(generation))
+        detections = [d for d in (detections or [])
+                      if d.get("generation") is None
+                      or int(d.get("generation")) == self.generation]
+        dt = 0.0 if self.last_ts is None else max(0.0, ts - self.last_ts)
+        for track in self.tracks:
+            track.predict(dt, ts)
+        pairs = []
+        for ti, track in enumerate(self.tracks):
+            for di, det in enumerate(detections):
+                x, y, w, h = [float(v) for v in det["bbox"]]
+                dist = math.hypot(track.cx - (x + w / 2.0), track.cy - (y + h / 2.0))
+                if dist < self.assoc_px:
+                    pairs.append((dist, ti, di))
+        pairs.sort(key=lambda item: (item[0], self.tracks[item[1]].track_id, item[2]))
+        used_t, used_d = set(), set()
+        for _dist, ti, di in pairs:
+            if ti in used_t or di in used_d:
+                continue
+            det = detections[di]
+            self.tracks[ti].update(det["bbox"], det.get("score", 0.0),
+                                   det.get("name", "monster"), ts)
+            used_t.add(ti)
+            used_d.add(di)
+        for ti, track in enumerate(self.tracks):
+            if ti not in used_t:
+                track.consecutive_full_scan_misses += 1
+        for di, det in enumerate(detections):
+            if di in used_d:
+                continue
+            self.tracks.append(TrackedMob(self.next_id, det["bbox"],
+                                          det.get("score", 0.0),
+                                          det.get("name", "monster"), ts))
+            self.next_id += 1
+        self.tracks = [t for t in self.tracks
+                       if t.time_since_update_sec <= self.buffer_s
+                       and t.consecutive_full_scan_misses < 3]
+        self.last_ts = ts
+        return list(self.tracks)
+
+
+def directional_attack_box(rbox, facing, reach, behind_x=40.0, rear=False, lateral=None):
+    """返回 xyxy；rear=True 生成反方向回身盒；lateral 非 None 时为群攻对称模式。
+
+    reach 字段要求：``up``、``down``、``forward``（前方统一值，替代旧 left/right 分离）。
+    如果 reach 里只有旧的 left/right（无 forward），会自动取 max(left,right) 作为 forward。
+    """
+    x1, y1, x2, y2 = [float(v) for v in rbox]
+    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    direction = facing if facing in ("left", "right") else None
+    if rear and direction is not None:
+        direction = "right" if direction == "left" else "left"
+    up = float(reach.get("up", 140.0))
+    down = float(reach.get("down", 140.0))
+    # forward：新字段优先；旧字段 fallback
+    if "forward" in reach:
+        forward = float(reach.get("forward", 240.0))
+    elif "left" in reach or "right" in reach:
+        forward = max(float(reach.get("left", 0) or 0),
+                      float(reach.get("right", 0) or 0)) or 240.0
+    else:
+        forward = 240.0
+    behind = max(0.0, float(behind_x))
+
+    if lateral is not None:
+        # 群攻对称模式：左右各扩展 lateral
+        lat = max(0.0, float(lateral))
+        left, right = cx - lat, cx + lat
+    elif direction == "right":
+        left, right = cx - behind, cx + forward
+    elif direction == "left":
+        left, right = cx - forward, cx + behind
+    else:
+        # 无朝向信息：默认朝右
+        left, right = cx - behind, cx + forward
+    return left, cy - up, right, cy + down
+
+
+def skirmish_box(rbox, distance=60.0):
+    x1, y1, x2, y2 = [float(v) for v in rbox]
+    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    d = max(0.0, float(distance))
+    return cx - d, cy - d, cx + d, cy + d
+
+
+def _selftest():
+    arb = FacingArbiter()
+    assert arb.update(0.80, 0.10, now=0.0) == "left"       # 强置信立即翻转
+    assert arb.update(0.60, 0.65, now=0.01) == "left"      # 普通候选第 1 帧
+    assert arb.update(0.60, 0.65, now=0.02) == "right"     # 连续第 2 帧
+    arb.lock("right", now=0.03, duration=0.45)
+    assert arb.update(0.90, 0.00, now=0.20) == "right"     # 攻击锁禁止伪翻转
+    assert arb.update(0.90, 0.00, now=0.50) == "left"
+    assert arb.update(0.0, 0.0, now=0.51, hardware="right") == "right"
+
+    tracker = MonsterTracker()
+    tracks = tracker.update([{"bbox": (0, 0, 20, 20), "score": 0.9, "name": "monster"}], 0.0)
+    assert len(tracks) == 1 and tracks[0].track_id == 1
+    tracks = tracker.update([{"bbox": (6, 0, 20, 20), "score": 0.8, "name": "monster"}], 0.1)
+    assert len(tracks) == 1 and tracks[0].hits == 2 and tracks[0].vx > 0
+    tracks = tracker.update([], 0.2)
+    assert len(tracks) == 1 and tracks[0].consecutive_full_scan_misses == 1
+    assert tracks[0].is_fresh_for_attack(0.2)
+    assert len(tracker.update([], 0.21)) == 1                # misses=2 仍保留
+    assert not tracker.update([], 0.22)                      # misses=3 回收
+    tracks = tracker.update([{"bbox": (500, 0, 20, 20), "score": 0.9}], 1.0)
+    assert tracks and not tracks[0].is_fresh_for_attack(1.51)
+
+    # 03 §8.2 generation：切图丢旧轨迹，旧图晚到批不得污染新图。
+    gen_tracker = MonsterTracker()
+    gen_tracker.update([{"bbox": (0, 0, 20, 20), "score": 0.9}], 0.0, generation=1)
+    assert len(gen_tracker.tracks) == 1 and gen_tracker.generation == 1
+    kept = gen_tracker.update([{"bbox": (0, 0, 20, 20), "score": 0.9,
+                                "generation": 0}], 0.1, generation=1)
+    assert kept and kept[0].hits == 1, "旧 generation 批次不应更新轨迹"
+    fresh = gen_tracker.update([{"bbox": (0, 0, 20, 20), "score": 0.9,
+                                 "generation": 2}], 0.2, generation=2)
+    assert fresh and gen_tracker.generation == 2, "新 generation 应被采纳"
+    assert len(gen_tracker.tracks) == 1 and gen_tracker.tracks[0].hits == 1, \
+        "切图后轨迹应从新图重新计数"
+
+    rbox = (90, 90, 110, 150)
+    reach = {"up": 140, "down": 140, "forward": 240}
+    # 朝右前方 + 身后 40，中心 (100,120)
+    assert directional_attack_box(rbox, "right", reach) == (60, -20, 340, 260)
+    assert directional_attack_box(rbox, "left", reach) == (-140, -20, 140, 260)
+    assert directional_attack_box(rbox, "right", reach, rear=True) == (-140, -20, 140, 260)
+    # 群攻对称模式：lateral=200 → 中心左右各 200
+    assert directional_attack_box(rbox, "right", reach, lateral=200) == (-100, -20, 300, 260)
+    assert skirmish_box(rbox) == (40, 60, 160, 180)
+    print("[self-test] P5 朝向双门限/450ms锁/硬件介入/MOT/新鲜度/后盒/游击盒全绿")
+
+
+if __name__ == "__main__":
+    _selftest()

@@ -1,0 +1,10 @@
+# 由 train/make_data_yaml.py 生成
+path: E:\w11\自动\2026-11-16\yolo-screen-detector\outputs\train\dataset
+train: images/train
+val: images/val
+
+names:
+  0: me
+  1: T
+  2: monster
+  3: jc
