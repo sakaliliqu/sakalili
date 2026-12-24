@@ -1,0 +1,244 @@
+# -*- coding: utf-8 -*-
+"""P9 协调层：统一接入 BotStateMachine、DetectionGeneration、LootPlanner 与 MapTransitionGuard。
+
+设计目标：
+- 把原本独立的 P9 纯逻辑模块（fullmap_state.py / fullmap_combat.py）以单一协调器
+  ``P9Coordinator`` 接入全图巡路主循环，同时避免继续膨胀 demo_follow_me.py。
+- 纯 Python 标准库实现，零 GUI 依赖，便于在 tools/run_patrol_tests.py 中离线回归测试。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from typing import Callable, Optional
+
+from fullmap_combat import LootPlanner
+from fullmap_state import (
+    BotState,
+    BotStateMachine,
+    DetectionGeneration,
+    MapTransitionGuard,
+)
+
+
+class P9Coordinator:
+    """P9 全局状态仲裁 + 掉落拾取规划 + 检测代次过滤 + 切图确认。"""
+
+    def __init__(
+        self,
+        *,
+        pickup_radius_px: float = 40.0,
+        drop_ttl_s: float = 6.0,
+        max_loot_attempts: int = 2,
+        attack_priority_px: float = 90.0,
+        log: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self.bot_sm = BotStateMachine(BotState.IDLE)
+        self.gen = DetectionGeneration(0)
+        self.loot = LootPlanner(
+            pickup_radius_px=pickup_radius_px,
+            drop_ttl_s=drop_ttl_s,
+            max_attempts=max_loot_attempts,
+            attack_priority_px=attack_priority_px,
+        )
+        self.map_guard = MapTransitionGuard()
+        self._log = log or (lambda _msg: None)
+        self._last_map_id: str = ""
+        self._active_loot_id: Optional[str] = None
+        self._last_loot_press_at: float = 0.0
+
+    # ------------------------------------------------------------------ #
+    # 切图与检测代次同步
+    # ------------------------------------------------------------------ #
+    def sync_generation(self, map_id: str = "", locator_gen: Optional[int] = None) -> int:
+        """同步地图 id 与宿主 locator generation，换图时自动推进代次并重置拾取目标。"""
+        mid = str(map_id or "").strip()
+        if mid and self._last_map_id and mid != self._last_map_id:
+            self.gen.bump(f"换图 {self._last_map_id}->{mid}")
+            self._active_loot_id = None
+            self._log(f"[P9·代次] 切图 {self._last_map_id} → {mid}，generation={self.gen.value}")
+        if mid:
+            self._last_map_id = mid
+        if locator_gen is not None:
+            try:
+                g = int(locator_gen)
+                if g > self.gen.value:
+                    self.gen.value = g
+            except (TypeError, ValueError):
+                pass
+        return self.gen.value
+
+    def is_stale_generation(self, batch_gen: Optional[int]) -> bool:
+        return self.gen.is_stale(batch_gen)
+
+    # ------------------------------------------------------------------ #
+    # 掉落物提取与拾取规划
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def extract_drops(detections, prefixes=("drop", "item", "meso"),
+                      now: Optional[float] = None) -> list[dict]:
+        """从 YOLO 检测列表提取掉落物条目，转换成 LootPlanner 所需格式。"""
+        ts = time.time() if now is None else float(now)
+        prefs = tuple(str(p).strip().lower() for p in (prefixes or ()) if str(p).strip())
+        if not prefs:
+            return []
+        drops: list[dict] = []
+        for idx, det in enumerate(detections or ()):
+            name = str(getattr(det, "name", None)
+                       or (det.get("name") if isinstance(det, dict) else "")).strip().lower()
+            if not name or not any(name.startswith(p) for p in prefs):
+                continue
+            cx = getattr(det, "cx", None)
+            if cx is None and isinstance(det, dict):
+                cx = det.get("cx")
+            if cx is None:
+                continue
+            try:
+                x = float(cx)
+            except (TypeError, ValueError):
+                continue
+            # 以类别 + 量化坐标生成稳定 key，便于 confirm() 判定目标是否消失
+            key = f"{name}@{int(round(x / 16.0)) * 16}"
+            drops.append({"id": key, "x": x, "ts": ts, "idx": idx})
+        return drops
+
+    def arbitrate(
+        self,
+        *,
+        stuck: bool = False,
+        attack_only_wait: bool = False,
+        patrol_enabled: bool = True,
+        fresh_in_box: bool = False,
+        approach_target: bool = False,
+        drops: Optional[list[dict]] = None,
+        player_x: Optional[float] = None,
+        fresh_monster_distance: Optional[float] = None,
+        loot_enabled: bool = False,
+        now: Optional[float] = None,
+    ) -> dict:
+        """每帧统一仲裁 BotState，并在 LOOTING 态给出拾取动作计划。"""
+        t = time.monotonic() if now is None else float(now)
+        drops = list(drops or ())
+        loot_target = None
+        loot_plan = {"action": "idle", "walk_to": None, "press": None}
+
+        if self._active_loot_id is not None:
+            if self.loot.confirm(self._active_loot_id, drops):
+                self._active_loot_id = None
+
+        if loot_enabled and drops and player_x is not None:
+            loot_target = self.loot.next_target(
+                drops, (float(player_x), 0.0), now=t,
+                fresh_monster_distance=fresh_monster_distance,
+            )
+
+        prev_state = self.bot_sm.state
+        signals = {
+            "stuck": bool(stuck),
+            "attack_only_wait": bool(attack_only_wait),
+            "patrol_enabled": bool(patrol_enabled),
+            "fresh_in_box": bool(fresh_in_box),
+            "approach_target": bool(approach_target),
+            "loot_available": bool(loot_target is not None),
+        }
+        cur_state = self.bot_sm.tick(signals, now=t)
+        if cur_state != prev_state:
+            self._log(f"[P9·状态] {prev_state.value} → {cur_state.value}")
+
+        if cur_state == BotState.LOOTING and loot_target is not None and player_x is not None:
+            loot_plan = self.loot.plan(loot_target, (float(player_x), 0.0))
+            self._active_loot_id = str(loot_target["id"])
+        elif cur_state != BotState.LOOTING:
+            self._active_loot_id = None
+
+        return {
+            "state": cur_state,
+            "state_name": cur_state.value,
+            "changed": cur_state != prev_state,
+            "loot_target": loot_target,
+            "loot_plan": loot_plan,
+            "generation": self.gen.value,
+        }
+
+    def note_loot_attempt(self, target_id: str, now: Optional[float] = None) -> bool:
+        self._last_loot_press_at = time.monotonic() if now is None else float(now)
+        return self.loot.note_attempt(target_id)
+
+
+# ---------------------------------------------------------------------- #
+# 全图巡路动作边过滤与规划路径发布（从 demo_follow_me.py 抽离）
+# ---------------------------------------------------------------------- #
+def filter_action_types(graph, allow_jump_grab: bool,
+                        allow_rope_jump: bool, allow_long_drop: bool):
+    """按动作类型总开关过滤 PlatformGraph 的边，返回新子图（全开时原样返回）。"""
+    if graph is None or (allow_jump_grab and allow_rope_jump and allow_long_drop):
+        return graph
+    disallowed = set()
+    if not allow_jump_grab:
+        disallowed.add("JUMP_GRAB")
+    if not allow_rope_jump:
+        disallowed.update(("JUMP_ROPE_LEFT", "JUMP_ROPE_RIGHT"))
+    if not allow_long_drop:
+        disallowed.update(("JUMP_LEFT_LONG_DROP", "JUMP_RIGHT_LONG_DROP"))
+    try:
+        from fullmap_graph import PlatformGraph
+    except Exception:
+        return graph
+    new_edges = [e for e in getattr(graph, "edges", ())
+                 if str(getattr(e, "action", "")) not in disallowed]
+    return PlatformGraph(
+        dict(graph.nodes), new_edges,
+        list(getattr(graph, "ladders", ())),
+        list(getattr(graph, "portals", ())),
+        map_id=getattr(graph, "map_id", ""),
+        foothold_count=getattr(graph, "foothold_count", 0),
+        metadata=dict(getattr(graph, "metadata", {}) or {}),
+    )
+
+
+def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str) -> None:
+    """把当前规划路径（平台 id 序列 + 目标平台）原子写给宿主画布面板叠加显示。"""
+    now = time.monotonic()
+    path_edges = list(getattr(fsm, "path", None) or ())
+    if not path_edges:
+        path_edges = list(getattr(fsm, "saved_path", None) or ())
+    pids: list[int] = []
+    if cur_pid is not None:
+        try:
+            pids.append(int(cur_pid))
+        except (TypeError, ValueError):
+            pass
+    for edge in path_edges:
+        try:
+            to_pid = int(getattr(edge, "to_pid", None))
+            if not pids or pids[-1] != to_pid:
+                pids.append(to_pid)
+        except (TypeError, ValueError):
+            continue
+    target_pid = getattr(fsm, "target_pid", None)
+    if target_pid is None:
+        target_pid = getattr(fsm, "saved_target_pid", None)
+    action = str(getattr(path_edges[0], "action", "")) if path_edges else ""
+    sig = (tuple(pids), target_pid, action)
+    if (sig == state.get("_patrol_path_sig")
+            and now - float(state.get("_patrol_path_at") or 0.0) < 1.5):
+        return
+    if now - float(state.get("_patrol_path_at") or 0.0) < 0.25:
+        return
+    state["_patrol_path_sig"] = sig
+    state["_patrol_path_at"] = now
+    try:
+        out_path = os.path.join(out_dir, "patrol_path.json")
+        tmp = out_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({
+                "path": pids,
+                "target_pid": target_pid,
+                "action": action,
+                "ts": time.time(),
+            }, fh)
+        os.replace(tmp, out_path)
+    except OSError:
+        pass

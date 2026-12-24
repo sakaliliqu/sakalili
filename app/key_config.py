@@ -26,6 +26,8 @@ DEFAULT_KEY_CONFIG = {
     "group_enemy_enabled": False,
     "jump_key": "c",
     "teleport_key": "g",
+    "loot_enabled": False,
+    "loot_key": "z",
     # 自动吃药：总开关（勾选才启用 OCR 识别与脚本按键）；加血 / 加蓝键（界面可改）；
     # 阈值为百分比（0=关闭，低于该值才按）
     "potion_enabled": False,
@@ -243,6 +245,8 @@ def _coerce(data) -> dict:
         "group_enemy_enabled": bool(DEFAULT_KEY_CONFIG["group_enemy_enabled"]),
         "jump_key": str(DEFAULT_KEY_CONFIG["jump_key"]),
         "teleport_key": str(DEFAULT_KEY_CONFIG["teleport_key"]),
+        "loot_enabled": bool(DEFAULT_KEY_CONFIG["loot_enabled"]),
+        "loot_key": str(DEFAULT_KEY_CONFIG["loot_key"]),
         "potion_enabled": bool(DEFAULT_KEY_CONFIG["potion_enabled"]),
         "heal_key": str(DEFAULT_KEY_CONFIG["heal_key"]),
         "mana_key": str(DEFAULT_KEY_CONFIG["mana_key"]),
@@ -429,10 +433,14 @@ def _coerce(data) -> dict:
         except (TypeError, ValueError):
             pass
     for field in ("attack_key", "group_attack_key", "jump_key", "teleport_key",
-                  "heal_key", "mana_key"):
+                  "loot_key", "heal_key", "mana_key"):
         key = str(data.get(field) or "").strip()
         if key:
             out[field] = key.lower()
+    loot_on = data.get("loot_enabled", out["loot_enabled"])
+    if isinstance(loot_on, str):
+        loot_on = loot_on.strip().lower() in ("1", "true", "yes", "on")
+    out["loot_enabled"] = bool(loot_on)
     potion_on = data.get("potion_enabled", out["potion_enabled"])
     if isinstance(potion_on, str):
         potion_on = potion_on.strip().lower() in ("1", "true", "yes", "on")

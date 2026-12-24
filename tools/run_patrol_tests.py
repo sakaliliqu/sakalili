@@ -39,6 +39,7 @@ def _step_py_compile() -> None:
     files = [
         "app/key_config.py",
         "app/main_window.py",
+        "app/main_window_patrol.py",
         "app/vitals.py",
         "app/shm_ipc.py",
         "app/minimap_state.py",
@@ -51,6 +52,7 @@ def _step_py_compile() -> None:
         "examples/fullmap_tracking.py",
         "examples/fullmap_state.py",
         "examples/fullmap_combat.py",
+        "examples/fullmap_p9.py",
         "examples/demo_follow_me.py",
     ]
     for rel in files:
@@ -321,6 +323,103 @@ def _test_shm_ipc_cross_process() -> None:
     print("[PASS] regression: cross-process SHM IPC (Seqlock + minimap + live_results)")
 
 
+def _test_p9_coordinator() -> None:
+    import fullmap_p9 as p9m
+    from fullmap_state import BotState
+
+    coord = p9m.P9Coordinator(pickup_radius_px=40.0, max_loot_attempts=2)
+    g1 = coord.sync_generation("10000", 1)
+    g2 = coord.sync_generation("20000", None)
+    assert g2 > g1, f"expected generation bump on map change: {g1} -> {g2}"
+    assert coord.is_stale_generation(g1) is True
+
+    # 状态迁移：IDLE -> PATROLLING -> ATTACKING -> LOOTING -> PATROLLING
+    r1 = coord.arbitrate(patrol_enabled=True, now=1.0)
+    assert r1["state"] == BotState.PATROLLING
+    r2 = coord.arbitrate(fresh_in_box=True, now=1.1)
+    assert r2["state"] == BotState.ATTACKING
+    drops = coord.extract_drops([{"name": "drop_meso", "cx": 115.0}], now=1.2)
+    assert len(drops) == 1
+    r3 = coord.arbitrate(
+        fresh_in_box=False, drops=drops, player_x=100.0,
+        loot_enabled=True, now=1.2,
+    )
+    assert r3["state"] == BotState.LOOTING and r3["loot_plan"]["action"] == "pickup"
+    r4 = coord.arbitrate(
+        fresh_in_box=False, drops=[], player_x=100.0,
+        loot_enabled=True, now=1.3,
+    )
+    assert r4["state"] == BotState.PATROLLING
+    print("[PASS] regression: P9Coordinator (BotState + LootPlanner + generation)")
+
+
+def _test_non_blocking_fsm() -> None:
+    import time
+    import fullmap_graph as fg
+    import fullmap_motion as fm
+
+    data = {
+        "mapId": "nb_test",
+        "footholds": [
+            {"id": 1, "x1": 0, "y1": 200, "x2": 300, "y2": 200, "prev": 0, "next": 0},
+            {"id": 2, "x1": 0, "y1": 100, "x2": 300, "y2": 100, "prev": 0, "next": 0},
+        ],
+        "ladders": [
+            {"id": 1, "x": 150, "y1": 100, "y2": 200, "isLadder": False},
+        ],
+    }
+    graph = fg.PlatformGraphBuilder().build(data)
+    p_low = [pid for pid, nd in graph.nodes.items() if abs(nd.y - 200) < 5][0]
+
+    class SlowMockMotion:
+        def __init__(self, dur: float):
+            self.dur = dur
+            self.stopped = False
+            self.last_execution = {"ok": True, "rope_seen": True, "dy": 100.0}
+            self.last_walk_priority_interrupted = False
+            self.graph = graph
+
+        def stop(self):
+            self.stopped = True
+
+        def execute_edge(self, edge, **_kw):
+            self.stopped = False
+            end = time.monotonic() + self.dur
+            while time.monotonic() < end:
+                if self.stopped:
+                    return False
+                time.sleep(0.005)
+            return True
+
+    # 1) 正常非阻塞完成：tick() 立即返回 (<30ms)，不阻塞主循环
+    m1 = SlowMockMotion(dur=0.06)
+    fsm1 = fm.PlatformPatrolFSM(graph, m1, non_blocking=True)
+    obs = {"platform_id": p_low, "world_pos": (150.0, 155.0), "on_rope": False, "map_id": "nb_test"}
+    t0 = time.monotonic()
+    ph = fsm1.tick(obs)
+    elapsed = time.monotonic() - t0
+    assert ph == fm.PatrolPhase.EXECUTE, f"expected EXECUTE, got {ph}"
+    assert elapsed < 0.04, f"non-blocking tick took too long: {elapsed:.3f}s"
+    assert fsm1.is_executing_async() is True
+    # 等待后台动作完成，再 tick 一次进入 VERIFY
+    time.sleep(0.09)
+    ph2 = fsm1.tick(obs)
+    assert ph2 == fm.PatrolPhase.VERIFY, f"expected VERIFY after async finish, got {ph2}"
+
+    # 2) 战斗接管中断：note_combat_start() 立即取消后台动作并回 OBSERVE
+    m2 = SlowMockMotion(dur=0.50)
+    fsm2 = fm.PlatformPatrolFSM(graph, m2, non_blocking=True)
+    ph3 = fsm2.tick(obs)
+    assert ph3 == fm.PatrolPhase.EXECUTE and fsm2.is_executing_async() is True
+    t1 = time.monotonic()
+    fsm2.note_combat_start()
+    cancel_dt = time.monotonic() - t1
+    assert cancel_dt < 0.15, f"cancel_async too slow: {cancel_dt:.3f}s"
+    assert m2.stopped is True and fsm2.is_executing_async() is False
+    assert fsm2.phase == fm.PatrolPhase.OBSERVE
+    print("[PASS] regression: non-blocking PlatformPatrolFSM & combat cancel")
+
+
 def main() -> int:
     _step_py_compile()
     _step_builtin_selftests()
@@ -331,6 +430,8 @@ def main() -> int:
     _test_key_config_coercion()
     _test_serial_auto_reconnect_mock()
     _test_shm_ipc_cross_process()
+    _test_p9_coordinator()
+    _test_non_blocking_fsm()
     print("ALL PATROL REGRESSION TESTS PASSED.")
     return 0
 

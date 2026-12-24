@@ -394,6 +394,8 @@ CONFIG = {
     "grind_mode": "platform_patrol",   # platform_patrol=平台巡逻；dual_layer=双层挂机；multi_layer=多层挂机；patrol=全图巡路（第二阶段）
     "jump_key": "c",            # 卡住时补跳一下
     "teleport_key": "g",        # 瞬移/回城键（巡路阶段使用）
+    "loot_enabled": False,      # 自动拾取总开关（界面「按键」页可改）
+    "loot_key": "z",            # 拾取掉落物按键（界面「按键」页可改）
     # ---- 自动吃药：宿主 OCR 识别血条/蓝条 → 低于比例按加血/加蓝键 ----
     "potion_enabled": False,    # 总开关：界面「启用自动吃药」勾选后为 True
     "heal_key": "1",            # 加血键（界面「按键」页可改）
@@ -1087,10 +1089,14 @@ def _apply_external_key_config():
         facing = str(data.get("realme_facing_" + suffix) or "").strip().lower()
         if facing in ("left", "right", "middle", "none"):
             CONFIG["realme_facing_" + suffix] = facing
-    for field in ("jump_key", "teleport_key", "heal_key", "mana_key"):
+    for field in ("jump_key", "teleport_key", "loot_key", "heal_key", "mana_key"):
         val = str(data.get(field) or "").strip()
         if val:
             CONFIG[field] = val.lower()
+    loot_on = data.get("loot_enabled", CONFIG.get("loot_enabled", False))
+    if isinstance(loot_on, str):
+        loot_on = loot_on.strip().lower() in ("1", "true", "yes", "on")
+    CONFIG["loot_enabled"] = bool(loot_on)
     # 自动吃药：总开关；不勾选时脚本不按任何药键
     potion_on = data.get("potion_enabled", CONFIG["potion_enabled"])
     if isinstance(potion_on, str):
@@ -10181,80 +10187,45 @@ def _fullmap_edge_toggles(mm):
 def _fullmap_filter_action_types(graph, allow_jump_grab: bool,
                                  allow_rope_jump: bool,
                                  allow_long_drop: bool):
-    """按动作类型总开关过滤 PlatformGraph 的边，返回新子图（全开时原样返回）。"""
-    if graph is None or (allow_jump_grab and allow_rope_jump and allow_long_drop):
-        return graph
-    disallowed = set()
-    if not allow_jump_grab:
-        disallowed.add("JUMP_GRAB")
-    if not allow_rope_jump:
-        disallowed.update(("JUMP_ROPE_LEFT", "JUMP_ROPE_RIGHT"))
-    if not allow_long_drop:
-        disallowed.update(("JUMP_LEFT_LONG_DROP", "JUMP_RIGHT_LONG_DROP"))
+    """按动作类型总开关过滤 PlatformGraph 的边（委派给 fullmap_p9 模块）。"""
     try:
-        from fullmap_graph import PlatformGraph
+        from fullmap_p9 import filter_action_types as _p9_filter
+        return _p9_filter(graph, allow_jump_grab, allow_rope_jump, allow_long_drop)
     except Exception:
         return graph
-    new_edges = [e for e in getattr(graph, "edges", ())
-                 if str(getattr(e, "action", "")) not in disallowed]
-    return PlatformGraph(
-        dict(graph.nodes), new_edges,
-        list(getattr(graph, "ladders", ())),
-        list(getattr(graph, "portals", ())),
-        map_id=getattr(graph, "map_id", ""),
-        foothold_count=getattr(graph, "foothold_count", 0),
-        metadata=dict(getattr(graph, "metadata", {}) or {}),
-    )
 
 
 def _publish_patrol_path(state, fsm, cur_pid) -> None:
-    """把当前规划路径（平台 id 序列 + 目标平台）原子写给宿主画布面板叠加显示。"""
-    now = time.monotonic()
-    path_edges = list(getattr(fsm, "path", None) or ())
-    if not path_edges:
-        path_edges = list(getattr(fsm, "saved_path", None) or ())
-    pids = []
-    if cur_pid is not None:
-        try:
-            pids.append(int(cur_pid))
-        except (TypeError, ValueError):
-            pass
-    for edge in path_edges:
-        try:
-            to_pid = int(getattr(edge, "to_pid", None))
-            if not pids or pids[-1] != to_pid:
-                pids.append(to_pid)
-        except (TypeError, ValueError):
-            continue
-    target_pid = getattr(fsm, "target_pid", None)
-    if target_pid is None:
-        target_pid = getattr(fsm, "saved_target_pid", None)
-    action = str(getattr(path_edges[0], "action", "")) if path_edges else ""
-    sig = (tuple(pids), target_pid, action)
-    if (sig == state.get("_patrol_path_sig")
-            and now - float(state.get("_patrol_path_at") or 0.0) < 1.5):
-        return
-    if now - float(state.get("_patrol_path_at") or 0.0) < 0.25:
-        return
-    state["_patrol_path_sig"] = sig
-    state["_patrol_path_at"] = now
+    """把当前规划路径原子写给宿主画布面板（委派给 fullmap_p9 模块）。"""
     try:
-        out_path = os.path.join(os.path.dirname(_MINIMAP_DEMAND_PATH), "patrol_path.json")
-        tmp = out_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({
-                "path": pids,
-                "target_pid": target_pid,
-                "action": action,
-                "ts": time.time(),
-            }, fh)
-        os.replace(tmp, out_path)
-    except OSError:
+        from fullmap_p9 import publish_patrol_path as _p9_pub
+        _p9_pub(state, fsm, cur_pid, os.path.dirname(_MINIMAP_DEMAND_PATH))
+    except Exception:
         pass
 
 
+def _fullmap_get_p9(state):
+    """获取或延迟初始化 P9Coordinator（BotState + DetectionGeneration + LootPlanner）。"""
+    p9 = state.get("fullmap_p9")
+    if p9 is not None:
+        return p9
+    try:
+        from fullmap_p9 import P9Coordinator
+        p9 = P9Coordinator(
+            pickup_radius_px=float(CONFIG.get("fullmap_loot_radius_px", 40.0)),
+            drop_ttl_s=float(CONFIG.get("fullmap_loot_ttl_s", 6.0)),
+            max_loot_attempts=int(CONFIG.get("fullmap_loot_max_attempts", 2)),
+            attack_priority_px=float(CONFIG.get("fullmap_loot_attack_priority_px", 90.0)),
+            log=log,
+        )
+        state["fullmap_p9"] = p9
+        return p9
+    except Exception:
+        return None
+
+
 def _fullmap_autopilot_step(state, mm, now):
-    """P3：八阶段 PatrolPhase + V4 每帧五步流水线。"""
+    """P3：八阶段 PatrolPhase + V4 每帧五步流水线（支持非阻塞动作执行）。"""
     loc = getattr(mm, "locator", None) or {}
     if not loc:
         # 跨进程读 locator 偶发拿到空字典（管道抖动）。若把空 dict 当"换图"，
@@ -10285,6 +10256,9 @@ def _fullmap_autopilot_step(state, mm, now):
         mid = str(state.get("fullmap_graph_mid") or "").strip()
     if not mid:
         return
+    _p9 = _fullmap_get_p9(state)
+    if _p9 is not None:
+        state["fullmap_generation"] = _p9.sync_generation(mid, state.get("fullmap_generation"))
     _base_graph = _fullmap_get_graph({"map_id": mid})
     graph = _fullmap_filtered_graph(_base_graph, _blk_lids)
     if graph is None:
@@ -10318,6 +10292,9 @@ def _fullmap_autopilot_step(state, mm, now):
     _blk_sig = (tuple(sorted(_blk_lids)), _wl_sig, _edge_toggles)
     if (state.get("fullmap_graph_mid") != mid
             or state.get("fullmap_graph_blk") != _blk_sig):
+        _old_fsm = state.get("fullmap_fsm")
+        if _old_fsm is not None and hasattr(_old_fsm, "cancel_async"):
+            _old_fsm.cancel_async()
         state["fullmap_graph_mid"] = mid
         state["fullmap_graph_blk"] = _blk_sig
         state["fullmap_fsm"] = None
@@ -10359,7 +10336,8 @@ def _fullmap_autopilot_step(state, mm, now):
             dwell_danger_radius=float(CONFIG.get("fullmap_dwell_danger_radius_px", 18.0)),
             dwell_repeat_shift=float(CONFIG.get("fullmap_dwell_repeat_shift_px", 20.0)),
             dwell_stay_prob=float(CONFIG.get("fullmap_dwell_stay_prob", 0.30)),
-            interrupt_observe_s=CONFIG.get("fullmap_interrupt_observe_s", (0.0, 0.0)))
+            interrupt_observe_s=CONFIG.get("fullmap_interrupt_observe_s", (0.0, 0.0)),
+            non_blocking=bool(CONFIG.get("fullmap_non_blocking_motion", True)))
         state["fullmap_fsm"] = fsm
         state["fullmap_visited"] = fsm.visited
         state["fullmap_edge_fail"] = fsm.failures
@@ -10378,8 +10356,9 @@ def _fullmap_autopilot_step(state, mm, now):
     try:
         phase = fsm.tick(observation)
     finally:
-        # 动作执行/站位结束后物理松键立即做；VERIFY/RECOVER 不带任何残留方向键。
-        _hard_release_move_keys(state, "全图巡路阶段收尾")
+        # 非阻塞后台动作仍在执行时不得强抬方向键；动作结束或切入 VERIFY/RECOVER 时立即松键。
+        if not (hasattr(fsm, "is_executing_async") and fsm.is_executing_async()):
+            _hard_release_move_keys(state, "全图巡路阶段收尾")
     _publish_patrol_path(state, fsm, observation.get("platform_id"))
     state["fullmap_phase"] = phase.value
     state["fullmap_visited"] = fsm.visited
@@ -10777,7 +10756,58 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                 _log_once_platform(
                     "fullmap_auto_err",
                     "全图巡路异常：%s\n%s" % (exc, _tb.format_exc().rstrip()))
-        if not _combat_takeover:
+        # P9 全局状态仲裁（BotStateMachine + LootPlanner）
+        _p9 = _fullmap_get_p9(state)
+        _loot_takeover = False
+        if _p9 is not None:
+            try:
+                _loc_p9 = getattr(mm, "locator", None) or {}
+                _wp_p9 = _loc_p9.get("world_pos")
+                _px_p9 = float(_wp_p9[0]) if _wp_p9 else None
+                _loot_on = bool(
+                    settings.get(
+                        "loot_enabled",
+                        CONFIG.get("loot_enabled",
+                                   CONFIG.get("fullmap_loot_enabled", False)),
+                    )
+                    if isinstance(settings, dict) else
+                    CONFIG.get("loot_enabled",
+                               CONFIG.get("fullmap_loot_enabled", False)))
+                _drops_p9 = (
+                    _p9.extract_drops(
+                        getattr(snap, "detections", None) if snap else None,
+                        prefixes=CONFIG.get("fullmap_loot_prefixes", ("drop", "item", "meso")),
+                        now=now,
+                    )
+                    if _loot_on else []
+                )
+                _p9_res = _p9.arbitrate(
+                    stuck=(state.get("fullmap_phase") == "RECOVER"),
+                    patrol_enabled=bool(CONFIG.get("fullmap_autopilot", False)),
+                    fresh_in_box=bool(_combat_takeover and state.get("combat_interrupt_ok")),
+                    approach_target=bool(_combat_takeover and not state.get("combat_interrupt_ok")),
+                    drops=_drops_p9,
+                    player_x=_px_p9,
+                    loot_enabled=_loot_on,
+                    now=now,
+                )
+                state["fullmap_bot_state"] = _p9_res["state_name"]
+                if (not _combat_takeover and _loot_on
+                        and _p9_res["state_name"] == "拾取物品"):
+                    _lp = _p9_res["loot_plan"]
+                    if _lp["action"] == "pickup" and _lp["press"] is not None:
+                        _lkey = str(
+                            (settings.get("loot_key") if isinstance(settings, dict) else None)
+                            or CONFIG.get("loot_key")
+                            or CONFIG.get("fullmap_loot_key")
+                            or "z"
+                        ).strip().lower()
+                        _kb_tap(_lkey, 0.05)
+                        _p9.note_loot_attempt(_lp["press"], now=now)
+                        _loot_takeover = True
+            except Exception:
+                pass
+        if not _combat_takeover and not _loot_takeover:
             try:
                 _fullmap_autopilot_step(state, mm, now)
             except Exception as exc:

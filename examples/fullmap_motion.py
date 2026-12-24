@@ -2213,6 +2213,90 @@ class PatrolPhase(Enum):
     DWELLING = "DWELLING"
 
 
+class AsyncMotionRunner:
+    """非阻塞动作执行器：把同步动作原语放到独立后台线程运行，主循环每帧 O(1) 轮询。
+
+    收益：
+    - 走/跳/爬绳期间主循环零阻塞，自动吃药、JC 检测、攻击优先打断、急停响应保持全帧率；
+    - 复用全部已调优的物理动作原语与自测，零重复实现风险。
+    """
+
+    def __init__(self) -> None:
+        import threading as _threading
+        self._threading = _threading
+        self._lock = _threading.Lock()
+        self._thread = None
+        self._running = False
+        self._finished = False
+        self._ok = False
+        self._error = None
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._running
+
+    def start(self, fn) -> bool:
+        with self._lock:
+            if self._running:
+                return False
+            self._running = True
+            self._finished = False
+            self._ok = False
+            self._error = None
+
+            def _worker():
+                ok = False
+                err = None
+                try:
+                    ok = bool(fn())
+                except Exception as exc:  # noqa: BLE001
+                    err = exc
+                    ok = False
+                finally:
+                    with self._lock:
+                        self._ok = ok
+                        self._error = err
+                        self._running = False
+                        self._finished = True
+
+            t = self._threading.Thread(
+                target=_worker, name="fullmap-motion-exec", daemon=True)
+            self._thread = t
+            t.start()
+            return True
+
+    def poll(self):
+        """返回 (finished, ok, error)；finished=True 时消费本次结果。"""
+        with self._lock:
+            if not self._finished:
+                return False, False, None
+            ok = self._ok
+            err = self._error
+            self._finished = False
+            self._thread = None
+            return True, ok, err
+
+    def cancel(self, motion, timeout_s: float = 0.15) -> bool:
+        """请求立即停止当前后台动作并短暂等待收尾。"""
+        with self._lock:
+            t = self._thread
+            running = self._running
+        if not running and t is None:
+            return False
+        try:
+            if motion is not None and hasattr(motion, "stop"):
+                motion.stop()
+        except Exception:
+            pass
+        if t is not None and t.is_alive():
+            t.join(timeout=max(0.01, float(timeout_s)))
+        with self._lock:
+            self._running = False
+            self._finished = False
+            self._thread = None
+        return True
+
+
 class PlatformPatrolFSM:
     """05 §2.2 八阶段平台巡逻；每次 tick 都从最新黄点/平台观测出发。"""
 
@@ -2234,9 +2318,13 @@ class PlatformPatrolFSM:
                  dwell_repeat_shift: float = DWELL_REPEAT_SHIFT_PX,
                  dwell_stay_prob: float = DWELL_STAY_PROB,
                  interrupt_observe_s=INTERRUPT_OBSERVE_S,
-                 dwell_rng=None, target_rng=None):
+                 dwell_rng=None, target_rng=None,
+                 non_blocking: bool = False):
         self.graph = graph
         self.motion = motion
+        self.non_blocking = bool(non_blocking)
+        self._async_runner = AsyncMotionRunner() if self.non_blocking else None
+        self._async_edge_ctx = None
         # 动态/不可信平台：移动平台在拓扑里是静态节点，反复失败后暂时移出
         # 目标池，到期自动重试（拓扑本身不变，只是巡路目标回避）。
         self.dynamic_threshold = max(1, int(dynamic_threshold))
@@ -2675,21 +2763,24 @@ class PlatformPatrolFSM:
                         "P%d→P%d，首边 %s→P%d" % (
                             pid, self.target_pid, self.edge.action, self.edge.to_id))
 
-    def _execute(self) -> None:
-        edge = self.edge
-        pid = self.current_pid
-        if edge is None or pid is None:
-            self._enter_recover("EXECUTE 缺少动作边或起点", count_edge=False)
-            return
-        from_node = self.graph.nodes.get(pid)
-        to_node = self.graph.nodes.get(edge.to_id)
-        from_bounds = ((from_node.x_min, from_node.x_max) if from_node else None)
-        to_bounds = ((to_node.x_min, to_node.x_max) if to_node else None)
-        self._set_phase(PatrolPhase.EXECUTE,
-                        "P%d → %s → P%d" % (pid, edge.action, edge.to_id))
-        ok = self.motion.execute_edge(
-            edge, from_bounds=from_bounds, to_bounds=to_bounds,
-            from_y=(from_node.y if from_node else None))
+    def is_executing_async(self) -> bool:
+        """非阻塞模式下后台动作线程是否仍在执行。"""
+        return bool(self._async_runner is not None and self._async_runner.is_running())
+
+    def cancel_async(self, timeout_s: float = 0.15) -> bool:
+        """取消正在后台运行的非阻塞动作，并把状态安全回退到 OBSERVE（保留原路径）。"""
+        if self._async_runner is None:
+            return False
+        canceled = self._async_runner.cancel(self.motion, timeout_s=timeout_s)
+        self._async_edge_ctx = None
+        if canceled and self.phase == PatrolPhase.EXECUTE:
+            self.pending = None
+            self.edge = None
+            self.stall_origin = None
+            self._set_phase(PatrolPhase.OBSERVE, "取消后台非阻塞动作，保留路径待续")
+        return canceled
+
+    def _finish_execute(self, edge, pid, ok: bool) -> None:
         if getattr(self.motion, "last_walk_priority_interrupted", False):
             # 攻击优先中断是正常让行：保存原巡路路径（saved_target_pid / saved_path）不丢弃，
             # 绝不拉黑拓扑边、不计边失败、不计地面停滞；打完怪后沿原路径续走。
@@ -2710,6 +2801,42 @@ class PlatformPatrolFSM:
         }
         self._set_phase(PatrolPhase.VERIFY,
                         "窗口 %.2fs · execute_ok=%d" % (self.verify_window, bool(ok)))
+
+    def _execute(self) -> None:
+        if self._async_runner is not None:
+            if self._async_runner.is_running():
+                return
+            if self._async_edge_ctx is not None:
+                finished, ok, _err = self._async_runner.poll()
+                if not finished:
+                    return
+                edge, pid = self._async_edge_ctx
+                self._async_edge_ctx = None
+                self._finish_execute(edge, pid, bool(ok))
+                return
+        edge = self.edge
+        pid = self.current_pid
+        if edge is None or pid is None:
+            self._enter_recover("EXECUTE 缺少动作边或起点", count_edge=False)
+            return
+        from_node = self.graph.nodes.get(pid)
+        to_node = self.graph.nodes.get(edge.to_id)
+        from_bounds = ((from_node.x_min, from_node.x_max) if from_node else None)
+        to_bounds = ((to_node.x_min, to_node.x_max) if to_node else None)
+        self._set_phase(PatrolPhase.EXECUTE,
+                        "P%d → %s → P%d" % (pid, edge.action, edge.to_id))
+        if self._async_runner is not None:
+            self._async_edge_ctx = (edge, pid)
+            from_y = from_node.y if from_node else None
+            self._async_runner.start(
+                lambda: self.motion.execute_edge(
+                    edge, from_bounds=from_bounds, to_bounds=to_bounds,
+                    from_y=from_y))
+            return
+        ok = self.motion.execute_edge(
+            edge, from_bounds=from_bounds, to_bounds=to_bounds,
+            from_y=(from_node.y if from_node else None))
+        self._finish_execute(edge, pid, bool(ok))
 
     def _verify_action(self) -> tuple:
         pending = self.pending or {}
@@ -3148,6 +3275,8 @@ class PlatformPatrolFSM:
           抓绳已见 rope_seen（或执行器已 ok）的 VERIFY 不计动作失败（不再 6 次移出平台）。
         """
         self._combat_since = self._clock()
+        if self.is_executing_async():
+            self.cancel_async()
         if self.pending is not None:
             self.pending["combat_interfered"] = True
 
@@ -3445,7 +3574,7 @@ class PlatformPatrolFSM:
         # 额外空等 2 个主循环 poll_sleep；EXECUTE/POSITIONING 这类阻塞动作、
         # 等待态（VERIFY 未过/OBSERVE 冷却/驻留）与恢复态照旧在本拍结束。
         self._observe(observation)
-        if self._movement_stalled():
+        if not self.is_executing_async() and self._movement_stalled():
             self._enter_recover("位移停滞 3.5s，X/Y 跨度均 <12px", count_edge=False)
             return self.phase
         if self.phase == PatrolPhase.RECOVER:
