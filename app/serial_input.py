@@ -484,6 +484,20 @@ class SerialHidBackend:
                 pass
         self._log(f"[串口] 状态帧发送失败，串口已关闭：{type(exc).__name__}: {exc}")
 
+    @property
+    def link_ok(self) -> bool:
+        """当前串口链路是否可用（已打开、无故障且未处于自动重连中）。"""
+        with self._lock:
+            return (self._ser is not None
+                    and self._fault is None
+                    and not self._reconnecting)
+
+    @property
+    def has_held_inputs(self) -> bool:
+        """当前是否仍有键盘按键或鼠标按键处于按下状态（供空闲关口保护检查）。"""
+        with self._lock:
+            return bool(self._units or self._buttons)
+
     def _ensure_ok(self) -> None:
         if self._fault is not None:
             raise SerialHidError(

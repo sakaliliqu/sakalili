@@ -277,6 +277,10 @@ def normalize_key_name(name: str) -> str:
 SERIAL_IDLE_CLOSE_S = 10.0
 
 
+class PhysicalOutputLost(RuntimeError):
+    """物理串口输出不可用且禁止回退本机 SendInput 时抛出的阻断异常（B1）。"""
+
+
 # --------------------------------------------------------------------------- #
 # 注入核心
 # --------------------------------------------------------------------------- #
@@ -289,20 +293,26 @@ class InputCore:
     - ``background``：Win32 PostMessage，直接投递到指定窗口；
     - ``moonlight``：把 SDL 键盘事件投进 Moonlight 进程，失焦也能送到远端。
 
-    ``serial`` 首次发送时才打开串口；打不开/写入失败会记日志并回退
-    ``foreground``。两个后台后端不可用时同样先补发释放，再回退前台。
+    ``serial`` 首次发送时才打开串口；``allow_local_fallback=False``（默认）时，
+    串口不可用直接抛 ``PhysicalOutputLost``，绝不静默回退本机 ``SendInput``。
     """
 
     BACKENDS = ("serial", "foreground", "background", "moonlight")
 
     def __init__(self, backend: str = "foreground", log_fn=None,
                  serial_port: str | None = None, background_hwnd: int = 0,
-                 background_title: str = "") -> None:
+                 background_title: str = "",
+                 allow_local_fallback: bool | None = None) -> None:
         self._lock = threading.RLock()
+        self._closed = False
         self._held_keys: dict[int, int] = {}      # vk -> 计数（仅前台后端使用）
         self._held_buttons: dict[str, int] = {}   # button -> 计数
         self._log = log_fn or (lambda _text: None)
         self._backend = "foreground"
+        # B1: serial 后端下默认禁止回退本机 SendInput，防止按键误发到控制机前台窗口
+        self._allow_local_fallback = (
+            bool(allow_local_fallback) if allow_local_fallback is not None else False
+        )
         self._ml_disabled_reason = ""
         self._ml: MoonlightKeyboardBackend | None = None
         self._background: BackgroundInputBackend | None = None
@@ -328,6 +338,16 @@ class InputCore:
         self._log(f"[输入] 输入后端={self.backend_label()}")
         threading.Thread(target=self._serial_idle_loop, daemon=True,
                          name="serial-idle-close").start()
+
+    @property
+    def serial_link_ok(self) -> bool:
+        """物理串口链路当前是否健康（S1：供脚本检测重连中/已断线）。"""
+        if self._closed or self._serial_disabled_reason:
+            return False
+        ser = self._serial
+        if ser is None:
+            return self._backend == "serial"
+        return bool(getattr(ser, "link_ok", True))
 
     # ------------------------------ 后端管理 ------------------------------ #
     def backend_label(self) -> str:
@@ -357,10 +377,14 @@ class InputCore:
     def backend_info(self) -> dict:
         reason = (self._ml_disabled_reason or self._background_disabled_reason
                   or self._serial_disabled_reason)
-        active = "foreground" if reason else self._backend
+        if self._backend == "serial" and self._serial_disabled_reason and not self._allow_local_fallback:
+            active = "disabled"
+        else:
+            active = "foreground" if reason else self._backend
         return {"requested": self._backend, "active": active,
                 "label": self.backend_label(),
                 "fallback_reason": reason,
+                "allow_local_fallback": self._allow_local_fallback,
                 "serial_port": self._serial_port,
                 "background_hwnd": self._background_hwnd,
                 "background_title": self._background_title}
@@ -649,6 +673,9 @@ class InputCore:
 
     def _serial_backend(self) -> SerialHidBackend:
         """首次发送时才打开串口（避免多进程抢同一个 COM 口）。"""
+        with self._lock:
+            if self._closed:
+                raise PhysicalOutputLost("InputCore 已关闭，拒绝重新打开串口")
         if self._serial is not None:
             return self._serial
         port = pick_port(self._serial_port)
@@ -659,6 +686,13 @@ class InputCore:
             ser = SerialHidBackend(port, log_fn=self._log)
         except SerialHidError as exc:
             raise SerialHidError(str(exc)) from exc
+        with self._lock:
+            if self._closed:
+                try:
+                    ser.close()
+                except Exception:
+                    pass
+                raise PhysicalOutputLost("InputCore 已关闭，拒绝使用新打开的串口")
         self._serial = ser
         self._serial_port = port
         self._serial_last_used = time.monotonic()
@@ -671,7 +705,18 @@ class InputCore:
         return ser
 
     def _serial_try(self, action) -> bool:
-        """走串口且成功返回 True；未启用或失败（已回退）返回 False。"""
+        """走串口且成功返回 True；未启用或允许回退失败返回 False。
+
+        B1: serial 后端且 allow_local_fallback=False 时，串口已失活或本次发送失败
+        直接抛 PhysicalOutputLost，绝不静默落到本机 SendInput。
+        """
+        with self._lock:
+            if self._closed:
+                raise PhysicalOutputLost("InputCore 已关闭，拒绝发送键鼠输入")
+        if self._backend == "serial" and not self._serial_suspended:
+            if self._serial_disabled_reason and not self._allow_local_fallback:
+                raise PhysicalOutputLost(
+                    f"物理串口输出不可用：{self._serial_disabled_reason}")
         if not self._serial_active():
             return False
         try:
@@ -679,7 +724,9 @@ class InputCore:
                 action(self._serial_backend())
                 self._serial_last_used = time.monotonic()
             return True
-        except Exception as exc:  # noqa: BLE001 - 统一回退前台
+        except PhysicalOutputLost:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 依 allow_local_fallback 决定抛异常或回退
             self._degrade_serial(exc)
             return False
 
@@ -695,10 +742,17 @@ class InputCore:
             with self._serial_io_lock:
                 if self._serial is None:
                     continue
+                ser = self._serial
+                # H3: 底层串口仍有按住的键或鼠标按键时绝不因空闲关闭串口
+                # （避免长按爬绳/持续攻击 >10s 被悄悄松开，以及后续重连卡 1.2s）
+                if (getattr(ser, "has_held_inputs", False)
+                        or bool(getattr(ser, "_units", None))
+                        or bool(getattr(ser, "_buttons", None))):
+                    self._serial_last_used = time.monotonic()
+                    continue
                 idle = time.monotonic() - self._serial_last_used
                 if idle < SERIAL_IDLE_CLOSE_S:
                     continue
-                ser = self._serial
                 self._serial = None
                 try:
                     ser.close()          # 内部先 release_all，避免留下按住的键
@@ -708,10 +762,10 @@ class InputCore:
                       "（下次发送自动重连）")
 
     def _degrade_serial(self, exc: Exception) -> None:
-        """串口打不开/写入失败：释放已按键，永久回退前台 SendInput。"""
-        if self._serial_disabled_reason:
-            return
-        self._serial_disabled_reason = f"{type(exc).__name__}: {exc}"
+        """串口打不开/写入失败：清理串口；禁止回退时抛 PhysicalOutputLost（B1）。"""
+        first = not bool(self._serial_disabled_reason)
+        if first:
+            self._serial_disabled_reason = f"{type(exc).__name__}: {exc}"
         with self._serial_io_lock:
             if self._serial is not None:
                 try:
@@ -723,12 +777,23 @@ class InputCore:
                 except Exception:
                     pass
                 self._serial = None
-        self._log(
-            f"[输入] 物理输出不可用：{self._serial_disabled_reason} → "
-            "已回退前台 SendInput（本次进程剩余键鼠走前台）")
+        if not self._allow_local_fallback:
+            if first:
+                self._log(
+                    f"[输入] 物理输出不可用：{self._serial_disabled_reason} → "
+                    "已禁止回退本机 SendInput（抛出 PhysicalOutputLost）")
+            raise PhysicalOutputLost(
+                f"物理串口输出不可用：{self._serial_disabled_reason}") from exc
+        if first:
+            self._log(
+                f"[输入] 物理输出不可用：{self._serial_disabled_reason} → "
+                "已回退前台 SendInput（本次进程剩余键鼠走前台）")
 
     def close(self) -> None:
-        """脚本退出时调用：关闭串口句柄并还原目标进程内的鼠标捕获补丁。"""
+        """脚本退出时调用：标记已关闭，关闭串口句柄并还原目标进程内的鼠标捕获补丁。"""
+        # H4: 先置 _closed 标志，防止释放/退出窗口期被其他线程重新打开串口或发键
+        with self._lock:
+            self._closed = True
         self._serial_idle_stop.set()
         with self._serial_io_lock:
             if self._serial is not None:
@@ -767,8 +832,10 @@ class InputCore:
             "已回退前台 SendInput（本次进程剩余键鼠走前台）")
 
     # ------------------------------ 底层发送 ------------------------------ #
-    @staticmethod
-    def _send(inputs: list[INPUT]) -> None:
+    def _send(self, inputs: list[INPUT]) -> None:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("InputCore 已关闭，拒绝发送本机 SendInput")
         n = len(inputs)
         if n == 0:
             return
@@ -1530,6 +1597,10 @@ class InputCore:
                 return
             except Exception as exc:
                 self._degrade_background(exc)
+        if self._backend == "serial" and not self._serial_suspended:
+            if self._serial_disabled_reason and not self._allow_local_fallback:
+                raise PhysicalOutputLost(
+                    f"物理串口输出不可用：{self._serial_disabled_reason}")
         if self._serial_active():
             try:
                 ser = self._serial_backend()
@@ -1549,7 +1620,9 @@ class InputCore:
                     self._type_text_warned = True
                     self._log(f"[输入] 物理输出只支持 ASCII，已跳过 {skipped} 个非 ASCII 字符")
                 return
-            except Exception as exc:  # noqa: BLE001 - 回退前台 Unicode 注入
+            except PhysicalOutputLost:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 依 allow_local_fallback 决定抛异常或回退
                 self._degrade_serial(exc)
         if self._backend == "moonlight" and not self._type_text_warned:
             self._type_text_warned = True
@@ -1674,19 +1747,23 @@ class InputCore:
         self._release_background()
         if self._ml is not None:
             self._release_moonlight()
-        for button, vk in _BUTTONS_VK.items():
-            try:
-                if _user32.GetAsyncKeyState(vk) & 0x8000:
-                    _, up_flag, xdata = _BUTTONS[button]
-                    self._send([self._mouse_input(up_flag, data=xdata)])
-            except Exception:
-                pass
-        for vk in range(0x08, 0x100):  # 0x01~0x06 是鼠标键，已单独处理
-            try:
-                if _user32.GetAsyncKeyState(vk) & 0x8000:
-                    self._send([self._key_input(vk, up=True)])
-            except Exception:
-                pass
+        # H5: 仅在实际生效后端为 foreground 时才扫本机 GetAsyncKeyState 并补发 SendInput，
+        # 双机串口部署下不再往控制机发合成按键（也不会把用户正按着的 F12/修饰键强行抬起）。
+        active_backend = self.backend_info().get("active", self._backend)
+        if active_backend == "foreground":
+            for button, vk in _BUTTONS_VK.items():
+                try:
+                    if _user32.GetAsyncKeyState(vk) & 0x8000:
+                        _, up_flag, xdata = _BUTTONS[button]
+                        self._send([self._mouse_input(up_flag, data=xdata)])
+                except Exception:
+                    pass
+            for vk in range(0x08, 0x100):  # 0x01~0x06 是鼠标键，已单独处理
+                try:
+                    if _user32.GetAsyncKeyState(vk) & 0x8000:
+                        self._send([self._key_input(vk, up=True)])
+                except Exception:
+                    pass
         with self._lock:
             self._held_keys.clear()
             self._held_buttons.clear()
@@ -1709,6 +1786,8 @@ class InputStateMonitor:
         self._panic_callbacks: list = []
         self._start_key = "f11"
         self._start_callbacks: list = []
+        self._pause_key = "f10"
+        self._pause_callbacks: list = []
         self.running = False
         self.error = ""
         self._listeners: list = []
@@ -1769,6 +1848,17 @@ class InputStateMonitor:
         """注册「启动脚本」热键（默认 F11）回调；与 panic 互不影响。"""
         self._start_callbacks.append(callback)
 
+    def set_pause_key(self, name: str) -> None:
+        self._pause_key = normalize_key_name(name)
+
+    @property
+    def pause_key(self) -> str:
+        return self._pause_key
+
+    def on_pause(self, callback) -> None:
+        """注册「人工抢权/暂停切换」热键（默认 F10）回调（H7）。"""
+        self._pause_callbacks.append(callback)
+
     # ------------------------------ 事件 -------------------------------- #
     @staticmethod
     def _norm(key) -> str:
@@ -1797,6 +1887,12 @@ class InputStateMonitor:
                     pass
         if first and normalize_key_name(name) == self._start_key:
             for cb in list(self._start_callbacks):
+                try:
+                    cb()
+                except Exception:
+                    pass
+        if first and normalize_key_name(name) == self._pause_key:
+            for cb in list(self._pause_callbacks):
                 try:
                     cb()
                 except Exception:

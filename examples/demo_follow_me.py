@@ -9756,10 +9756,22 @@ def _jump_test_record(platform, rope_x, takeoff_x, pre_x, ok, end_x, note):
         pass
 
 
+def _interruptible_sleep(seconds: float) -> None:
+    """S2: 可中断睡眠——优先走 api.sleep，停止标志置位后立刻返回。"""
+    _api = globals().get("api")
+    if _api is not None and hasattr(_api, "sleep"):
+        _api.sleep(seconds)
+        return
+    time.sleep(max(0.0, float(seconds)))
+
+
 def _jump_test_dismount(mc) -> None:
     """抓住绳后点跳脱绳；连续多次脱不掉时改按 方向+Jump 强脱（朝目标平台内侧，不是下跳）。"""
     st = _FULLMAP_JUMP_TEST
     st["on_rope_n"] = int(st.get("on_rope_n") or 0) + 1
+    dkey = None
+    jump_down = False
+    dir_down = False
     try:
         import fullmap_motion as _fm
         if st["on_rope_n"] > 5:
@@ -9772,17 +9784,28 @@ def _jump_test_dismount(mc) -> None:
                 dkey = _fm.KEY_RIGHT if mid >= float(pos[0]) else _fm.KEY_LEFT
             log("⚠️ [跳抓测试] 连续在绳上脱不掉，改按 %s+Jump 强脱" % dkey)
             mc.driver.key_down(dkey)
+            dir_down = True
             mc.driver.key_down(mc.jump_key)
-            time.sleep(0.25)
-            mc.driver.key_up(mc.jump_key)
-            mc.driver.key_up(dkey)
+            jump_down = True
+            _interruptible_sleep(0.25)
         else:
             mc.driver.key_down(mc.jump_key)
-            time.sleep(0.12)
-            mc.driver.key_up(mc.jump_key)
+            jump_down = True
+            _interruptible_sleep(0.12)
     except Exception:
         pass
-    time.sleep(0.9)
+    finally:
+        if jump_down:
+            try:
+                mc.driver.key_up(mc.jump_key)
+            except Exception:
+                pass
+        if dir_down and dkey is not None:
+            try:
+                mc.driver.key_up(dkey)
+            except Exception:
+                pass
+    _interruptible_sleep(0.9)
 
 
 def _fullmap_jump_test_step(state, mm, now) -> None:
@@ -15071,10 +15094,25 @@ def main():
             log(f"[重连] 初始化失败，本次不自动重连：{type(exc).__name__}: {exc}")
     try:
         while True:
-            # 优雅停止：F12 后置位，尽快跳出主循环，让 finally 释放键鼠并关 COM4
+            # 优雅停止：F12 / 停止按钮后置位，尽快跳出主循环，让 finally 释放键鼠并关 COM4
             _api = globals().get("api")
             if _api is not None and _api.stop_requested():
                 raise SystemExit(0)
+            # H7: 人工抢权（F10 暂停切换）同步到 combat_external_hold，立即让出控制权并松键清锁
+            _ext_hold = bool(_api is not None and hasattr(_api, "is_paused")
+                             and _api.is_paused())
+            state["combat_external_hold"] = _ext_hold
+            if _ext_hold:
+                timed.release_due(state, force=True)
+                _release_inputs(state, "F10 人工抢权暂停")
+                _hard_release_move_keys(state, "F10 人工抢权暂停")
+                if "_patrol_clear_lock" in globals():
+                    try:
+                        _patrol_clear_lock(state)
+                    except Exception:
+                        pass
+                _poll_sleep()
+                continue
             # jc 完全由 UnifiedMonitor 驱动：先判测谎状态，测谎期间不抓快照、不做识别
             _um_jc_tick(state)
             # UM 鼠标目标：只取最新一帧，脚本自己用物理输出发送（桥接不发串口）
@@ -15441,13 +15479,22 @@ def main():
 
     finally:
         # 正常退出/异常退出统一兜底：Z 与可能还按着的方向键都要抬起；
-        # 被强杀时由脚本宿主 release_all 兜底
+        # H2: kb.up / release_all_keys 不再被 ScriptStopped 拦截，finally 补全释放
         _release_inputs(state, "脚本退出")
+        try:
+            kb.release_all_keys()
+        except Exception:
+            pass
 
 
 # ==== 入口 ====
+_PhysicalOutputLost = globals().get("PhysicalOutputLost")
 try:
     main()
-except Exception:
+except Exception as _exc:
+    if _PhysicalOutputLost is not None and isinstance(_exc, _PhysicalOutputLost):
+        log(f"⛔ 物理串口输出中断，已立即停机（禁止回退本机 SendInput）：{_exc}")
+        _notify_script_stopped(f"物理输出中断：{_exc}")
+        raise
     log("脚本异常终止：\n" + traceback.format_exc())
     _notify_script_stopped("未捕获异常终止")

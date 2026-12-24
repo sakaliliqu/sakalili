@@ -361,6 +361,16 @@ class DetectWorker(QObject):
         self._device = None if value in ("", "auto") else value
 
     def run(self) -> None:
+        # H8: 识别子线程内限制 OpenCV 与 PyTorch 线程数，避免与 GUI/小地图/OCR 争抢 CPU
+        try:
+            cv2.setNumThreads(1)
+        except Exception:
+            pass
+        try:
+            import torch
+            torch.set_num_threads(min(4, max(1, (os.cpu_count() or 4) // 2)))
+        except Exception:
+            pass
         while True:
             item = self._queue.get()
             if item[0] == "quit":
@@ -1016,10 +1026,12 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
         self.bridge.panic.connect(self._on_panic)
         self.bridge.start_script.connect(self._on_start_hotkey)
         self.bridge.script_done.connect(self._on_script_done)
-        self.core = InputCore(log_fn=self._log_script,
-                              serial_port=str(self.key_config.get("serial_port") or ""),
-                              background_hwnd=int(self.capture_config.get("hwnd") or 0),
-                              background_title=str(self.capture_config.get("title") or ""))
+        self.core = InputCore(
+            log_fn=self._log_script,
+            serial_port=str(self.key_config.get("serial_port") or ""),
+            background_hwnd=int(self.capture_config.get("hwnd") or 0),
+            background_title=str(self.capture_config.get("title") or ""),
+            allow_local_fallback=bool(self.key_config.get("allow_local_fallback", False)))
         self.core.set_backend(
             str(self.key_config.get("input_backend") or "serial"), log=False)
         # 手动键鼠转发：只在勾选且脚本/UGP1 未占用时运行

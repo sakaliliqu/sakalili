@@ -70,10 +70,42 @@ def _redirect_output() -> None:
         sys.stderr = target
 
 
+def _register_console_ctrl_handler(cleanup_fn) -> None:
+    """S4: 注册 Windows SetConsoleCtrlHandler，控制台关闭时立刻释放主进程串口键鼠。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+        def _handler(_ctrl_type: int) -> bool:
+            try:
+                cleanup_fn()
+            except Exception:
+                pass
+            return False
+
+        cb = handler_type(_handler)
+        if kernel32.SetConsoleCtrlHandler(cb, True):
+            # 持有引用避免被 GC 回收导致 ctypes 回调崩溃
+            globals()["_MAIN_CONSOLE_CTRL_CB"] = cb
+    except Exception:
+        pass
+
+
 def main() -> int:
     internal = _run_internal_mode(sys.argv[1:])
     if internal is not None:
         return internal
+
+    # H8: 限制 OpenCV 内部线程池，避免与 YOLO / OCR 线程争抢 CPU 导致 GUI 卡顿
+    try:
+        import cv2
+        cv2.setNumThreads(1)
+    except Exception:
+        pass
 
     _redirect_output()
     if FROZEN:
@@ -104,6 +136,22 @@ def main() -> int:
     sys.excepthook = _excepthook
 
     window = MainWindow()
+
+    def _on_console_close() -> None:
+        try:
+            window.script_runner.stop(wait=0.5)
+        except Exception:
+            pass
+        try:
+            window.core.release_all()
+        except Exception:
+            pass
+        try:
+            window.core.close()
+        except Exception:
+            pass
+
+    _register_console_ctrl_handler(_on_console_close)
     window.showMaximized()
     return app.exec()
 

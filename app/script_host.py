@@ -28,7 +28,7 @@ import threading
 import traceback
 from ctypes import wintypes
 
-from .input_api import InputCore, get_monitor
+from .input_api import InputCore, PhysicalOutputLost, get_monitor
 from .key_config import load_key_config
 from .minimap_state import MinimapAPI
 from .paths import app_dir
@@ -382,11 +382,67 @@ def build_namespace(api: ScriptInputAPI, path: str) -> dict:
         "sleep": api.sleep,
         "log": api.log,
         "ScriptStopped": ScriptStopped,
+        "PhysicalOutputLost": PhysicalOutputLost,
     }
+
+
+def _watch_stdin_commands(on_stop, on_pause_toggle, on_set_pause,
+                          stream=None) -> None:
+    """H1/H7: 监听父进程通过 stdin 管道发来的控制指令（STOP / PAUSE / RESUME / TOGGLE_PAUSE）。"""
+    src = sys.stdin if stream is None else stream
+    if src is None:
+        return
+    try:
+        for raw in src:
+            cmd = str(raw).strip().upper()
+            if not cmd:
+                continue
+            if cmd == "STOP":
+                on_stop()
+                return
+            if cmd == "TOGGLE_PAUSE":
+                on_pause_toggle()
+            elif cmd == "PAUSE":
+                on_set_pause(True)
+            elif cmd == "RESUME":
+                on_set_pause(False)
+    except Exception:
+        pass
+
+
+_CONSOLE_CTRL_HANDLER_REF = None
+
+
+def _register_console_ctrl_handler(on_stop) -> None:
+    """S4: 注册 Windows SetConsoleCtrlHandler，控制台直接关闭时立刻释放键鼠。"""
+    global _CONSOLE_CTRL_HANDLER_REF
+    if sys.platform != "win32":
+        return
+    try:
+        handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+        def _handler(_ctrl_type: int) -> bool:
+            try:
+                on_stop()
+            except Exception:
+                pass
+            return False  # 继续走系统默认关闭流程
+
+        cb = handler_type(_handler)
+        if _kernel32.SetConsoleCtrlHandler(cb, True):
+            _CONSOLE_CTRL_HANDLER_REF = cb
+    except Exception:
+        pass
 
 
 def main(argv: list[str]) -> int:
     force_utf8_stdio()
+    # H8: 限制 OpenCV 内部线程池为 1，避免与主进程/YOLO/OCR 线程争抢 CPU
+    try:
+        import cv2
+        cv2.setNumThreads(1)
+    except Exception:
+        pass
     if len(argv) < 3:
         _out("用法: python -m app.script_host <脚本路径> [父进程PID]")
         return 2
@@ -403,15 +459,17 @@ def main(argv: list[str]) -> int:
         log_fn=_out,
         serial_port=str(cfg.get("serial_port") or ""),
         background_hwnd=int(capture_cfg.get("hwnd") or 0),
-        background_title=str(capture_cfg.get("title") or ""))
+        background_title=str(capture_cfg.get("title") or ""),
+        allow_local_fallback=bool(cfg.get("allow_local_fallback", False)))
     monitor = get_monitor()
     if not monitor.start():
         _out(f"[host] 键鼠监听不可用（input_state 只能读到空状态）: {monitor.error}")
 
-    # 优雅停止：子进程自己的全局监听也会收到 F12 → 立即释放键鼠 + 置停止标志，
+    # 优雅停止：F12 或主程序 stdin STOP 管道置位 → 立即释放键鼠 + 置停止标志，
     # 主循环下一次 api 调用抛 ScriptStopped unwind，finally 里 release_all+close
     # 主动释放 COM4，主程序补发就不会和子进程抢串口（PermissionError/补发延迟）。
     stop_event = threading.Event()
+    pause_event = threading.Event()
 
     def _on_panic_stop() -> None:
         if stop_event.is_set():
@@ -426,7 +484,33 @@ def main(argv: list[str]) -> int:
         except Exception:
             pass
 
+    def _set_pause(paused: bool) -> None:
+        if paused:
+            if not pause_event.is_set():
+                pause_event.set()
+                try:
+                    core.release_all()
+                except Exception:
+                    pass
+                _out("[脚本] 人工抢权暂停（F10）：已释放键鼠，再按 F10 恢复挂机")
+        else:
+            if pause_event.is_set():
+                pause_event.clear()
+                _out("[脚本] 人工抢权解除（F10）：恢复挂机")
+
+    def _on_pause_toggle() -> None:
+        _set_pause(not pause_event.is_set())
+
     monitor.on_panic(_on_panic_stop)
+    monitor.on_pause(_on_pause_toggle)
+    _register_console_ctrl_handler(_on_panic_stop)
+
+    # H1/H7: 监听父进程 stdin 控制管道（点 GUI「停止」按钮时立即生效，不依赖 pynput）
+    threading.Thread(
+        target=_watch_stdin_commands,
+        args=(_on_panic_stop, _on_pause_toggle, _set_pause),
+        daemon=True, name="stdin-control",
+    ).start()
 
     if parent_pid:
         threading.Thread(
@@ -434,7 +518,8 @@ def main(argv: list[str]) -> int:
             daemon=True, name="parent-watchdog",
         ).start()
 
-    api = ScriptInputAPI(core, monitor, _out, stop_event=stop_event)
+    api = ScriptInputAPI(core, monitor, _out,
+                         stop_event=stop_event, pause_event=pause_event)
     namespace = build_namespace(api, path)
 
     code = 0
@@ -446,6 +531,10 @@ def main(argv: list[str]) -> int:
     except ScriptStopped:
         # 优雅停止：主循环被 check_stop 中断，finally 已释放键鼠并关串口
         code = 0
+    except PhysicalOutputLost as exc:
+        # B1: 物理串口失活且禁止回退本机 SendInput，立即停机告警
+        _out(f"[host] ⛔ 物理输出中断，已安全停机（未回退本机 SendInput）：{exc}")
+        code = 3
     except BaseException:
         _out("[host] 脚本抛出异常:\n" + traceback.format_exc().rstrip())
         code = 1

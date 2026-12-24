@@ -134,9 +134,11 @@ def publish(zone, image_size, markers, seq: int, settings: dict | None = None,
     实现：先更新内存 _pending，再按时间闸决定是否立即落盘。
     这样 12fps 屏幕模式和 60fps 采集卡模式都会被压到 ≤25Hz 真正写盘。
     """
+    now_mono = time.monotonic()
     payload = {
         "version": int(seq),
         "updated_at": time.time(),
+        "updated_mono": now_mono,
         "seq": int(seq),
         "source": str(source),
         "zone": [int(v) for v in zone] if zone else None,
@@ -155,7 +157,7 @@ def publish(zone, image_size, markers, seq: int, settings: dict | None = None,
     shm_ok = _shm_ipc.write_channel(target, payload)
     _pending[target] = payload
 
-    now = time.monotonic()
+    now = now_mono
     last = _last_flush_at.get(target, 0.0)
     interval = _JSON_BACKUP_INTERVAL_S if shm_ok else _DIRTY_INTERVAL_S
     if now - last >= interval:
@@ -171,6 +173,9 @@ class MinimapSnapshot:
     def __init__(self, raw: dict) -> None:
         self.seq = int(raw.get("seq", 0))
         self.ts = float(raw.get("updated_at", 0.0))
+        # S3: 单调时钟时间戳（同机跨进程安全，不受 NTP 系统校时跳变影响）
+        _mono = raw.get("updated_mono")
+        self.mono_ts = float(_mono) if _mono is not None else None
         self.source = str(raw.get("source", "screen"))
         self.zone = tuple(int(v) for v in raw["zone"]) if raw.get("zone") else None
         self.image_size = (tuple(int(v) for v in raw["image_size"])
@@ -184,6 +189,8 @@ class MinimapSnapshot:
 
     @property
     def age_ms(self) -> float:
+        if self.mono_ts is not None:
+            return max(0.0, (time.monotonic() - self.mono_ts) * 1000.0)
         return (time.time() - self.ts) * 1000.0
 
     @property

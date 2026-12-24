@@ -468,6 +468,303 @@ def _test_non_blocking_fsm() -> None:
     print("[PASS] regression: non-blocking PlatformPatrolFSM, request_cancel & spatial jitter")
 
 
+def _test_security_boundary_fixes() -> None:
+    """验证安全边界与并发审核修复：B1 / H1 / H2 / H3 / H4 / H5 / H7 / S1 / S3。"""
+    import ctypes
+    import io
+    import threading
+    import time
+    import types
+
+    # Linux 离线环境兼容：临时 stub WinDLL / WINFUNCTYPE / wintypes，以便直接导入真实 app.input_api / script_runner / script_host
+    orig_windll = getattr(ctypes, "WinDLL", None)
+    orig_winfunctype = getattr(ctypes, "WINFUNCTYPE", None)
+    orig_wintypes = sys.modules.get("ctypes.wintypes")
+    orig_attr_wintypes = getattr(ctypes, "wintypes", None)
+
+    class _DummyFunc:
+        argtypes = ()
+        restype = None
+
+        def __call__(self, *args, **kwargs):
+            return 0
+
+    class _DummyDLL:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def __getattr__(self, _name):
+            return _DummyFunc()
+
+    if sys.platform != "win32":
+        ctypes.WinDLL = _DummyDLL
+        ctypes.WINFUNCTYPE = ctypes.CFUNCTYPE
+        wt = types.ModuleType("ctypes.wintypes")
+        wt.DWORD = ctypes.c_uint32
+        wt.WORD = ctypes.c_uint16
+        wt.BOOL = ctypes.c_int
+        wt.LONG = ctypes.c_long
+        wt.HWND = ctypes.c_void_p
+        wt.HANDLE = ctypes.c_void_p
+        wt.WPARAM = ctypes.c_size_t
+        wt.LPARAM = ctypes.c_ssize_t
+        wt.ULONG_PTR = ctypes.c_size_t
+        wt.RECT = type("RECT", (ctypes.Structure,), {
+            "_fields_": [("left", ctypes.c_long), ("top", ctypes.c_long),
+                         ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+        })
+        wt.POINT = type("POINT", (ctypes.Structure,), {
+            "_fields_": [("x", ctypes.c_long), ("y", ctypes.c_long)]
+        })
+        wt.UINT = ctypes.c_uint
+        wt.INT = ctypes.c_int
+        wt.SHORT = ctypes.c_short
+        wt.BYTE = ctypes.c_ubyte
+        wt.LPCWSTR = ctypes.c_wchar_p
+        wt.LPWSTR = ctypes.c_wchar_p
+        wt.LPVOID = ctypes.c_void_p
+        wt.LPCVOID = ctypes.c_void_p
+        wt.HDC = ctypes.c_void_p
+        wt.HBITMAP = ctypes.c_void_p
+        wt.HGDIOBJ = ctypes.c_void_p
+        wt.HMODULE = ctypes.c_void_p
+        wt.HINSTANCE = ctypes.c_void_p
+        wt.WCHAR = ctypes.c_wchar
+        wt.MAX_PATH = 260
+        wt.__getattr__ = lambda _n: ctypes.c_void_p
+        sys.modules["ctypes.wintypes"] = wt
+        ctypes.wintypes = wt
+
+    stubbed_mods: list[str] = []
+    for _opt in ("numpy", "PIL", "PIL.Image"):
+        if _opt not in sys.modules:
+            try:
+                __import__(_opt)
+            except ImportError:
+                sys.modules[_opt] = types.ModuleType(_opt)
+                stubbed_mods.append(_opt)
+
+    try:
+        import app.input_api as ia
+        import app.minimap_state as ms_mod
+        import app.script_host as sh
+        import app.script_runner as sr
+
+        # --- B1: 串口故障禁止回退本机 SendInput，抛 PhysicalOutputLost 且 _send 调用次数为 0 ---
+        send_calls: list = []
+
+        class _FailingSerial:
+            def __init__(self):
+                self._units = set()
+                self._buttons = set()
+                self.closed = False
+                self.released = 0
+
+            @property
+            def has_held_inputs(self):
+                return bool(self._units or self._buttons)
+
+            @property
+            def link_ok(self):
+                return not self.closed
+
+            def key_down(self, _k):
+                raise ia.SerialHidError("simulated write failure")
+
+            def key_up(self, _k):
+                raise ia.SerialHidError("simulated write failure")
+
+            def release_all(self):
+                self.released += 1
+                self._units.clear()
+                self._buttons.clear()
+
+            def force_release_all(self, _extra=()):
+                self.released += 1
+                return {"released": 0}
+
+            def close(self):
+                self.closed = True
+
+        core_b1 = ia.InputCore(backend="serial", allow_local_fallback=False)
+        core_b1._send = lambda inputs: send_calls.append(inputs)
+        core_b1._serial = _FailingSerial()
+        try:
+            caught = False
+            try:
+                core_b1.key_down("z")
+            except ia.PhysicalOutputLost:
+                caught = True
+            assert caught, "B1: first key_down on serial failure must raise PhysicalOutputLost"
+            assert len(send_calls) == 0, f"B1: _send must not be called, got {len(send_calls)}"
+
+            # 第二次调用同样必须抛 PhysicalOutputLost，绝不静默落到本机 SendInput
+            caught2 = False
+            try:
+                core_b1.key_down("z")
+            except ia.PhysicalOutputLost:
+                caught2 = True
+            assert caught2, "B1: subsequent key_down must still raise PhysicalOutputLost"
+            assert len(send_calls) == 0, f"B1: _send called on second key_down: {len(send_calls)}"
+        finally:
+            core_b1.close()
+
+        # --- H3: 按住键期间空闲关闭循环不得关闭串口 ---
+        class _HealthySerial:
+            def __init__(self):
+                self._units = {0x1D}  # 模拟按住 z 键
+                self._buttons = set()
+                self.closed = False
+                self.up_keys: list[str] = []
+                self.released_all = 0
+
+            @property
+            def has_held_inputs(self):
+                return bool(self._units or self._buttons)
+
+            @property
+            def link_ok(self):
+                return not self.closed
+
+            def key_down(self, _k):
+                self._units.add(0x1D)
+
+            def key_up(self, k):
+                self.up_keys.append(k)
+                self._units.discard(0x1D)
+
+            def mouse_up(self, _b):
+                self._buttons.clear()
+
+            def release_all(self):
+                self.released_all += 1
+                self._units.clear()
+                self._buttons.clear()
+
+            def force_release_all(self, _extra=()):
+                self.released_all += 1
+                return {"ok": True}
+
+            def close(self):
+                self.closed = True
+
+        core_h3 = ia.InputCore(backend="serial", allow_local_fallback=False)
+        ser_h3 = _HealthySerial()
+        core_h3._serial = ser_h3
+        core_h3._serial_last_used = time.monotonic() - (ia.SERIAL_IDLE_CLOSE_S + 5.0)
+        try:
+            time.sleep(0.65)  # 让 _serial_idle_loop 至少跑一轮
+            assert core_h3._serial is ser_h3 and not ser_h3.closed, (
+                "H3: serial port must NOT be closed while a key is held"
+            )
+            # H5: serial 模式下 force_release_all 不得扫描并调用本机 _send
+            h5_sends: list = []
+            core_h3._send = lambda inputs: h5_sends.append(inputs)
+            core_h3.force_release_all()
+            assert len(h5_sends) == 0, f"H5: force_release_all in serial mode must not call _send: {h5_sends}"
+        finally:
+            core_h3.close()
+
+        # --- H4: close() 之后再调 key_down 必须抛异常且不得重新打开串口 ---
+        reopen_calls = []
+        core_h4 = ia.InputCore(backend="serial", allow_local_fallback=False)
+        core_h4.close()
+        orig_pick = ia.pick_port
+        ia.pick_port = lambda _p="": (reopen_calls.append(1) or "COM_SHOULD_NOT_OPEN")
+        try:
+            closed_caught = False
+            try:
+                core_h4.key_down("z")
+            except ia.PhysicalOutputLost:
+                closed_caught = True
+            assert closed_caught, "H4: key_down after close() must raise PhysicalOutputLost"
+            assert len(reopen_calls) == 0, "H4: close() must prevent reopening serial port"
+        finally:
+            ia.pick_port = orig_pick
+
+        # --- H2: stop_event 置位后，kb.down 抛 ScriptStopped，但 kb.up / release / release_all_keys 必须放行 ---
+        core_h2 = ia.InputCore(backend="serial", allow_local_fallback=False)
+        ser_h2 = _HealthySerial()
+        core_h2._serial = ser_h2
+        stop_ev = threading.Event()
+        pause_ev = threading.Event()
+        mon = ia.InputStateMonitor()
+        api_h2 = sr.ScriptInputAPI(core_h2, mon, lambda _m: None,
+                                   stop_event=stop_ev, pause_event=pause_ev)
+        try:
+            stop_ev.set()
+            down_blocked = False
+            try:
+                api_h2.keyboard.down("z")
+            except sr.ScriptStopped:
+                down_blocked = True
+            assert down_blocked, "H2: kb.down must raise ScriptStopped after stop_event.set()"
+            api_h2.keyboard.up("z")
+            api_h2.keyboard.release("left")
+            api_h2.keyboard.release_all_keys()
+            api_h2.mouse.up("left")
+            assert "z" in ser_h2.up_keys and "left" in ser_h2.up_keys, (
+                f"H2: kb.up / release must reach serial after stop: {ser_h2.up_keys}"
+            )
+            assert ser_h2.released_all >= 1, "H2: release_all_keys must execute after stop"
+            # S1: api.link_ok()
+            assert api_h2.link_ok() is True
+        finally:
+            core_h2.close()
+
+        # --- H1 & H7: stdin 控制管道 PAUSE / RESUME / STOP 立即生效 ---
+        events_log: list[str] = []
+        sh._watch_stdin_commands(
+            on_stop=lambda: events_log.append("STOP"),
+            on_pause_toggle=lambda: events_log.append("TOGGLE"),
+            on_set_pause=lambda p: events_log.append("PAUSE" if p else "RESUME"),
+            stream=io.StringIO("PAUSE\nRESUME\nTOGGLE_PAUSE\nSTOP\nIGNORED\n"),
+        )
+        assert events_log == ["PAUSE", "RESUME", "TOGGLE", "STOP"], (
+            f"H1/H7: unexpected stdin command sequence: {events_log}"
+        )
+
+        # --- S3: MinimapSnapshot.age_ms 优先单调时钟，不受墙钟跳变影响 ---
+        snap_s3 = ms_mod.MinimapSnapshot({
+            "seq": 1,
+            "updated_at": time.time() + 3600.0,  # 模拟墙钟向前跳变 1 小时
+            "updated_mono": time.monotonic() - 0.05,
+            "markers": [],
+        })
+        assert 20.0 <= snap_s3.age_ms <= 500.0, f"S3: monotonic age_ms broken: {snap_s3.age_ms}"
+
+        print("[PASS] regression: security boundaries & concurrency (B1/H1/H2/H3/H4/H5/H7/S1/S3)")
+    finally:
+        for _m in stubbed_mods:
+            sys.modules.pop(_m, None)
+        if sys.platform != "win32":
+            if orig_windll is None:
+                try:
+                    delattr(ctypes, "WinDLL")
+                except Exception:
+                    pass
+            else:
+                ctypes.WinDLL = orig_windll
+            if orig_winfunctype is None:
+                try:
+                    delattr(ctypes, "WINFUNCTYPE")
+                except Exception:
+                    pass
+            else:
+                ctypes.WINFUNCTYPE = orig_winfunctype
+            if orig_wintypes is None:
+                sys.modules.pop("ctypes.wintypes", None)
+            else:
+                sys.modules["ctypes.wintypes"] = orig_wintypes
+            if orig_attr_wintypes is None:
+                try:
+                    delattr(ctypes, "wintypes")
+                except Exception:
+                    pass
+            else:
+                ctypes.wintypes = orig_attr_wintypes
+
+
 def main() -> int:
     _step_py_compile()
     _step_builtin_selftests()
@@ -480,6 +777,7 @@ def main() -> int:
     _test_shm_ipc_cross_process()
     _test_p9_coordinator()
     _test_non_blocking_fsm()
+    _test_security_boundary_fixes()
     print("ALL PATROL REGRESSION TESTS PASSED.")
     return 0
 

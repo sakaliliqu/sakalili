@@ -48,14 +48,17 @@ class ScriptInputAPI:
     """注入到脚本运行环境的对象，通过 `api` / `kb` / `ms` / `input_state` 使用。"""
 
     def __init__(self, core: InputCore, monitor: InputStateMonitor, log_fn,
-                 stop_event: "threading.Event | None" = None) -> None:
+                 stop_event: "threading.Event | None" = None,
+                 pause_event: "threading.Event | None" = None) -> None:
         self._core = core
         self._monitor = monitor
         self._log_fn = log_fn
-        # 子进程优雅停止：script_host 注册的 F12 回调置位后，check_stop() 抛
+        # 子进程优雅停止：script_host 注册的 F12 / stdin STOP 回调置位后，check_stop() 抛
         # ScriptStopped unwind 主循环，让 script_host 的 finally 跑 release_all+close，
         # 主动释放 COM4，避免主程序补发和子进程抢串口导致 PermissionError/补发延迟。
         self._stop_event = stop_event
+        # H7: 人工抢权/暂停事件（F10 或主程序控制管道切换）
+        self._pause_event = pause_event
         self.mouse = _MouseAPI(self)
         self.keyboard = _KeyboardAPI(self)
         self.input_state = _InputStateAPI(self)
@@ -69,12 +72,28 @@ class ScriptInputAPI:
 
     # ------------------------------ 基础设施 ------------------------------ #
     def check_stop(self) -> None:
-        """F12 置位后抛 ScriptStopped，unwind 主循环走 script_host 的 finally 释放。"""
+        """F12 / 停止信号置位后抛 ScriptStopped，unwind 主循环走 script_host 的 finally 释放。"""
         if self._stop_event is not None and self._stop_event.is_set():
             raise ScriptStopped()
 
     def stop_requested(self) -> bool:
         return bool(self._stop_event is not None and self._stop_event.is_set())
+
+    def is_paused(self) -> bool:
+        """H7: 是否处于人工抢权/暂停状态（F10 切换）。"""
+        return bool(self._pause_event is not None and self._pause_event.is_set())
+
+    def set_paused(self, paused: bool) -> None:
+        if self._pause_event is None:
+            return
+        if paused:
+            self._pause_event.set()
+        else:
+            self._pause_event.clear()
+
+    def link_ok(self) -> bool:
+        """S1: 物理串口链路当前是否健康（重连中或已断线返回 False）。"""
+        return bool(getattr(self._core, "serial_link_ok", True))
 
     def sleep(self, seconds: float) -> None:
         """可中断睡眠：停止标志置位后提前返回，让主循环尽快退出释放串口。"""
@@ -127,7 +146,8 @@ class _MouseAPI:
         self._api._core_or_stop().mouse_down(button)
 
     def up(self, button: str = "left") -> None:
-        self._api._core_or_stop().mouse_up(button)
+        # H2: 释放操作不经过 _core_or_stop，保证停止标志置位后 finally 里的抬键仍能执行
+        self._api._core.mouse_up(button)
 
     def click(self, button: str = "left", count: int = 1,
               interval: float = 0.05, **kwargs) -> None:
@@ -178,13 +198,15 @@ class _KeyboardAPI:
         self._api._core_or_stop().key_down(key)
 
     def up(self, key: str) -> None:
-        self._api._core_or_stop().key_up(key)
+        # H2: 释放操作不经过 _core_or_stop，保证停止标志置位后 finally 里的抬键仍能执行
+        self._api._core.key_up(key)
 
     def press(self, *keys: str) -> None:
         self._api._core_or_stop().press(*keys)
 
     def release(self, *keys: str) -> None:
-        self._api._core_or_stop().release(*keys)
+        # H2: 同上，释放类操作始终放行
+        self._api._core.release(*keys)
 
     def tap(self, key: str, times: int = 1, interval: float = 0.05) -> None:
         self._api._core_or_stop().tap(key, times, interval)
@@ -201,7 +223,8 @@ class _KeyboardAPI:
         self._api._core_or_stop().replace_text(text, interval)
 
     def release_all_keys(self) -> None:
-        self._api._core_or_stop().release_all_keys()
+        # H2: 停止后兜底全释放始终放行
+        self._api._core.release_all_keys()
 
 
 class _InputStateAPI:
@@ -329,7 +352,7 @@ class ScriptRunner:
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
@@ -343,14 +366,32 @@ class ScriptRunner:
             )
             self._reader.start()
 
-    def stop(self, wait: float = 0.0) -> bool:
-        """强杀脚本进程。
+    @staticmethod
+    def _send_control_cmd(proc: subprocess.Popen | None, cmd: str) -> bool:
+        """H1/H7: 通过 stdin 控制管道向子进程发送指令（STOP / PAUSE / RESUME / TOGGLE_PAUSE）。"""
+        if proc is None or proc.poll() is not None:
+            return False
+        pipe = getattr(proc, "stdin", None)
+        if pipe is None:
+            return False
+        try:
+            pipe.write(f"{cmd}\n")
+            pipe.flush()
+            return True
+        except Exception:
+            return False
 
-        wait=0（GUI 默认）：锁内只做「标记 stopped + 取进程」，锁外 terminate，
-        补发键位释放丢到后台 daemon 线程后立即返回。补发会按需打开串口
-        （首次打开要等 1.2s 稳定）或走 Moonlight 远端（每键最长 3s），
-        这些 I/O 绝不能占用调用线程（UI 线程），也不能占着 self._lock。
-        真正的收尾（等进程退出、写日志、恢复按钮）由读取线程完成。
+    def toggle_pause(self) -> bool:
+        """H7: 通知运行中的子进程切换人工抢权/暂停状态。"""
+        with self._lock:
+            proc = self._proc
+        return self._send_control_cmd(proc, "TOGGLE_PAUSE")
+
+    def stop(self, wait: float = 0.0) -> bool:
+        """停止脚本进程：先经 stdin 管道发 STOP 触发优雅释放，超时再强杀兜底（H1）。
+
+        wait=0（GUI 默认）：锁内只做「标记 stopped + 取进程」，锁外发 STOP 并把
+        宽限等待与补发键位释放丢到后台 daemon 线程后立即返回，绝不阻塞 UI 线程。
         wait>0：阻塞等待最多 wait 秒，超时再 kill，用于命令行/测试场景。
         返回是否已确认结束（非阻塞模式返回 True 表示终止请求已发出）。
         """
@@ -360,9 +401,6 @@ class ScriptRunner:
                 proc = None
             if proc is not None:
                 self._run["stopped"] = True
-        # wait<=0（GUI 默认）：不在 UI 线程 terminate。先让后台线程给子进程一个宽限期，
-        # 子进程自己的 F12 监听会触发释放键鼠+干净退出（释放 COM4），超时仍未退再强杀兜底。
-        # 这样主程序补发不会因子进程占着 COM4 而失败/延迟（PermissionError）。
         if proc is None:
             if wait <= 0:
                 self._release_async(None)
@@ -370,6 +408,8 @@ class ScriptRunner:
             self._release_stuck_input()
             self._release_moonlight_held()
             return True
+        # H1: 无论点「停止」按钮还是 F12，先通过 stdin 管道立即通知子进程置 stop_event 并释放键鼠
+        self._send_control_cmd(proc, "STOP")
         if wait <= 0:
             self._release_async(proc)
             return True
