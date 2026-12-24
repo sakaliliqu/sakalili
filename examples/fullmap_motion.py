@@ -628,6 +628,24 @@ class MotionController:
         """
         self.last_walk_priority_interrupted = False
         self.last_walk_dir = None
+        _prev_rope_critical = self.rope_critical
+        self.rope_critical = False
+        try:
+            return self._walk_to_x_body(
+                target_x, tolerance=tolerance, timeout_sec=timeout_sec,
+                platform_bounds=platform_bounds, safe_margin=safe_margin,
+                speed_scale=speed_scale, arrive_jitter_px=arrive_jitter_px,
+                early_takeoff_x=early_takeoff_x)
+        finally:
+            self.rope_critical = _prev_rope_critical
+
+    def _walk_to_x_body(self, target_x: float, tolerance: float = WALK_TOL,
+                        timeout_sec: float = WALK_TIMEOUT,
+                        platform_bounds: Optional[Tuple[float, float]] = None,
+                        safe_margin: Optional[float] = None,
+                        speed_scale: float = 1.0,
+                        arrive_jitter_px: float = 0.0,
+                        early_takeoff_x: Optional[float] = None) -> bool:
         if safe_margin is None:
             safe_margin = effective_safe_margin(self.speed_pct)
         if platform_bounds:
@@ -1743,13 +1761,28 @@ class MotionController:
             return True
         if self._cancel_requested or self.last_walk_priority_interrupted:
             return False
-        # 首跳为原地垂直跳（dir_key=None）且未抓中：等落地后朝绳轴方向轻推重抓一次
+        # 首跳为原地垂直跳（dir_key=None）且未抓中：16px 量化格内读数差 0px 也可能真偏 ±6~8px，
+        # 不再受 >3px 限制，直接按首选方向 → 反方向各做一次短推扫绳重抓。
         if dir_key is None:
-            self._wait_rope_fall_landing(timeout_sec=0.5)
+            self._wait_rope_fall_landing(timeout_sec=0.45)
             cur_after = _best_x(self._pos())
-            if cur_after is not None and abs(rope_x - cur_after) > 3.0:
-                nudge_dir = KEY_RIGHT if rope_x >= cur_after else KEY_LEFT
-                return _do_grab_jump(nudge_dir)
+            first_dir = (KEY_RIGHT if (cur_after is not None and rope_x >= cur_after)
+                         else KEY_LEFT)
+            second_dir = KEY_LEFT if first_dir == KEY_RIGHT else KEY_RIGHT
+            if _do_grab_jump(first_dir):
+                return True
+            if self._cancel_requested or self.last_walk_priority_interrupted:
+                return False
+            self._wait_rope_fall_landing(timeout_sec=0.45)
+            if _do_grab_jump(second_dir):
+                return True
+        if not self._cancel_requested and not self.last_walk_priority_interrupted:
+            _cx_fail = _best_x(self._pos())
+            self.log("⚠️ [跳抓失败] P%s->P%s 当前x=%s 绳x=%.0f 差=%s（已尝试垂直+左右扫绳）" % (
+                getattr(edge, "from_id", "?"), getattr(edge, "to_id", "?"),
+                ("%.0f" % _cx_fail) if _cx_fail is not None else "None",
+                rope_x,
+                ("%+.0fpx" % (_cx_fail - rope_x)) if _cx_fail is not None else "?"))
         return False
 
     @staticmethod

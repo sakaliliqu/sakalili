@@ -4530,6 +4530,9 @@ def _realme_prior_filter(state, snap, candidates, mm):
     if state.get("dl_phase") in ("JUMP_SWITCH_DOWN", "DROP_DOWN", "ALIGN"):
         gate_x = max(gate_x, 120.0)
         gate_y = max(gate_y, 130.0)
+    if state.get("fullmap_phase") in ("EXECUTE", "VERIFY", "RECOVER"):
+        gate_x = max(gate_x, 180.0)
+        gate_y = max(gate_y, 220.0)
     # 把当前门控椭圆（中心 + 半径，采集帧坐标）留给宿主可视化
     state["rp_gate"] = (acx, acy, gate_x, gate_y)
 
@@ -4600,6 +4603,32 @@ def _realme_prior_filter(state, snap, candidates, mm):
         state["rp_stamp"] = stamp
         state["rp_result"] = [best[2]]
         return [best[2]]
+
+    # 全图跳抓/下跳/爬绳产生大位移时，如果画面中仅存在 1 个高置信度 realme（>=0.65），
+    # 直接快速重锚放行，不再被旧门控误杀导致 1~2s 失明。
+    if len(valid) == 1:
+        _vdet, _vbox, _vcx, _vcy, _vw, _vh = valid[0]
+        _vconf = float(getattr(_vdet, "conf", 0.0))
+        if _vconf >= 0.65:
+            anchor["cx"], anchor["cy"] = float(_vcx), float(_vcy)
+            anchor["w"], anchor["h"] = float(_vw), float(_vh)
+            anchor["box"] = tuple(float(v) for v in _vbox)
+            anchor["ts"] = now
+            anchor["conf"] = _vconf
+            anchor["me"] = cur_me
+            state["rp_pick_box"] = tuple(float(v) for v in _vbox)
+            state["rp_far"] = None
+            state["rp_stamp"] = stamp
+            state["rp_result"] = [_vdet]
+            return [_vdet]
+
+    if valid and now - float(state.get("rp_drop_log_at") or 0.0) >= 2.0:
+        state["rp_drop_log_at"] = now
+        _top = max(valid, key=lambda t: float(getattr(t[0], "conf", 0.0)))
+        log("[realme先验] 过滤真值×%d（最高conf=%.2f 距锚点 dx=%.0f dy=%.0f > 门控 %.0f×%.0f）" % (
+            len(valid), float(getattr(_top[0], "conf", 0.0)),
+            abs(float(_top[2]) - acx), abs(float(_top[3]) - acy),
+            gate_x, gate_y))
 
     # 门内没有候选：可能是角色真的跟着相机走到别处。优先挑“离旧锚点最近
     # 的可信候选”，连续稳定 N 帧才重锚；否则本帧不采用真值，交给原有兜底。
@@ -10205,7 +10234,8 @@ def _publish_patrol_path(state, fsm, cur_pid) -> None:
     """把当前规划路径原子写给宿主画布面板（委派给 fullmap_p9 模块）。"""
     try:
         from fullmap_p9 import publish_patrol_path as _p9_pub
-        _p9_pub(state, fsm, cur_pid, os.path.dirname(_MINIMAP_DEMAND_PATH))
+        _p9_pub(state, fsm, cur_pid, os.path.dirname(_MINIMAP_DEMAND_PATH),
+                log_fn=_fullmap_log)
     except Exception:
         pass
 
@@ -10656,13 +10686,23 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                         filter_key=state.get("combat_probe_filter_key"))
                     decision = decided[0] if decided else None
                     _meta_dec = decided[1] if (decided and len(decided) > 1 and isinstance(decided[1], dict)) else {}
+                    _stale_realme_blocked = False
                     if "truth" in _meta_dec:
                         if _meta_dec["truth"]:
                             state["realme_last_truth_at"] = float(now)
                         elif (has and not state.get("fullmap_combat_yield")
-                              and (float(now) - float(state.get("realme_last_truth_at") or 0.0) > 0.40)):
-                            # realme 超过 0.4s 无真值（仅剩过期记忆框）时不新发起攻击接管，避免原地空挥
+                              and (float(now) - float(state.get("realme_last_truth_at") or 0.0) > 0.80)):
+                            # realme 超过 0.8s 无真值（仅剩过期记忆框）时不新发起攻击接管，避免原地空挥
                             has = False
+                            _stale_realme_blocked = True
+                    _raw_m = int(_meta_dec.get("raw_monsters") or 0)
+                    if (_raw_m > 0 and not has
+                            and float(now) - float(state.get("fullmap_no_atk_log_at") or 0.0) >= 2.5):
+                        state["fullmap_no_atk_log_at"] = float(now)
+                        _why_na = ("realme记忆框过期(>0.8s)" if _stale_realme_blocked
+                                   else (str(why or "无怪进攻击范围")))
+                        log("[全图·未攻] 检出怪=%d 但未攻击（%s｜truth=%s）" % (
+                            _raw_m, _why_na, _meta_dec.get("truth")))
                 if has:
                     if state.get("combat_has_since") is None:
                         state["combat_has_since"] = float(now)

@@ -198,8 +198,9 @@ def filter_action_types(graph, allow_jump_grab: bool,
     )
 
 
-def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str) -> None:
-    """把当前规划路径（平台 id 序列 + 目标平台）原子写给宿主画布面板叠加显示。"""
+def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str,
+                        log_fn: Optional[Callable[[str], None]] = None) -> None:
+    """把当前规划路径（平台 id 序列 + 目标平台）写入共享内存与 JSON，供画布面板实时叠加。"""
     now = time.monotonic()
     path_edges = list(getattr(fsm, "path", None) or ())
     if not path_edges:
@@ -238,8 +239,15 @@ def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str) -> None:
         return
     if now - float(state.get("_patrol_path_at") or 0.0) < 0.20:
         return
+    prev_pids = (state.get("_patrol_path_sig") or (None,))[0]
     state["_patrol_path_sig"] = sig
     state["_patrol_path_at"] = now
+    if log_fn is not None and len(pids) >= 2 and tuple(pids) != prev_pids:
+        try:
+            log_fn("[全图·路径] %s（共 %d 步）" % (
+                " → ".join("P%d" % p for p in pids), len(pids) - 1))
+        except Exception:
+            pass
     payload = {
         "path": pids,
         "target_pid": target_pid,
