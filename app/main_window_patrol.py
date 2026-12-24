@@ -83,20 +83,34 @@ class FullmapPatrolMixin:
         self._sync_canvas_patrol_path()
 
     def _sync_canvas_patrol_path(self) -> None:
-        """限频读取脚本写入的 patrol_path.json，把当前规划路径叠加到画布面板。"""
+        """限频读取脚本发布的巡路规划路径（优先 SHM，回退 patrol_path.json）并叠加到画布面板。"""
         panel = getattr(self, "_canvas_panel", None)
         if panel is None or not hasattr(panel, "set_patrol_path"):
             return
         now = time.monotonic()
-        if now - float(getattr(self, "_patrol_path_poll_at", 0.0)) < 0.40:
+        if now - float(getattr(self, "_patrol_path_poll_at", 0.0)) < 0.20:
             return
         self._patrol_path_poll_at = now
         try:
             path_file = os.path.join(app_dir(), "patrol_path.json")
-            if not os.path.isfile(path_file):
-                return
-            with open(path_file, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
+            data = None
+            try:
+                from . import shm_ipc as _shm_ipc
+                got = _shm_ipc.read_channel(
+                    path_file, last_seq=getattr(self, "_patrol_path_shm_seq", None))
+                if got is not None:
+                    seq, got_data = got
+                    if got_data is _shm_ipc.UNCHANGED:
+                        data = getattr(self, "_patrol_path_last_data", None)
+                    elif isinstance(got_data, dict):
+                        self._patrol_path_shm_seq = seq
+                        self._patrol_path_last_data = got_data
+                        data = got_data
+            except Exception:
+                data = None
+            if data is None and os.path.isfile(path_file):
+                with open(path_file, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
             if not isinstance(data, dict):
                 return
             # 超过 5 秒未更新视为已停止/过期，清空叠加线

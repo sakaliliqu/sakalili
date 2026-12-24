@@ -1713,30 +1713,44 @@ class MotionController:
             cur_x = _best_x(current)
         if walk_to_rope and cur_x is not None and abs(cur_x - rope_x) > ROPE_ATTACH_X_TOL:
             return False
-        # S1（29c）：已在 ±12 抓绳窗内时不再按方向键；只有真正在窗外（>12px）才朝绳方向推。
+        # S1（29c）：首跳在 ±12 抓绳窗内保持垂直起跳（不被推离窗）；
+        # 若首跳未吸附且读数偏离绳轴 > 3px（16px 量化偏差），落地后补一次带朝绳短推方向键的重试。
+        def _do_grab_jump(use_dir: Optional[str]) -> bool:
+            try:
+                self._sleep(random.uniform(0.10, 0.22))
+                if use_dir is not None:
+                    self.driver.swap_direction(use_dir)
+                self.driver.key_down(KEY_UP)
+                self.driver.key_down(self.jump_key)
+                self._sleep_hold(JUMP_HOLD_S)
+                self.driver.key_up(self.jump_key)
+                if use_dir is not None:
+                    self.driver.key_up(use_dir)
+                reference = self._pos()
+                if not self._wait_rope_attach(rope_x, reference, timeout_sec=1.6):
+                    return False
+                return self._finish_attached_rope(to_bounds)
+            finally:
+                self.driver.key_up(self.jump_key)
+                self.driver.key_up(KEY_UP)
+                if use_dir is not None:
+                    self.driver.key_up(use_dir)
+
         dir_key = None
         if cur_x is not None and abs(rope_x - cur_x) > ROPE_ATTACH_X_TOL:
             dir_key = KEY_RIGHT if rope_x >= cur_x else KEY_LEFT
-        try:
-            # 先随机停顿再按方向+上+跳，避免按住方向键空等 0.25~0.50s 提前走过绳轴
-            self._sleep(random.uniform(0.10, 0.22))
-            if dir_key is not None:
-                self.driver.swap_direction(dir_key)
-            self.driver.key_down(KEY_UP)
-            self.driver.key_down(self.jump_key)
-            self._sleep_hold(JUMP_HOLD_S)
-            self.driver.key_up(self.jump_key)
-            if dir_key is not None:
-                self.driver.key_up(dir_key)
-            reference = self._pos()
-            if not self._wait_rope_attach(rope_x, reference, timeout_sec=1.6):
-                return False
-            return self._finish_attached_rope(to_bounds)
-        finally:
-            self.driver.key_up(self.jump_key)
-            self.driver.key_up(KEY_UP)
-            if dir_key is not None:
-                self.driver.key_up(dir_key)
+        if _do_grab_jump(dir_key):
+            return True
+        if self._cancel_requested or self.last_walk_priority_interrupted:
+            return False
+        # 首跳为原地垂直跳（dir_key=None）且未抓中：等落地后朝绳轴方向轻推重抓一次
+        if dir_key is None:
+            self._wait_rope_fall_landing(timeout_sec=0.5)
+            cur_after = _best_x(self._pos())
+            if cur_after is not None and abs(rope_x - cur_after) > 3.0:
+                nudge_dir = KEY_RIGHT if rope_x >= cur_after else KEY_LEFT
+                return _do_grab_jump(nudge_dir)
+        return False
 
     @staticmethod
     def _jump_x(t: float) -> float:
@@ -2816,6 +2830,7 @@ class PlatformPatrolFSM:
                 _metric, self.target_pid, path = pick
                 self.saved_target_pid = int(self.target_pid)
                 self.saved_path = list(path)
+        self.path = list(path)
         self.edge = path[0]
         # 恢复等级只跟同一条边的连续失败挂钩：换到另一条边时等级归零，
         # 不再把上一轮的等级带到新边（之前到 3 级后锁死，换边后第一次失败也直接三级）。

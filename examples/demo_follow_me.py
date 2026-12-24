@@ -10620,17 +10620,20 @@ def _patrol_tick(state, snap, mm, settings) -> None:
     # P3 特殊接管 + P8 三层护栏：先形成决策，再决定攻击、聚怪或交还拓扑巡路。
     if bool(CONFIG.get("fullmap_autopilot", False)) and not _walking:
         _combat_takeover = False
-        # 2026-12-21 用户口径：在绳子上不需要攻击（要么爬到上面、要么方向键+跳）——
-        # 绳上不接管战斗（也不让攻击打断走位）；正在战斗接管中则立刻交还，由 FSM 处理绳上脱困。
+        # 2026-12-21 用户口径：在绳子上或跳抓/抓绳关键期不需要攻击——
+        # 绳上与跳抓期间不接管战斗；正在战斗接管中则立刻松攻击键并交还巡路。
         _rope_now = _fullmap_on_rope_now(state, mm)
+        _rope_critical_now = bool(getattr(_FULLMAP_MOTION, "rope_critical", False))
+        _rope_or_grabbing = bool(_rope_now or _rope_critical_now)
         state["fullmap_on_rope"] = bool(_rope_now)
         # 战斗接管默认关闭（fullmap_combat_enabled=False）：只推进拓扑巡路。
         if bool(CONFIG.get("fullmap_combat_enabled", False)):
             state["combat_interrupt_ok"] = False
             try:
-                if _rope_now:
+                if _rope_or_grabbing:
+                    _z_release(state, "绳上/跳抓关键期不攻击")
                     if state.get("fullmap_combat_yield"):
-                        log("[全图·五步] 在绳上：不攻击，交还巡路（爬顶/方向+跳）")
+                        log("[全图·五步] 在绳上/跳抓中：不攻击，交还巡路")
                         state["fullmap_combat_yield"] = False
                         state["combat_yield_since"] = None
                         state["atk_mouse_seeded"] = False
@@ -10643,7 +10646,7 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                             pass
                     decided = None
                     has = False
-                    why, mbox, rbox, _detail = "在绳子上不攻击（爬顶/方向+跳）", None, None, None
+                    why, mbox, rbox, _detail = "绳上/跳抓关键期不攻击", None, None, None
                     decision = None
                 else:
                     decided = _fullmap_combat_decide(state, snap, mm, settings, now)
@@ -10652,11 +10655,14 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                         monster_filter=state.get("combat_probe_filter"),
                         filter_key=state.get("combat_probe_filter_key"))
                     decision = decided[0] if decided else None
-                # 接管/交还迟滞（时间窗，2026-12-20 审计）：主循环 ~25Hz，原来按帧计数
-                # （2 帧≈0.08s、3 帧≈0.12s）远短于 realme 丢帧（最大 ~1.2s），会被
-                # 攻击盒边缘命中抖动带着每秒翻好几次。现在按时间：
-                #  - has 连续命中 ≥ combat_takeover_hold_s(0.4s) 才接管（已接管单帧维持）；
-                #  - 连续无目标 ≥ combat_release_clear_s(1.5s) 才交还。
+                    _meta_dec = decided[1] if (decided and len(decided) > 1 and isinstance(decided[1], dict)) else {}
+                    if _meta_dec.get("realme_truth"):
+                        state["realme_last_truth_at"] = float(now)
+                    elif (has and not state.get("fullmap_combat_yield")
+                          and _meta_dec
+                          and (float(now) - float(state.get("realme_last_truth_at") or 0.0) > 0.40)):
+                        # realme 超过 0.4s 无真值（仅剩过期记忆框）时不新发起攻击接管，避免原地空挥
+                        has = False
                 if has:
                     if state.get("combat_has_since") is None:
                         state["combat_has_since"] = float(now)
@@ -10675,21 +10681,18 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                 _clear_since = state.get("combat_clear_since")
                 _clear_for = (float(now) - float(_clear_since)
                               if _clear_since is not None else 0.0)
-                # 2026-12-20 死锁修复：接管期间探针一直 has=False（怪都在攻击范围外，
-                # 同平台远处的怪又被 group_enemy_enabled=False 把 engage 降级成 attack）
-                # 时，_fullmap_combat_motion 仍返回 True → fullmap_combat_yield 永不清零，
-                # FSM 永不 tick（实测 VERIFY 卡 90s、重启后从启动起就接管站死）。
-                # ① has=False 的 attack / idle(combat) 决策不算接管（交给下面的交还迟滞）；
-                # ② 接管累计超过 combat_yield_max_s 仍无目标 → 强制交还巡路。
+                # 无目标时：attack / idle(combat) / 无怪的 camp 都不算战斗接管，直接交还巡路。
+                _no_world_mobs = not bool(state.get("combat_world_monsters"))
                 _idle_no_target = bool(
                     decision is not None and not has
                     and (decision.action == "attack"
                          or (decision.action == "idle"
-                             and decision.layer == "combat")))
+                             and decision.layer == "combat")
+                         or (decision.action == "camp" and _no_world_mobs)))
                 if _idle_no_target:
                     _log_once_platform(
                         "fullmap_combat_attack_idle",
-                        "[全图·五步] 决策=attack 但探针无目标，交还巡路")
+                        "[全图·五步] 决策=%s 但无攻击目标，交还巡路" % decision.action)
                 _yield_since = state.get("combat_yield_since")
                 _yield_max = max(1.0, float(CONFIG.get("combat_yield_max_s", 20.0)))
                 if (bool(state.get("fullmap_combat_yield")) and not has
@@ -10697,7 +10700,7 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                         and float(now) - float(_yield_since) >= _yield_max):
                     log("[全图·五步] 战斗接管超过 %.0fs 仍无攻击目标，强制交还巡路"
                         % _yield_max)
-                    # 2026-12-21：强制交还也要走 note_combat_end（补回 VERIFY 暂停计时）
+                    _z_release(state, "战斗接管超时强制松攻击键")
                     try:
                         _fsm = state.get("fullmap_fsm")
                         if _fsm is not None:
@@ -10710,8 +10713,7 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                     state["atk_mouse_target"] = None
                     state["combat_clear_since"] = float(now)
                     decided = None
-                # FSM 的中断判据与接管同源（同一帧的确认结果）：外层还没确认接管时，
-                # 内层 walk_to_x 不会被单帧命中打断（原来内外互搏，每秒 EXECUTE→中断）。
+                    decision = None
                 state["combat_interrupt_ok"] = bool(_has_ready)
                 if decision is not None and decision.layer == "external":
                     mc = _fullmap_get_motion(mm, state)
@@ -10725,7 +10727,6 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                     if not state.get("fullmap_combat_yield"):
                         log("[全图·五步] 特殊接管：攻击优先，暂停巡路")
                         state["combat_yield_since"] = float(now)
-                        # 2026-12-21：通知 FSM 战斗接管开始（VERIFY 暂停计时 + 干扰标记）
                         try:
                             _fsm = state.get("fullmap_fsm")
                             if _fsm is not None:
@@ -10735,18 +10736,18 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                     state["fullmap_combat_yield"] = True
                     _attack_cycle(state, why, snap, mbox, rbox)
                     _combat_takeover = True
-                # 聚怪关时 engage 已在 _fullmap_combat_decide 降级为 attack（设计文档 P8 V7：
-                # 怪一进范围就直接打）；这里只剩聚怪开启后的站位走位 / 无怪时的 L3 折返、
-                # L4 蹲点。attack/idle(combat) 且探针无目标（_idle_no_target）由上一分支
-                # 的日志 + 交还迟滞处理，绝不站桩死锁。
-                elif (decided and not _idle_no_target):
+                # 只有真正需要战斗移动（engage/return/camp）时才取消巡路并走 _fullmap_combat_motion；
+                # decision.action == "patrol" 绝不可调用 cancel_async() 误杀后台巡路线程！
+                elif (decided and decision is not None
+                      and decision.action in ("engage", "return", "camp")
+                      and not _idle_no_target):
+                    _z_release(state, "战斗走位先松攻击键")
                     _fsm_pre = state.get("fullmap_fsm")
                     if _fsm_pre is not None and hasattr(_fsm_pre, "cancel_async"):
                         _fsm_pre.cancel_async()
                     if _fullmap_combat_motion(state, snap, mm, settings, decided):
                         if not state.get("fullmap_combat_yield"):
                             state["combat_yield_since"] = float(now)
-                            # 2026-12-21：通知 FSM 战斗接管开始（VERIFY 暂停计时 + 干扰标记）
                             try:
                                 _fsm = state.get("fullmap_fsm")
                                 if _fsm is not None:
@@ -10772,14 +10773,13 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                             state["atk_mouse_seeded"] = False
                             state["atk_mouse_target"] = None
                 else:
-                    # 交还迟滞：连续无目标未满 combat_release_clear_s（1.5s，> realme
-                    # 最大丢帧 ~1.2s）时保持接管（不 tick FSM），避免接管/交还每秒切换。
+                    # 攻击范围无怪：立刻松开攻击键（绝不带着按住的攻击键原地空挥）
+                    _z_release(state, "攻击范围无怪")
                     if _clear_for < _clear_s - 1e-9:
                         _combat_takeover = bool(state.get("fullmap_combat_yield"))
                     else:
                         if state.get("fullmap_combat_yield"):
                             log("[全图·五步] 攻击/聚怪接管结束：按最新黄点重算")
-                            # 拟人化观察停顿：接管结束不立刻折返重算，先停一下观察。
                             try:
                                 _fsm = state.get("fullmap_fsm")
                                 if _fsm is not None:

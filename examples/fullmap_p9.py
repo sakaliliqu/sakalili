@@ -204,6 +204,10 @@ def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str) -> None:
     path_edges = list(getattr(fsm, "path", None) or ())
     if not path_edges:
         path_edges = list(getattr(fsm, "saved_path", None) or ())
+    if not path_edges:
+        cur_edge = getattr(fsm, "edge", None)
+        if cur_edge is not None:
+            path_edges = [cur_edge]
     pids: list[int] = []
     if cur_pid is not None:
         try:
@@ -225,25 +229,33 @@ def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str) -> None:
     target_pid = getattr(fsm, "target_pid", None)
     if target_pid is None:
         target_pid = getattr(fsm, "saved_target_pid", None)
+    if target_pid is None and len(pids) >= 2:
+        target_pid = pids[-1]
     action = str(getattr(path_edges[0], "action", "")) if path_edges else ""
     sig = (tuple(pids), target_pid, action)
     if (sig == state.get("_patrol_path_sig")
             and now - float(state.get("_patrol_path_at") or 0.0) < 1.5):
         return
-    if now - float(state.get("_patrol_path_at") or 0.0) < 0.25:
+    if now - float(state.get("_patrol_path_at") or 0.0) < 0.20:
         return
     state["_patrol_path_sig"] = sig
     state["_patrol_path_at"] = now
+    payload = {
+        "path": pids,
+        "target_pid": target_pid,
+        "action": action,
+        "ts": time.time(),
+    }
+    out_path = os.path.join(out_dir, "patrol_path.json")
     try:
-        out_path = os.path.join(out_dir, "patrol_path.json")
+        from app import shm_ipc as _shm_ipc
+        _shm_ipc.write_channel(out_path, payload, size=16384)
+    except Exception:
+        pass
+    try:
         tmp = out_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({
-                "path": pids,
-                "target_pid": target_pid,
-                "action": action,
-                "ts": time.time(),
-            }, fh)
+            json.dump(payload, fh)
         os.replace(tmp, out_path)
     except OSError:
         pass
