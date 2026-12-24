@@ -1049,6 +1049,8 @@ class MotionController:
         landed = False
         try:
             while self._clock() - t0 < max(0.2, fall + 1.0):
+                if self._cancel_requested:
+                    return False
                 if self._unexpected_platform():
                     return False
                 pos = self._pos()
@@ -1129,6 +1131,8 @@ class MotionController:
             t0 = self._clock()
             hold_limit = min(float(timeout_sec), cfg["post_down_hold_ms"] / 1000.0)
             while self._clock() - t0 < hold_limit and not confirmed:
+                if self._cancel_requested:
+                    return False
                 if self._unexpected_platform():
                     return False
                 drop = raw_drop()
@@ -1145,6 +1149,8 @@ class MotionController:
                      else cfg["wait_land_ms"] / 1000.0)
         t0 = self._clock()
         while self._clock() - t0 < max(0.0, wait_land):
+            if self._cancel_requested:
+                return False
             if self._unexpected_platform():
                 return False
             drop = raw_drop()
@@ -1320,6 +1326,8 @@ class MotionController:
         last_y = None
         still_since = None
         while self._clock() - t0 < max_sec:
+            if self._cancel_requested:
+                return False
             if self._unexpected_platform():
                 return False
             pos = self._pos()
@@ -1548,6 +1556,8 @@ class MotionController:
         lock_y = None
         lock_xmin = lock_xmax = None
         while self._clock() - t0 < timeout_sec:
+            if self._cancel_requested:
+                return False
             if self._unexpected_platform():
                 return False
             pos = self._pos()
@@ -1611,6 +1621,8 @@ class MotionController:
         last = None
         last_change = t0
         while self._clock() - t0 < timeout_sec:
+            if self._cancel_requested:
+                return False
             pos = self._pos()
             now = self._clock()
             if pos is None:

@@ -6148,6 +6148,16 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
             self.loot_enabled_check.setChecked(
                 bool(data.get("loot_enabled", False)))
             self.loot_key_edit.setText(str(data.get("loot_key") or "z"))
+            for _attr, _cfg_key in (
+                ("fullmap_jump_grab_check", "fullmap_enable_jump_grab"),
+                ("fullmap_rope_jump_check", "fullmap_enable_rope_jump"),
+                ("fullmap_long_drop_check", "fullmap_enable_long_drop"),
+            ):
+                _chk = getattr(self, _attr, None)
+                if _chk is not None:
+                    _chk.blockSignals(True)
+                    _chk.setChecked(bool(data.get(_cfg_key, True)))
+                    _chk.blockSignals(False)
             self.potion_enabled_check.setChecked(
                 bool(data.get("potion_enabled", False)))
             self.heal_key_edit.setText(str(data.get("heal_key") or "1"))

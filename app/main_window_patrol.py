@@ -111,8 +111,12 @@ class FullmapPatrolMixin:
             pass
 
     def _on_fullmap_edge_toggle(self, _checked: bool = True) -> None:
-        """全图巡路动作类型（跳抓/绳跳/长落）开关变化：保存配置并立即同步小地图设置。"""
+        """全图巡路动作类型（跳抓/绳跳/长落）开关变化：保存配置、重检闭环并同步小地图设置。"""
         self._save_key_config()
+        try:
+            self._update_patrol_loop_status()
+        except Exception:
+            pass
         try:
             self._publish_minimap()
         except Exception:
@@ -440,8 +444,49 @@ class FullmapPatrolMixin:
             label.setToolTip("未勾选特定平台或绳子，默认按全图拓扑巡路。")
             label.setStyleSheet("color: #8b949e; font-size: 12px;")
             return
+        allow_jg = (bool(self.fullmap_jump_grab_check.isChecked())
+                    if hasattr(self, "fullmap_jump_grab_check")
+                    else bool(self.key_config.get("fullmap_enable_jump_grab", True)))
+        allow_rj = (bool(self.fullmap_rope_jump_check.isChecked())
+                    if hasattr(self, "fullmap_rope_jump_check")
+                    else bool(self.key_config.get("fullmap_enable_rope_jump", True)))
+        allow_ld = (bool(self.fullmap_long_drop_check.isChecked())
+                    if hasattr(self, "fullmap_long_drop_check")
+                    else bool(self.key_config.get("fullmap_enable_long_drop", True)))
+        blk = self._current_blacklist()
+        blk_lids = sorted({int(v) for v in (blk.get("ladders") or ())})
+        eff_graph = graph
         try:
-            res = graph.check_closed_loop(picked_p, picked_l)
+            disallowed = set()
+            if not allow_jg:
+                disallowed.add("JUMP_GRAB")
+            if not allow_rj:
+                disallowed.update(("JUMP_ROPE_LEFT", "JUMP_ROPE_RIGHT"))
+            if not allow_ld:
+                disallowed.update(("JUMP_LEFT_LONG_DROP", "JUMP_RIGHT_LONG_DROP"))
+            if disallowed or blk_lids:
+                blk_set = set(blk_lids)
+                new_edges = [
+                    e for e in getattr(graph, "edges", ())
+                    if str(getattr(e, "action", "")) not in disallowed
+                    and (getattr(e, "ladder_id", None) is None
+                         or int(getattr(e, "ladder_id")) not in blk_set)
+                ]
+                new_ladders = [
+                    ld for ld in getattr(graph, "ladders", ())
+                    if int(getattr(ld, "id", -1)) not in blk_set
+                ]
+                eff_graph = type(graph)(
+                    dict(graph.nodes), new_edges, new_ladders,
+                    list(getattr(graph, "portals", ())),
+                    map_id=getattr(graph, "map_id", ""),
+                    foothold_count=getattr(graph, "foothold_count", 0),
+                    metadata=dict(getattr(graph, "metadata", {}) or {}),
+                )
+        except Exception:
+            eff_graph = graph
+        try:
+            res = eff_graph.check_closed_loop(picked_p, picked_l)
         except Exception as exc:
             label.setText("闭环校验失败")
             label.setToolTip(str(exc))
@@ -456,7 +501,8 @@ class FullmapPatrolMixin:
             label.setText("巡路无法闭环")
             label.setToolTip(reason)
             label.setStyleSheet("color: #f85149; font-weight: bold; font-size: 12px;")
-        sig = (mid, tuple(picked_p), tuple(picked_l), bool(res.get("ok")))
+        sig = (mid, tuple(picked_p), tuple(picked_l), tuple(blk_lids),
+               (allow_jg, allow_rj, allow_ld), bool(res.get("ok")))
         if sig != getattr(self, "_patrol_loop_logged_sig", None):
             self._patrol_loop_logged_sig = sig
             self._log_script("[全图·闭环校验] %s（平台=%s 绳=%s）" % (
@@ -698,5 +744,9 @@ class FullmapPatrolMixin:
             table.pop(mid, None)
         self.key_config["fullmap_platform_blacklist"] = table
         self._save_key_config_now()
+        try:
+            self._update_patrol_loop_status()
+        except Exception:
+            pass
 
     # ---------------------- 按键 / 攻击范围配置 ------------------------ #
