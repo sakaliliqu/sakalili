@@ -280,8 +280,20 @@ class MotionController:
         self.last_execution = {}
         # 05 §9.2：当前装备移速百分比，只用于放大防跌落安全裕量。
         self.speed_pct = 100.0
+        # 非阻塞取消标志：cancel_async() 置位后所有轮询循环 10~30ms 内立刻退出
+        self._cancel_requested = False
 
     # ---------------- 基础 ----------------
+    def request_cancel(self) -> None:
+        self._cancel_requested = True
+        self.stop()
+
+    def clear_cancel(self) -> None:
+        self._cancel_requested = False
+
+    def is_canceled(self) -> bool:
+        return bool(self._cancel_requested)
+
     def _blocked_pids(self) -> set:
         """拉黑平台（宿主「拉黑平台」）：V5 遇到它们直接忽略，不当作意外平台。"""
         getter = self.get_blocked_pids
@@ -323,6 +335,9 @@ class MotionController:
         return duration
 
     def _walk_interrupted(self) -> bool:
+        if self._cancel_requested:
+            self.stop()
+            return True
         if not (self.priority_interrupt_checker and self.priority_interrupt_checker()):
             return False
         self.stop()
@@ -959,6 +974,8 @@ class MotionController:
         t0 = self._clock()
         saw_pos = False
         while self._clock() - t0 < timeout_sec:
+            if self._cancel_requested:
+                return False
             if self._unexpected_platform():
                 return False
             pos = self._pos()
@@ -1268,6 +1285,8 @@ class MotionController:
         still_since = None
         moved = False
         while self._clock() - t0 < max_sec:
+            if self._cancel_requested:
+                return False
             if self._unexpected_platform():
                 return False
             if not moved and last_y is not None and self._clock() - t0 >= CLIMB_STUCK_S:
@@ -2084,6 +2103,7 @@ class MotionController:
             "landing_seen": False, "drop_seen": False, "rope_seen": False,
         }
         try:
+            self.clear_cancel()
             ok = bool(self._execute_edge_impl(edge, from_bounds, to_bounds, from_y))
             self.last_execution["ok"] = ok
             return ok
@@ -2098,6 +2118,27 @@ class MotionController:
                 self.last_execution["dx"] = end[0] - start[0]
                 self.last_execution["dy"] = end[1] - start[1]
             self._active_edge = None
+
+    @staticmethod
+    def _jitter_in_range(anchor: float, rng, max_jitter: float = 8.0) -> float:
+        """在安全区间 rng 内对起跳/触发点做小幅随机抖动，避免像素级固定热点。"""
+        if rng is None:
+            return float(anchor)
+        try:
+            lo, hi = float(rng[0]), float(rng[1])
+        except (TypeError, ValueError, IndexError):
+            return float(anchor)
+        if lo > hi:
+            lo, hi = hi, lo
+        span = hi - lo
+        if span <= 4.0:
+            return min(max(float(anchor), lo), hi)
+        delta = min(float(max_jitter), span * 0.25)
+        j_lo = max(lo, float(anchor) - delta)
+        j_hi = min(hi, float(anchor) + delta)
+        if j_hi <= j_lo:
+            return min(max(float(anchor), lo), hi)
+        return random.uniform(j_lo, j_hi)
 
     def _execute_edge_impl(self, edge, from_bounds: Optional[Tuple[float, float]] = None,
                            to_bounds: Optional[Tuple[float, float]] = None,
@@ -2145,6 +2186,8 @@ class MotionController:
             elif tx is None and rng:
                 tx = 0.5 * (rng[0] + rng[1])
             if tx is not None:
+                if self.humanize_hold is not None and rng is not None:
+                    tx = self._jitter_in_range(tx, rng, max_jitter=6.0)
                 self.log("· [跳跃] 起跳 x=%.0f（目标落点 %.0f，air=%.2fs，travel=%.0f）"
                          % (tx, edge.landing_x if edge.landing_x is not None else 0,
                             air, travel))
@@ -2166,21 +2209,28 @@ class MotionController:
             return bool(self.walk_to_x(float(tx), platform_bounds=bounds))
         if act == "JUMP_UP":
             rng = edge.trigger_x_range
-            if rng and not self.walk_to_x(0.5 * (rng[0] + rng[1])):
-                return False
+            if rng:
+                _jtx = 0.5 * (float(rng[0]) + float(rng[1]))
+                if self.humanize_hold is not None:
+                    _jtx = self._jitter_in_range(_jtx, rng, max_jitter=10.0)
+                if not self.walk_to_x(_jtx):
+                    return False
             try:
                 self.driver.key_down(self.jump_key)
                 self._sleep_hold(JUMP_HOLD_S)
             finally:
                 self.driver.key_up(self.jump_key)
-            self._sleep(0.2)
+            self._sleep_hold(0.20)
             return True
         if act == "DOWN_JUMP":
             rng = edge.trigger_x_range
             tx = edge.trigger_x if edge.trigger_x is not None else (
                 0.5 * (rng[0] + rng[1]) if rng else None)
-            if tx is not None and not self.walk_to_x(tx):
-                return False
+            if tx is not None:
+                if self.humanize_hold is not None and rng is not None:
+                    tx = self._jitter_in_range(tx, rng, max_jitter=10.0)
+                if not self.walk_to_x(tx):
+                    return False
             return self.down_jump(timings=getattr(edge, "down_jump_timings", None))
         if act in ("WALK_LEFT_DROP", "WALK_RIGHT_DROP"):
             if edge.landing_x is None or edge.target_y is None:
@@ -2284,7 +2334,9 @@ class AsyncMotionRunner:
         if not running and t is None:
             return False
         try:
-            if motion is not None and hasattr(motion, "stop"):
+            if motion is not None and hasattr(motion, "request_cancel"):
+                motion.request_cancel()
+            elif motion is not None and hasattr(motion, "stop"):
                 motion.stop()
         except Exception:
             pass
@@ -2773,7 +2825,8 @@ class PlatformPatrolFSM:
             return False
         canceled = self._async_runner.cancel(self.motion, timeout_s=timeout_s)
         self._async_edge_ctx = None
-        if canceled and self.phase == PatrolPhase.EXECUTE:
+        self._async_pos_ctx = None
+        if canceled and self.phase in (PatrolPhase.EXECUTE, PatrolPhase.POSITIONING):
             self.pending = None
             self.edge = None
             self.stall_origin = None
@@ -3197,8 +3250,6 @@ class PlatformPatrolFSM:
             self.saved_target_pid = None
             self.saved_path = []
         elif self.saved_path:
-            _rem = [e for i, e in enumerate(self.saved_path)
-                    if i > 0 or int(e.from_id) != int(pid)]
             # 若下一条边起点正好是当前 pid，保留剩余路径
             _next_idx = next((i for i, e in enumerate(self.saved_path)
                               if int(e.from_id) == int(pid)), None)
@@ -3227,19 +3278,7 @@ class PlatformPatrolFSM:
             return
         self._set_phase(PatrolPhase.POSITIONING, "P%d 中部驻留点" % pid)
 
-    def _position(self) -> None:
-        pid = self.current_pid
-        node = self.graph.nodes.get(pid)
-        if node is None:
-            self._enter_recover("POSITIONING 当前平台未知", count_edge=False)
-            return
-        target_x = self._dwell_target_x(pid, node)
-        if self.dwell_point_mode == DWELL_POINT_MODE_ARRIVAL_BIAS:
-            self.log("· [驻留点] P%d 目标 x=%.1f（到达偏置/前瞻）" % (pid, target_x))
-        ok = self.motion.walk_to_x(
-            target_x, tolerance=WALK_TOL, timeout_sec=WALK_TIMEOUT,
-            platform_bounds=(node.x_min, node.x_max),
-            arrive_jitter_px=3.0)
+    def _finish_position(self, pid: int, ok: bool) -> None:
         if getattr(self.motion, "last_walk_priority_interrupted", False):
             self._set_phase(PatrolPhase.OBSERVE, "站位被攻击中断")
             return
@@ -3252,6 +3291,43 @@ class PlatformPatrolFSM:
             dwell = max(0.0, float(self.dwell_sampler()))
         self.dwell_until = self._clock() + dwell
         self._set_phase(PatrolPhase.DWELLING, "P%d 停留 %.2fs" % (pid, dwell))
+
+    def _position(self) -> None:
+        if self._async_runner is not None:
+            if self._async_runner.is_running():
+                return
+            pos_ctx = getattr(self, "_async_pos_ctx", None)
+            if pos_ctx is not None:
+                finished, ok, _err = self._async_runner.poll()
+                if not finished:
+                    return
+                self._async_pos_ctx = None
+                self._finish_position(pos_ctx, bool(ok))
+                return
+        pid = self.current_pid
+        node = self.graph.nodes.get(pid)
+        if node is None:
+            self._enter_recover("POSITIONING 当前平台未知", count_edge=False)
+            return
+        target_x = self._dwell_target_x(pid, node)
+        if self.dwell_point_mode == DWELL_POINT_MODE_ARRIVAL_BIAS:
+            self.log("· [驻留点] P%d 目标 x=%.1f（到达偏置/前瞻）" % (pid, target_x))
+        if self._async_runner is not None:
+            self._async_pos_ctx = int(pid)
+            bounds = (node.x_min, node.x_max)
+            def _run_pos():
+                if hasattr(self.motion, "clear_cancel"):
+                    self.motion.clear_cancel()
+                return self.motion.walk_to_x(
+                    target_x, tolerance=WALK_TOL, timeout_sec=WALK_TIMEOUT,
+                    platform_bounds=bounds, arrive_jitter_px=3.0)
+            self._async_runner.start(_run_pos)
+            return
+        ok = self.motion.walk_to_x(
+            target_x, tolerance=WALK_TOL, timeout_sec=WALK_TIMEOUT,
+            platform_bounds=(node.x_min, node.x_max),
+            arrive_jitter_px=3.0)
+        self._finish_position(int(pid), bool(ok))
 
     # ---------- 驻留点拟人化（A+B：到达偏置 + 前瞻站位）----------
 

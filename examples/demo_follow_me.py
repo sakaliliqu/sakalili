@@ -9677,7 +9677,7 @@ def _fullmap_get_motion(mm, state=None):
                 state["fullmap_loc_prev_t"] = now
 
         _FULLMAP_MOTION = _fm.MotionController(
-            _FullmapKbDriver(), _wp, log=log,
+            _FullmapKbDriver(), _wp, log=_fullmap_log,
             jump_key=str(CONFIG.get("jump_key") or "c"),
             get_is_climbing=_is_climbing,
             humanize_hold=_human_hold_s,
@@ -10210,6 +10210,20 @@ def _publish_patrol_path(state, fsm, cur_pid) -> None:
         pass
 
 
+def _fullmap_log(msg: str) -> None:
+    """全图巡路分级日志：默认过滤高频子步调试日志（· [ / [全图·阶段] / [P9·状态]），
+    保留到达、闭环校验、战斗接管、恢复、告警与异常；设 fullmap_verbose_log=True 可全量输出。"""
+    if not msg:
+        return
+    if not bool(CONFIG.get("fullmap_verbose_log", False)):
+        s = str(msg)
+        if (s.startswith("· [")
+                or s.startswith("[全图·阶段] ")
+                or s.startswith("[P9·状态] ")):
+            return
+    log(msg)
+
+
 def _fullmap_get_p9(state):
     """获取或延迟初始化 P9Coordinator（BotState + DetectionGeneration + LootPlanner）。"""
     p9 = state.get("fullmap_p9")
@@ -10222,7 +10236,7 @@ def _fullmap_get_p9(state):
             drop_ttl_s=float(CONFIG.get("fullmap_loot_ttl_s", 6.0)),
             max_loot_attempts=int(CONFIG.get("fullmap_loot_max_attempts", 2)),
             attack_priority_px=float(CONFIG.get("fullmap_loot_attack_priority_px", 90.0)),
-            log=log,
+            log=_fullmap_log,
         )
         state["fullmap_p9"] = p9
         return p9
@@ -10327,7 +10341,7 @@ def _fullmap_autopilot_step(state, mm, now):
             pass
         import fullmap_motion as _fm
         fsm = _fm.PlatformPatrolFSM(
-            graph, mc, log=log,
+            graph, mc, log=_fullmap_log,
             verify_window=float(CONFIG.get("fullmap_verify_window", 0.30)),
             verify_y_tol=float(CONFIG.get("fullmap_verify_y_tol", 60.0)),
             dwell_sampler=lambda: _rand_s(CONFIG.get("fullmap_dwell_s", (3.0, 8.0))),
@@ -10725,19 +10739,38 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                 # 怪一进范围就直接打）；这里只剩聚怪开启后的站位走位 / 无怪时的 L3 折返、
                 # L4 蹲点。attack/idle(combat) 且探针无目标（_idle_no_target）由上一分支
                 # 的日志 + 交还迟滞处理，绝不站桩死锁。
-                elif (decided and not _idle_no_target
-                      and _fullmap_combat_motion(state, snap, mm, settings, decided)):
-                    if not state.get("fullmap_combat_yield"):
-                        state["combat_yield_since"] = float(now)
-                        # 2026-12-21：通知 FSM 战斗接管开始（VERIFY 暂停计时 + 干扰标记）
-                        try:
-                            _fsm = state.get("fullmap_fsm")
-                            if _fsm is not None:
-                                _fsm.note_combat_start()
-                        except Exception:
-                            pass
-                    state["fullmap_combat_yield"] = True
-                    _combat_takeover = True
+                elif (decided and not _idle_no_target):
+                    _fsm_pre = state.get("fullmap_fsm")
+                    if _fsm_pre is not None and hasattr(_fsm_pre, "cancel_async"):
+                        _fsm_pre.cancel_async()
+                    if _fullmap_combat_motion(state, snap, mm, settings, decided):
+                        if not state.get("fullmap_combat_yield"):
+                            state["combat_yield_since"] = float(now)
+                            # 2026-12-21：通知 FSM 战斗接管开始（VERIFY 暂停计时 + 干扰标记）
+                            try:
+                                _fsm = state.get("fullmap_fsm")
+                                if _fsm is not None:
+                                    _fsm.note_combat_start()
+                            except Exception:
+                                pass
+                        state["fullmap_combat_yield"] = True
+                        _combat_takeover = True
+                    else:
+                        if _clear_for < _clear_s - 1e-9:
+                            _combat_takeover = bool(state.get("fullmap_combat_yield"))
+                        else:
+                            if state.get("fullmap_combat_yield"):
+                                log("[全图·五步] 攻击/聚怪接管结束：按最新黄点重算")
+                                try:
+                                    _fsm = state.get("fullmap_fsm")
+                                    if _fsm is not None:
+                                        _fsm.note_combat_end()
+                                except Exception:
+                                    pass
+                            state["fullmap_combat_yield"] = False
+                            state["combat_yield_since"] = None
+                            state["atk_mouse_seeded"] = False
+                            state["atk_mouse_target"] = None
                 else:
                     # 交还迟滞：连续无目标未满 combat_release_clear_s（1.5s，> realme
                     # 最大丢帧 ~1.2s）时保持接管（不 tick FSM），避免接管/交还每秒切换。
@@ -10810,6 +10843,10 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                 if (not _combat_takeover and _loot_on
                         and _p9_res["state_name"] == "拾取物品"):
                     _lp = _p9_res["loot_plan"]
+                    if _lp["action"] in ("pickup", "walk"):
+                        _fsm_loot = state.get("fullmap_fsm")
+                        if _fsm_loot is not None and hasattr(_fsm_loot, "cancel_async"):
+                            _fsm_loot.cancel_async()
                     if _lp["action"] == "pickup" and _lp["press"] is not None:
                         _lkey = str(
                             (settings.get("loot_key") if isinstance(settings, dict) else None)
@@ -10817,14 +10854,14 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                             or CONFIG.get("fullmap_loot_key")
                             or "z"
                         ).strip().lower()
-                        _kb_tap(_lkey, 0.05)
+                        _kb_tap(_lkey, _human_hold_s(0.05, sigma=0.22, min_s=0.03))
                         _p9.note_loot_attempt(_lp["press"], now=now)
                         _loot_takeover = True
                     elif (_lp["action"] == "walk"
                           and _lp["walk_to"] is not None
                           and _px_p9 is not None):
                         _wdir = "right" if float(_lp["walk_to"]) > _px_p9 else "left"
-                        _kb_tap(_wdir, 0.08)
+                        _kb_tap(_wdir, _human_hold_s(0.08, sigma=0.22, min_s=0.04))
                         _loot_takeover = True
             except Exception:
                 pass

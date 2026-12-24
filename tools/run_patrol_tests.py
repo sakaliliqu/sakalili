@@ -445,7 +445,27 @@ def _test_non_blocking_fsm() -> None:
     assert cancel_dt < 0.15, f"cancel_async too slow: {cancel_dt:.3f}s"
     assert m2.stopped is True and fsm2.is_executing_async() is False
     assert fsm2.phase == fm.PatrolPhase.OBSERVE
-    print("[PASS] regression: non-blocking PlatformPatrolFSM & combat cancel")
+
+    # 3) 真实 MotionController.request_cancel()：即使无攻击中断检查器也能立刻退出 walk_to_x
+    drv = fm.MockDriver()
+    mc_real = fm.MotionController(
+        drv, lambda: (0.0, 200.0),
+        sleep=lambda s: time.sleep(min(0.005, s)),
+    )
+    runner = fm.AsyncMotionRunner()
+    runner.start(lambda: mc_real.walk_to_x(500.0, timeout_sec=5.0))
+    time.sleep(0.02)
+    assert runner.is_running() is True
+    t2 = time.monotonic()
+    runner.cancel(mc_real, timeout_s=0.20)
+    assert time.monotonic() - t2 < 0.15, "request_cancel failed to abort walk_to_x quickly"
+    assert runner.is_running() is False and mc_real.is_canceled() is True
+
+    # 4) 起跳/下跳安全区间随机抖动不得越界
+    for _ in range(30):
+        jx = fm.MotionController._jitter_in_range(100.0, (100.0, 140.0), max_jitter=8.0)
+        assert 100.0 <= jx <= 140.0, f"jitter out of bounds: {jx}"
+    print("[PASS] regression: non-blocking PlatformPatrolFSM, request_cancel & spatial jitter")
 
 
 def main() -> int:
