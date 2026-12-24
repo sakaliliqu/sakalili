@@ -110,6 +110,10 @@ DEFAULT_KEY_CONFIG = {
     "fullmap_dwell_repeat_shift_px": 20.0,         # 同平台重复访问最小错位（px）
     "fullmap_dwell_stay_prob": 0.30,               # 原地驻留概率（0~1；落点安全且去重不冲突时）
     "fullmap_interrupt_observe_s": [0.0, 0.0],     # 攻击中断/战斗结束后的观察停顿（s）；2026-12-20 用户要求去掉 → (0,0) 不等
+    "vital_mode": "color",                         # 血蓝条识别模式：color=像素色条极速(<0.2ms)；ocr=EasyOCR
+    "fullmap_enable_jump_grab": True,              # 全图巡路动作开关：允许跳抓绳/梯
+    "fullmap_enable_rope_jump": True,              # 全图巡路动作开关：允许绳上左右跳
+    "fullmap_enable_long_drop": True,              # 全图巡路动作开关：允许长落/大跳落
     "realme_id": "Sakalili",
     "realme_hat_enabled": True,
     "realme_hat_hsv": [],
@@ -306,8 +310,9 @@ def _coerce(data) -> dict:
         # 全图巡路：主界面搜索框选定的地图 id（非 DEFAULT 字段，给空默认）
         "fullmap_map_id": "",
         "fullmap_map_json": "",
-        # 全图巡路：巡路平台多选，按地图保存 {map_id: [pid...]}；空 = 全图巡路
+        # 全图巡路：巡路平台/绳梯多选，按地图保存 {map_id: [id...]}；空 = 全图巡路
         "fullmap_platform_whitelist": {},
+        "fullmap_ladder_whitelist": {},
         # 全图巡路：拉黑平台/绳子，按地图保存 {map_id: {"platforms": [...], "ladders": [...]}}
         "fullmap_platform_blacklist": {},
         "fullmap_dwell_point_mode": str(DEFAULT_KEY_CONFIG["fullmap_dwell_point_mode"]),
@@ -346,23 +351,24 @@ def _coerce(data) -> dict:
                 pass
     out["fullmap_map_id"] = str(data.get("fullmap_map_id") or "").strip()[:32]
     out["fullmap_map_json"] = str(data.get("fullmap_map_json") or "").strip()[:512]
-    # 巡路平台多选：{map_id: [pid...]}；非法项丢弃，避免坏配置拖垮巡路
-    _whitelist = data.get("fullmap_platform_whitelist")
-    if isinstance(_whitelist, dict):
-        clean = {}
-        for _mid, _pids in list(_whitelist.items())[:16]:
-            _mid_s = str(_mid or "").strip()[:32]
-            if not _mid_s or not isinstance(_pids, (list, tuple, set)):
-                continue
-            _ids = []
-            for _v in list(_pids)[:256]:
-                try:
-                    _ids.append(int(_v))
-                except (TypeError, ValueError):
+    # 巡路平台/绳梯多选：{map_id: [id...]}；非法项丢弃，避免坏配置拖垮巡路
+    for _wl_key in ("fullmap_platform_whitelist", "fullmap_ladder_whitelist"):
+        _whitelist = data.get(_wl_key)
+        if isinstance(_whitelist, dict):
+            clean = {}
+            for _mid, _raw_ids in list(_whitelist.items())[:16]:
+                _mid_s = str(_mid or "").strip()[:32]
+                if not _mid_s or not isinstance(_raw_ids, (list, tuple, set)):
                     continue
-            if _ids:
-                clean[_mid_s] = sorted(set(_ids))
-        out["fullmap_platform_whitelist"] = clean
+                _ids = []
+                for _v in list(_raw_ids)[:256]:
+                    try:
+                        _ids.append(int(_v))
+                    except (TypeError, ValueError):
+                        continue
+                if _ids:
+                    clean[_mid_s] = sorted(set(_ids))
+            out[_wl_key] = clean
     # 拉黑平台/绳子：{map_id: {"platforms": [pid...], "ladders": [lid...]}}
     _blacklist = data.get("fullmap_platform_blacklist")
     if isinstance(_blacklist, dict):
@@ -841,6 +847,14 @@ def _coerce(data) -> dict:
                         world_map_id=str(fence.get("world_map_id") or "")[:32])
         except (TypeError, ValueError):
             out["combat_fence"] = None
+    _vmode = str(data.get("vital_mode") or out.get("vital_mode", "color")).strip().lower()
+    out["vital_mode"] = _vmode if _vmode in ("color", "ocr") else "color"
+    for _ef in ("fullmap_enable_jump_grab", "fullmap_enable_rope_jump",
+                "fullmap_enable_long_drop"):
+        _ev = data.get(_ef, DEFAULT_KEY_CONFIG[_ef])
+        if isinstance(_ev, str):
+            _ev = _ev.strip().lower() in ("1", "true", "yes", "on")
+        out[_ef] = bool(_ev)
     return out
 
 

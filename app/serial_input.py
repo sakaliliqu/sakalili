@@ -45,6 +45,10 @@ KEY_MIN_HOLD_S = 0.020
 # 停止/急停时等零状态帧写出去的上限（串口单次写超时是 0.2s）。
 ZERO_FLUSH_TIMEOUT_S = 0.8
 
+# 串口写入异常后的自动重连参数：间隔 1.0s，最多尝试 5 次；重连后立即发全松键零状态帧。
+RECONNECT_COOLDOWN_S = 1.0
+RECONNECT_MAX_ATTEMPTS = 5
+
 _MAX_KEYS = 6
 _ABS_MID = 16384
 
@@ -214,11 +218,12 @@ class SerialHidBackend:
         if not port:
             raise SerialHidError("没有可用串口")
         self.port = str(port)
+        self._baud = int(baud)
         self._log = log_fn or (lambda _text: None)
         self._ser = None
         try:
             self._ser = serial.Serial(
-                port=self.port, baudrate=int(baud), bytesize=serial.EIGHTBITS,
+                port=self.port, baudrate=self._baud, bytesize=serial.EIGHTBITS,
                 parity=serial.PARITY_NONE, stopbits=serial.STOPBITS_ONE,
                 timeout=0, write_timeout=0.2)
         except Exception as exc:
@@ -252,6 +257,7 @@ class SerialHidBackend:
         self._written = -1
         self._last_sent = 0.0
         self._fault: Exception | None = None
+        self._reconnecting = False
         self._key_overflow_warned = False
 
         self._thread = threading.Thread(
@@ -263,7 +269,9 @@ class SerialHidBackend:
         while not self._stop.is_set():
             try:
                 self._pump()
-            except Exception as exc:  # noqa: BLE001 - 串口异常统一走失效流程
+            except Exception as exc:  # noqa: BLE001 - 串口异常先尝试自动重连，失败再走失效流程
+                if not self._stop.is_set() and self._try_reconnect(exc):
+                    continue
                 self._fail(exc)
                 break
             if self._stop.is_set():
@@ -367,9 +375,90 @@ class SerialHidBackend:
             ser = self._ser
         self._write(ser, line + "\n")
 
+    def _try_reconnect(self, exc: Exception) -> bool:
+        """串口瞬断时自动重连，成功后立即下发全松键零状态帧防卡键。"""
+        with self._lock:
+            self._reconnecting = True
+            self._units.clear()
+            self._buttons.clear()
+            self._down_at.clear()
+            self._release_at.clear()
+            self._btn_down_at.clear()
+            self._btn_release_at.clear()
+            self._wheel = 0
+            old_ser = self._ser
+            self._ser = None
+            zero_line = self._frame_locked()
+        if old_ser is not None:
+            try:
+                self._write(old_ser, "\n" + zero_line)
+            except Exception:
+                pass
+            try:
+                old_ser.close()
+            except Exception:
+                pass
+        self._log(f"[串口] 写入异常，开始自动重连 {self.port}：{type(exc).__name__}: {exc}")
+
+        for attempt in range(1, RECONNECT_MAX_ATTEMPTS + 1):
+            if self._stop.wait(RECONNECT_COOLDOWN_S):
+                break
+            new_ser = None
+            try:
+                new_ser = serial.Serial(
+                    port=self.port, baudrate=self._baud, bytesize=serial.EIGHTBITS,
+                    parity=serial.PARITY_NONE, stopbits=serial.STOPBITS_ONE,
+                    timeout=0, write_timeout=0.2)
+                try:
+                    new_ser.dtr = False
+                    new_ser.rts = False
+                except Exception:
+                    pass
+                if self._stop.wait(OPEN_SETTLE_S):
+                    try:
+                        new_ser.close()
+                    except Exception:
+                        pass
+                    break
+                with self._lock:
+                    self._units.clear()
+                    self._buttons.clear()
+                    self._down_at.clear()
+                    self._release_at.clear()
+                    self._btn_down_at.clear()
+                    self._btn_release_at.clear()
+                    self._wheel = 0
+                    self._version += 1
+                    ver = self._version
+                    reset_line = self._frame_locked()
+                self._write(new_ser, "\n" + reset_line)
+                with self._lock:
+                    self._ser = new_ser
+                    self._fault = None
+                    self._reconnecting = False
+                    self._written = max(self._written, ver)
+                    self._last_sent = time.monotonic()
+                    self._cv.notify_all()
+                self._log(f"[串口] 自动重连 {self.port} 成功（第 {attempt} 次），已下发全松键零状态帧")
+                return True
+            except Exception as re_exc:  # noqa: BLE001
+                if new_ser is not None:
+                    try:
+                        new_ser.close()
+                    except Exception:
+                        pass
+                self._log(
+                    f"[串口] 自动重连 {self.port} 第 {attempt}/{RECONNECT_MAX_ATTEMPTS} 次失败："
+                    f"{type(re_exc).__name__}: {re_exc}")
+
+        with self._lock:
+            self._reconnecting = False
+        return False
+
     def _fail(self, exc: Exception) -> None:
         """写失败：尽力补一帧零状态，然后关闭串口并让后续调用快速失败。"""
         with self._lock:
+            self._reconnecting = False
             if self._fault is None:
                 self._fault = exc
             self._units.clear()
@@ -396,11 +485,11 @@ class SerialHidBackend:
         self._log(f"[串口] 状态帧发送失败，串口已关闭：{type(exc).__name__}: {exc}")
 
     def _ensure_ok(self) -> None:
-        if self._ser is None:
-            raise SerialHidError("串口已关闭")
         if self._fault is not None:
             raise SerialHidError(
                 f"串口写入失败：{type(self._fault).__name__}: {self._fault}")
+        if self._ser is None and not self._reconnecting:
+            raise SerialHidError("串口已关闭")
 
     def _bump(self) -> None:
         self._version += 1

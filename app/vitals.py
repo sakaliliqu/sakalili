@@ -57,6 +57,59 @@ def parse_bar_text(text):
     return cur, mx, pct
 
 
+def measure_color_bar(crop, kind: str = "hp", color_order: str = "RGB") -> dict:
+    """像素色条极速识别（<0.2ms，零深度学习依赖，抗白字/局部特效遮挡）。
+
+    算法：逐列判定是否含有效红/蓝像素（列内命中 ≥20% 高度即算有效，避开叠在中间的
+    白色 HP/MP 数字），取最右侧有效列（带 2px 孤立噪点过滤）除以总宽度得百分比。
+    """
+    if crop is None:
+        return _empty_bar()
+    try:
+        import numpy as np
+        arr = np.asarray(crop)
+    except Exception:
+        return _empty_bar()
+    if arr.ndim != 3 or arr.shape[2] < 3 or arr.shape[0] <= 0 or arr.shape[1] <= 0:
+        return _empty_bar()
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    if color_order.upper() == "BGR":
+        b = arr[:, :, 0].astype(np.int16)
+        g = arr[:, :, 1].astype(np.int16)
+        r = arr[:, :, 2].astype(np.int16)
+    else:
+        r = arr[:, :, 0].astype(np.int16)
+        g = arr[:, :, 1].astype(np.int16)
+        b = arr[:, :, 2].astype(np.int16)
+    if str(kind).lower() == "mp":
+        # 蓝条：B 明显高于 R 且亮度足够，兼容偏青蓝的蓝条，排除白字与灰底
+        mask = (b >= 120) & ((b - r) >= 40) & (b >= g - 15)
+    else:
+        # 血条：R 明显高于 G/B，排除白字、黄字与灰黑底
+        max_gb = np.maximum(g, b)
+        mask = (r >= 120) & ((r - max_gb) >= 40)
+    col_hits = mask.sum(axis=0)
+    min_rows = max(1, int(round(h * 0.20)))
+    valid = col_hits >= min_rows
+    idxs = np.flatnonzero(valid)
+    if idxs.size == 0:
+        return {"ok": True, "cur": None, "max": None, "pct": 0.0,
+                "text": "color:0.0%"}
+    # 过滤最右端 1px 孤立杂点：最右有效列需在左侧 2px 内有邻近有效列（除非总宽很小）
+    right_x = int(idxs[-1])
+    if idxs.size >= 2 and w >= 8:
+        for k in range(idxs.size - 1, -1, -1):
+            x = int(idxs[k])
+            if k > 0 and (x - int(idxs[k - 1])) <= 2:
+                right_x = x
+                break
+        else:
+            right_x = int(idxs[0])
+    pct = max(0.0, min(100.0, (right_x + 1) * 100.0 / float(w)))
+    return {"ok": True, "cur": None, "max": None,
+            "pct": round(float(pct), 2), "text": f"color:{pct:.1f}%"}
+
+
 def build_state(hp, mp, hp_zone_set: bool, mp_zone_set: bool,
                 ts: float | None = None, enabled: bool = True) -> dict:
     """组装写入 hpmp_state.json 的完整状态。"""
@@ -88,7 +141,7 @@ def write_state(payload: dict, path: str | None = None) -> None:
 
 
 class VitalWorker(QObject):
-    """后台 OCR 线程：只处理最新一次提交（旧帧直接丢弃，不排队积压）。"""
+    """后台血蓝条识别线程：默认像素色条极速模式，可选 OCR 模式（只处理最新帧）。"""
 
     updated = Signal(dict)
     warning = Signal(str)
@@ -173,17 +226,25 @@ class VitalWorker(QObject):
             payload = self._pending
             self._pending = None
             if payload is None:
-                time.sleep(0.03)
+                time.sleep(0.02)
                 continue
             hp_crop = payload.get("hp_crop")
             mp_crop = payload.get("mp_crop")
             if hp_crop is None and mp_crop is None:
                 continue
-            reader = self._get_reader()
-            if reader is None:
-                continue
-            hp = self._read_one(reader, hp_crop) if hp_crop is not None else None
-            mp = self._read_one(reader, mp_crop) if mp_crop is not None else None
+            mode = str(payload.get("mode") or "color").strip().lower()
+            if mode == "ocr":
+                reader = self._get_reader()
+                if reader is None:
+                    continue
+                hp = self._read_one(reader, hp_crop) if hp_crop is not None else None
+                mp = self._read_one(reader, mp_crop) if mp_crop is not None else None
+            else:
+                color_order = str(payload.get("color_order") or "RGB")
+                hp = (measure_color_bar(hp_crop, "hp", color_order)
+                      if hp_crop is not None else None)
+                mp = (measure_color_bar(mp_crop, "mp", color_order)
+                      if mp_crop is not None else None)
             try:
                 self.updated.emit({
                     "ts": time.time(),

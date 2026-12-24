@@ -81,6 +81,9 @@ class FullmapCanvasPanel(QWidget):
         self._topo = None
         self._topo_visible = True
         self._cur_pid = None
+        self._patrol_path = []         # 当前规划路径的平台 id 序列
+        self._patrol_target_pid = None # 当前巡路目标平台 id
+        self._patrol_action = ""       # 当前动作说明（可选）
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 6, 6, 6)
@@ -118,6 +121,9 @@ class FullmapCanvasPanel(QWidget):
         self._win_img = None
         self._dot_canvas = None
         self._cur_pid = None
+        self._patrol_path = []
+        self._patrol_target_pid = None
+        self._patrol_action = ""
         self._status = "画布已重置（换图/框变化）"
         self.info_label.setText(self._status)
         self.view_label.setPixmap(QPixmap())
@@ -143,6 +149,29 @@ class FullmapCanvasPanel(QWidget):
              "ladders": [{"x", "y1", "y2", "is_ladder"}]}
         """
         self._topo = payload or None
+        self._redraw()
+
+    def set_patrol_path(self, path_pids=None, target_pid=None,
+                        action: str = "") -> None:
+        """宿主注入当前规划的巡路路径（平台 id 序列）及目标平台 id。"""
+        new_path = []
+        for pid in (path_pids or ()):
+            try:
+                new_path.append(int(pid))
+            except (TypeError, ValueError):
+                continue
+        try:
+            new_target = None if target_pid is None else int(target_pid)
+        except (TypeError, ValueError):
+            new_target = None
+        new_action = str(action or "")
+        if (new_path == self._patrol_path
+                and new_target == self._patrol_target_pid
+                and new_action == self._patrol_action):
+            return
+        self._patrol_path = new_path
+        self._patrol_target_pid = new_target
+        self._patrol_action = new_action
         self._redraw()
 
     def set_reference(self, img_rgb, box_size=None, origin=None) -> None:
@@ -442,7 +471,32 @@ class FullmapCanvasPanel(QWidget):
                 p.drawLine(to_view(nd["x_min"], nd["y"]),
                            to_view(nd["x_max"], nd["y"]))
 
-        # 3) P 编号（最后画，压在线上层）
+        # 3) 规划巡路路径叠加（橙色虚线连结途经平台中点 + 目标平台高亮环）
+        if self._patrol_path or self._patrol_target_pid is not None:
+            node_mid = {}
+            for nd in topo.get("nodes") or ():
+                try:
+                    node_mid[int(nd["id"])] = to_view(
+                        0.5 * (nd["x_min"] + nd["x_max"]), nd["y"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+            pts = [node_mid[pid] for pid in self._patrol_path if pid in node_mid]
+            if len(pts) >= 2:
+                pen_path = QPen(QColor(255, 166, 0, 220), 2.2, Qt.DashLine)
+                p.setPen(pen_path)
+                for i in range(len(pts) - 1):
+                    p.drawLine(pts[i], pts[i + 1])
+                p.setBrush(QColor(255, 166, 0, 200))
+                for pt in pts[1:-1]:
+                    p.drawEllipse(pt, 2.5, 2.5)
+            tgt = self._patrol_target_pid
+            if tgt is not None and tgt in node_mid:
+                tpt = node_mid[tgt]
+                p.setPen(QPen(QColor(255, 120, 40), 2.0))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(tpt, 6.0, 6.0)
+
+        # 4) P 编号（最后画，压在线上层）
         for nd in topo.get("nodes") or ():
             is_cur = (cur_pid is not None and int(nd["id"]) == int(cur_pid))
             mid = to_view(0.5 * (nd["x_min"] + nd["x_max"]), nd["y"])

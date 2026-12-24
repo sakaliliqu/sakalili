@@ -287,7 +287,7 @@ CONFIG = {
     "attack_facing_lock_s": 0.45,       # 02 §5 攻击动作保护锁
     "attack_observation_max_age_ms": 500,
     "attack_track_max_age_ms": 300,
-    "attack_observation_max_misses": 20,
+    "attack_observation_max_misses": 2,
     "monster_tracker_buffer_ms": 120,
     "monster_tracker_assoc_px": 65.0,
     "attack_lock_hold_s": 0.15,         # 03 §7.2 Hold Latch
@@ -501,7 +501,7 @@ CONFIG = {
     # 攻击范围也一直巡路）。用户口径：「在攻击范围内就打」→ hold 全部设 0（has 命中
     # 当帧立即接管/让行）；交还仍保留 combat_release_clear_s=1.5s 迟滞防 realme 丢帧抖动。
     "combat_takeover_hold_s": 0.0,
-    "combat_release_clear_s": 1.5,
+    "combat_release_clear_s": 0.25,
     "combat_yield_clear_frames": 3,      # 兼容旧配置（不再参与判定）
     # FSM 走位中断的确认时长：0 = 攻击盒一命中就当帧打断走位让行攻击
     "combat_interrupt_hold_s": 0.0,
@@ -3685,12 +3685,14 @@ def _tracked_monsters(snap, state):
             detections.append({"bbox": (x1, y1, x2 - x1, y2 - y1),
                                "score": float(getattr(det, "conf", 0.0)),
                                "name": str(getattr(det, "name", MONSTER))})
-        state["monster_tracker_tracks"] = tracker.update(detections, now)
+        _gen = state.get("fullmap_generation")
+        state["monster_tracker_tracks"] = tracker.update(
+            detections, now, generation=_gen)
         state["monster_tracker_stamp"] = stamp
     tracks = state.get("monster_tracker_tracks") or []
     max_age = float(CONFIG.get("attack_observation_max_age_ms", 500)) / 1000.0
     track_age = float(CONFIG.get("attack_track_max_age_ms", 300)) / 1000.0
-    max_misses = int(CONFIG.get("attack_observation_max_misses", 20))
+    max_misses = int(CONFIG.get("attack_observation_max_misses", 2))
     out = []
     for track in tracks:
         if not track.is_fresh_for_attack(now, max_age, track_age, max_misses):
@@ -10121,7 +10123,7 @@ def _fullmap_jump_param_test_step(state, mm, now) -> None:
 
 
 def _fullmap_selected_platforms(mm):
-    """宿主「巡路平台」多选 → 允许作为目标的平台 id 列表；空 = 全图。"""
+    """宿主「巡路平台/绳」多选 → 允许的平台 id 列表；空 = 全图。"""
     try:
         settings = getattr(mm, "settings", None) or {}
     except Exception:
@@ -10139,6 +10141,118 @@ def _fullmap_selected_platforms(mm):
     return out
 
 
+def _fullmap_selected_ladders(mm):
+    """宿主「巡路平台/绳」多选 → 允许的绳/梯 id 列表；空 = 不限绳梯。"""
+    try:
+        settings = getattr(mm, "settings", None) or {}
+    except Exception:
+        return []
+    raw = (settings.get("fullmap_ladder_whitelist")
+           if isinstance(settings, dict) else None)
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    out = []
+    for value in raw:
+        try:
+            out.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _fullmap_edge_toggles(mm):
+    """读取宿主「巡路动作」三项开关：(jump_grab, rope_jump, long_drop)。"""
+    try:
+        settings = getattr(mm, "settings", None) or {}
+    except Exception:
+        settings = {}
+    if not isinstance(settings, dict):
+        settings = {}
+    return (
+        bool(settings.get("fullmap_enable_jump_grab",
+                          CONFIG.get("fullmap_enable_jump_grab", True))),
+        bool(settings.get("fullmap_enable_rope_jump",
+                          CONFIG.get("fullmap_enable_rope_jump", True))),
+        bool(settings.get("fullmap_enable_long_drop",
+                          CONFIG.get("fullmap_enable_long_drop", True))),
+    )
+
+
+def _fullmap_filter_action_types(graph, allow_jump_grab: bool,
+                                 allow_rope_jump: bool,
+                                 allow_long_drop: bool):
+    """按动作类型总开关过滤 PlatformGraph 的边，返回新子图（全开时原样返回）。"""
+    if graph is None or (allow_jump_grab and allow_rope_jump and allow_long_drop):
+        return graph
+    disallowed = set()
+    if not allow_jump_grab:
+        disallowed.add("JUMP_GRAB")
+    if not allow_rope_jump:
+        disallowed.update(("JUMP_ROPE_LEFT", "JUMP_ROPE_RIGHT"))
+    if not allow_long_drop:
+        disallowed.update(("JUMP_LEFT_LONG_DROP", "JUMP_RIGHT_LONG_DROP"))
+    try:
+        from fullmap_graph import PlatformGraph
+    except Exception:
+        return graph
+    new_edges = [e for e in getattr(graph, "edges", ())
+                 if str(getattr(e, "action", "")) not in disallowed]
+    return PlatformGraph(
+        dict(graph.nodes), new_edges,
+        list(getattr(graph, "ladders", ())),
+        list(getattr(graph, "portals", ())),
+        map_id=getattr(graph, "map_id", ""),
+        foothold_count=getattr(graph, "foothold_count", 0),
+        metadata=dict(getattr(graph, "metadata", {}) or {}),
+    )
+
+
+def _publish_patrol_path(state, fsm, cur_pid) -> None:
+    """把当前规划路径（平台 id 序列 + 目标平台）原子写给宿主画布面板叠加显示。"""
+    now = time.monotonic()
+    path_edges = list(getattr(fsm, "path", None) or ())
+    if not path_edges:
+        path_edges = list(getattr(fsm, "saved_path", None) or ())
+    pids = []
+    if cur_pid is not None:
+        try:
+            pids.append(int(cur_pid))
+        except (TypeError, ValueError):
+            pass
+    for edge in path_edges:
+        try:
+            to_pid = int(getattr(edge, "to_pid", None))
+            if not pids or pids[-1] != to_pid:
+                pids.append(to_pid)
+        except (TypeError, ValueError):
+            continue
+    target_pid = getattr(fsm, "target_pid", None)
+    if target_pid is None:
+        target_pid = getattr(fsm, "saved_target_pid", None)
+    action = str(getattr(path_edges[0], "action", "")) if path_edges else ""
+    sig = (tuple(pids), target_pid, action)
+    if (sig == state.get("_patrol_path_sig")
+            and now - float(state.get("_patrol_path_at") or 0.0) < 1.5):
+        return
+    if now - float(state.get("_patrol_path_at") or 0.0) < 0.25:
+        return
+    state["_patrol_path_sig"] = sig
+    state["_patrol_path_at"] = now
+    try:
+        out_path = os.path.join(os.path.dirname(_MINIMAP_DEMAND_PATH), "patrol_path.json")
+        tmp = out_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({
+                "path": pids,
+                "target_pid": target_pid,
+                "action": action,
+                "ts": time.time(),
+            }, fh)
+        os.replace(tmp, out_path)
+    except OSError:
+        pass
+
+
 def _fullmap_autopilot_step(state, mm, now):
     """P3：八阶段 PatrolPhase + V4 每帧五步流水线。"""
     loc = getattr(mm, "locator", None) or {}
@@ -10150,8 +10264,16 @@ def _fullmap_autopilot_step(state, mm, now):
             "fullmap_loc_empty",
             "[全图·定位] locator 读空（跨进程抖动），沿用上次状态不重置")
         return
-    # 巡路平台多选（宿主「巡路平台」下拉）：每帧随 settings 更新，空 = 全图
-    state["fullmap_platform_whitelist"] = _fullmap_selected_platforms(mm)
+    if loc.get("generation") is not None:
+        try:
+            state["fullmap_generation"] = int(loc.get("generation"))
+        except (TypeError, ValueError):
+            pass
+    # 巡路平台/绳多选（宿主「巡路平台/绳」下拉）：每帧随 settings 更新，空 = 全图
+    _wl_pids = _fullmap_selected_platforms(mm)
+    _wl_lids = _fullmap_selected_ladders(mm)
+    state["fullmap_platform_whitelist"] = _wl_pids
+    state["fullmap_ladder_whitelist"] = _wl_lids
     # 拉黑平台/绳子（宿主「拉黑平台」下拉）：
     #   平台 → 只排除出巡路目标池（不删拓扑、路径仍可路过）；
     #   绳/梯 → 从拓扑剔除（不抓不爬）
@@ -10167,7 +10289,33 @@ def _fullmap_autopilot_step(state, mm, now):
     graph = _fullmap_filtered_graph(_base_graph, _blk_lids)
     if graph is None:
         return
-    _blk_sig = tuple(sorted(_blk_lids))
+    # 若勾选了特定平台或绳子，进一步构建受限子图（按所选平台与绳子严格规划）
+    _wl_sig = (tuple(sorted(set(_wl_pids))), tuple(sorted(set(_wl_lids))))
+    if _wl_sig[0] or _wl_sig[1]:
+        _sub_key = (id(graph), _wl_sig)
+        _cached_sub = state.get("_fullmap_wl_sub_cache")
+        if _cached_sub and _cached_sub[0] == _sub_key:
+            graph = _cached_sub[1]
+        else:
+            if hasattr(graph, "filter_subgraph"):
+                graph = graph.filter_subgraph(_wl_sig[0], _wl_sig[1])
+            state["_fullmap_wl_sub_cache"] = (_sub_key, graph)
+            if hasattr(_base_graph, "check_closed_loop"):
+                _loop = _base_graph.check_closed_loop(_wl_sig[0], _wl_sig[1])
+                log("[全图·闭环校验] %s（平台=%s 绳=%s）" % (
+                    "可以闭环" if _loop.get("ok") else str(_loop.get("reason") or "巡路无法闭环"),
+                    ",".join("P%d" % p for p in _wl_sig[0]) or "全部",
+                    ",".join("R%d" % l for l in _wl_sig[1]) or "全部"))
+    _edge_toggles = _fullmap_edge_toggles(mm)
+    if not all(_edge_toggles):
+        _et_key = (id(graph), _edge_toggles)
+        _cached_et = state.get("_fullmap_et_sub_cache")
+        if _cached_et and _cached_et[0] == _et_key:
+            graph = _cached_et[1]
+        else:
+            graph = _fullmap_filter_action_types(graph, *_edge_toggles)
+            state["_fullmap_et_sub_cache"] = (_et_key, graph)
+    _blk_sig = (tuple(sorted(_blk_lids)), _wl_sig, _edge_toggles)
     if (state.get("fullmap_graph_mid") != mid
             or state.get("fullmap_graph_blk") != _blk_sig):
         state["fullmap_graph_mid"] = mid
@@ -10232,6 +10380,7 @@ def _fullmap_autopilot_step(state, mm, now):
     finally:
         # 动作执行/站位结束后物理松键立即做；VERIFY/RECOVER 不带任何残留方向键。
         _hard_release_move_keys(state, "全图巡路阶段收尾")
+    _publish_patrol_path(state, fsm, observation.get("platform_id"))
     state["fullmap_phase"] = phase.value
     state["fullmap_visited"] = fsm.visited
     state["fullmap_edge_fail"] = fsm.failures
@@ -10517,8 +10666,8 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                     if state.get("combat_clear_since") is None:
                         state["combat_clear_since"] = float(now)
                     state["combat_has_since"] = None
-                _hold_s = max(0.0, float(CONFIG.get("combat_takeover_hold_s", 0.40)))
-                _clear_s = max(0.0, float(CONFIG.get("combat_release_clear_s", 1.5)))
+                _hold_s = max(0.0, float(CONFIG.get("combat_takeover_hold_s", 0.0)))
+                _clear_s = max(0.0, float(CONFIG.get("combat_release_clear_s", 0.25)))
                 _has_since = state.get("combat_has_since")
                 _has_held = (bool(has) and _has_since is not None
                              and float(now) - float(_has_since) >= _hold_s - 1e-9)

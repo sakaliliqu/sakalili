@@ -216,6 +216,9 @@ class ShadowLocator:
         else:
             accel = -self.drag_accel * (1.0 if self.vx > 0 else (-1.0 if self.vx < 0 else 0.0))
         v = self.vx + accel * dt
+        if not coast and direction == 0 and self.vx * v < 0.0:
+            # 阻力只能减速到 0，禁止越零反向造成正负震荡
+            v = 0.0
         v = max(-self.vmax, min(self.vmax, v))
         x = float(self.x) + v * dt
         p00, p01, p11 = self.p_xx, self.p_xv, self.p_vv

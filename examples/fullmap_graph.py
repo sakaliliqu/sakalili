@@ -298,10 +298,10 @@ class PlatformGraph:
         metric=(round(total_cost*100), rope_count, hop_count)；运行期失败惩罚
         仍计入 total_cost。队列使用序号避免同节点同 metric 时比较动作边对象。
         """
-        if start_pid == target_pid:
-            return []
         if start_pid not in self.nodes or target_pid not in self.nodes:
             return None
+        if start_pid == target_pid:
+            return []
 
         def metric(cost: float, ropes: int, hops: int) -> Tuple[int, int, int]:
             return (int(round(cost * 100)), ropes, hops)
@@ -320,9 +320,16 @@ class PlatformGraph:
             ropes = current_metric[1]
             hops = current_metric[2]
             for e in self.get_outgoing_edges(pid):
-                nc = cost + e.cost
+                pen = 0.0
                 if edge_penalty_fn is not None:
-                    nc += float(edge_penalty_fn(e) or 0.0)
+                    pen = float(edge_penalty_fn(e) or 0.0)
+                    if not math.isfinite(pen):
+                        continue
+                    if pen < 0.0:
+                        pen = 0.0
+                nc = cost + e.cost + pen
+                if not math.isfinite(nc):
+                    continue
                 nr = ropes + (1 if e.ladder_id is not None else 0)
                 nh = hops + 1
                 nm = metric(nc, nr, nh)
@@ -332,6 +339,108 @@ class PlatformGraph:
                 sequence += 1
                 heapq.heappush(open_set, (nm, sequence, nc, e.to_id, path + [e]))
         return None
+
+    def filter_subgraph(self, allowed_platforms=None,
+                        allowed_ladders=None) -> "PlatformGraph":
+        """按勾选平台/绳梯构建受限子图（只保留勾选节点、绳梯与内部边）。
+
+        allowed_platforms 为空/None 表示不限制平台（全图平台）；
+        allowed_ladders   为空/None 表示不限制绳梯（全图绳梯）。
+        """
+        p_set = set()
+        for pid in (allowed_platforms or ()):
+            try:
+                p_set.add(int(pid))
+            except (TypeError, ValueError):
+                continue
+        l_set = set()
+        for lid in (allowed_ladders or ()):
+            try:
+                l_set.add(int(lid))
+            except (TypeError, ValueError):
+                continue
+        if not p_set and not l_set:
+            return self
+        keep_p = p_set if p_set else set(self.nodes.keys())
+        new_nodes = {pid: nd for pid, nd in self.nodes.items() if pid in keep_p}
+        if l_set:
+            new_ladders = [ld for ld in self.ladders if int(ld.id) in l_set]
+        else:
+            new_ladders = list(self.ladders)
+        new_edges: List[PlatformEdge] = []
+        for e in self.edges:
+            if int(e.from_id) not in keep_p or int(e.to_id) not in keep_p:
+                continue
+            if l_set:
+                if e.ladder_id is not None and int(e.ladder_id) not in l_set:
+                    continue
+                if (e.target_ladder_id is not None
+                        and int(e.target_ladder_id) not in l_set):
+                    continue
+            new_edges.append(e)
+        return PlatformGraph(
+            self.map_id, new_nodes, new_ladders, new_edges,
+            portals=list(self.portals))
+
+    def check_closed_loop(self, platform_ids=None, ladder_ids=None,
+                          edge_penalty_fn=None) -> dict:
+        """校验所选平台与绳梯在受限子图内是否能构成巡路闭环（强连通）。
+
+        返回 {"ok": bool, "reason": str, "platforms": [...], "ladders": [...],
+              "unreachable": [(from_id, to_id), ...]}。
+        """
+        sub = self.filter_subgraph(platform_ids, ladder_ids)
+        pids = sorted(int(p) for p in sub.nodes.keys())
+        lids = sorted(int(ld.id) for ld in sub.ladders)
+        if not pids:
+            return {"ok": False, "reason": "未选择有效平台",
+                    "platforms": [], "ladders": lids, "unreachable": []}
+        if len(pids) == 1:
+            return {"ok": True, "reason": "单平台驻留可闭环",
+                    "platforms": pids, "ladders": lids, "unreachable": []}
+        # 构建过滤后的有向邻接表与反向邻接表（尊重 edge_penalty_fn 返回 inf 禁边）
+        fwd: Dict[int, List[int]] = defaultdict(list)
+        rev: Dict[int, List[int]] = defaultdict(list)
+        for e in sub.edges:
+            if edge_penalty_fn is not None:
+                try:
+                    pen = float(edge_penalty_fn(e) or 0.0)
+                    if not math.isfinite(pen):
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            u, v = int(e.from_id), int(e.to_id)
+            if u in sub.nodes and v in sub.nodes:
+                fwd[u].append(v)
+                rev[v].append(u)
+
+        def _bfs(adj: Dict[int, List[int]], start: int) -> set:
+            seen = {start}
+            stack = [start]
+            while stack:
+                cur = stack.pop()
+                for nxt in adj.get(cur, ()):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+            return seen
+
+        root = pids[0]
+        can_reach = _bfs(fwd, root)
+        can_return = _bfs(rev, root)
+        unreachable: List[Tuple[int, int]] = []
+        for p in pids[1:]:
+            if p not in can_reach:
+                unreachable.append((root, p))
+            if p not in can_return:
+                unreachable.append((p, root))
+        if not unreachable:
+            return {"ok": True, "reason": "可以闭环",
+                    "platforms": pids, "ladders": lids, "unreachable": []}
+        pair_desc = "、".join("P%d→P%d" % (a, b) for a, b in unreachable[:3])
+        return {"ok": False,
+                "reason": "巡路无法闭环（%s 不可达）" % pair_desc,
+                "platforms": pids, "ladders": lids, "unreachable": unreachable}
 
     def build_patrol_route(self, platform_ids, edge_penalty_fn=None) -> dict:
         """04 §5.2：勾选平台 → 相邻两两 A* → 闭环动作边链。
@@ -669,18 +778,22 @@ class PlatformGraphBuilder:
             # 底端高差 [-35,+35]，顶端高差 [-20,+40]。之前用 pad=20 把「同层平台
             # 合并缝隙 20px」误用到梯绳绑定上，导致 x=149 / 平台只到 129 的梯子
             # 也生成了边（30000 的 P9→P3），实机上去一次掉一次。
+            best_bot_dy = None
+            best_top_dy = None
             for nd in nodes:
                 if not nd.contains_x(x):
                     continue
                 sy = nd.surface_y_at(x)
                 d_bot = bot - sy
                 d_top = top - sy
-                if (node.bottom_platform_id is None
-                        and abs(d_bot) <= LADDER_BOTTOM_DY):
-                    node.bottom_platform_id = nd.id
-                if (node.top_platform_id is None
-                        and LADDER_TOP_DY_MIN <= d_top <= LADDER_TOP_DY_MAX):
-                    node.top_platform_id = nd.id
+                if abs(d_bot) <= LADDER_BOTTOM_DY:
+                    if best_bot_dy is None or abs(d_bot) < best_bot_dy:
+                        best_bot_dy = abs(d_bot)
+                        node.bottom_platform_id = nd.id
+                if LADDER_TOP_DY_MIN <= d_top <= LADDER_TOP_DY_MAX:
+                    if best_top_dy is None or abs(d_top) < best_top_dy:
+                        best_top_dy = abs(d_top)
+                        node.top_platform_id = nd.id
             out.append(node)
         return out
 
@@ -717,35 +830,39 @@ class PlatformGraphBuilder:
 
     def _landing_on_raw(self, launch_x: float, source_y: float,
                         target_line: dict, direction: int):
-        """迭代求斜坡上的落点；最终落点必须在目标 raw 线段的 8px 安全区。"""
+        """解析求抛物线下降支与目标斜坡线段的精确交点；落点须在 8px 安全区内。"""
         safe = self._raw_interval(target_line, LAND_SAFE)
         if safe is None:
             return None
         safe_lo, safe_hi = safe
-        raw_lo = min(float(target_line["x1"]), float(target_line["x2"]))
-        raw_hi = max(float(target_line["x1"]), float(target_line["x2"]))
-        target_y = 0.5 * (float(target_line["y1"]) + float(target_line["y2"]))
-        travel = jump_travel(source_y, target_y)
-        if travel is None:
+        x1, y1 = float(target_line["x1"]), float(target_line["y1"])
+        x2, y2 = float(target_line["x2"]), float(target_line["y2"])
+        if abs(x2 - x1) < 1e-9:
             return None
-        landing_x = launch_x + direction * travel
-        for _ in range(12):
-            sample_x = min(max(landing_x, raw_lo), raw_hi)
-            target_y = self._line_y(target_line, sample_x)
-            travel = jump_travel(source_y, target_y)
-            if travel is None:
-                return None
-            new_x = launch_x + direction * travel
-            if abs(new_x - landing_x) < 1e-6:
-                landing_x = new_x
-                break
-            landing_x = new_x
-        if not safe_lo - 1e-6 <= landing_x <= safe_hi + 1e-6:
+        slope = (y2 - y1) / (x2 - x1)
+        y_at_launch = y1 + slope * (launch_x - x1)
+        apex_t = -JUMP_VY0 / JUMP_G
+        candidates = []
+        # 1) 水平推进段 t ∈ [apex_t, JUMP_MAX_AIR_S]：解析二次方程精确求交
+        a_coef = 0.5 * JUMP_G
+        b_coef = JUMP_VY0 - slope * direction * JUMP_VX
+        c_coef = source_y - y_at_launch
+        for t in self._quadratic_roots(a_coef, b_coef, c_coef):
+            if apex_t - 1e-6 <= t <= JUMP_MAX_AIR_S + 1e-6:
+                lx = launch_x + direction * JUMP_VX * min(t, JUMP_MAX_AIR_S)
+                if safe_lo - 1e-6 <= lx <= safe_hi + 1e-6:
+                    ly = self._line_y(target_line, lx)
+                    candidates.append((t, lx, ly))
+        # 2) 超过 0.5s 后的垂直下落段：x 固定在 launch_x + direction * JUMP_VX * 0.5
+        x_end = launch_x + direction * JUMP_VX * JUMP_MAX_AIR_S
+        if safe_lo - 1e-6 <= x_end <= safe_hi + 1e-6:
+            ly = self._line_y(target_line, x_end)
+            air = jump_air_time(source_y, ly)
+            if air is not None and air >= JUMP_MAX_AIR_S - 1e-6:
+                candidates.append((air, x_end, ly))
+        if not candidates:
             return None
-        target_y = self._line_y(target_line, landing_x)
-        air = jump_air_time(source_y, target_y)
-        if air is None:
-            return None
+        air, landing_x, target_y = min(candidates, key=lambda item: item[0])
         return landing_x, target_y, air, min(landing_x - safe_lo, safe_hi - landing_x)
 
     @staticmethod
@@ -933,9 +1050,16 @@ class PlatformGraphBuilder:
             target_y=target_y,
             description=f"下走{side} P{a.id}->P{b.id} dy={ddy} fall={fall:.3f}s")
 
-    def _jump_grab_edge(self, a: PlatformNode, ld: LadderRopeNode) -> Optional[PlatformEdge]:
-        """视频 V1：从平台抛物线起跳，仅在抓点落入绳高窗时连边。"""
+    def _jump_grab_edge(self, a: PlatformNode, ld: LadderRopeNode,
+                        nodes: Optional[List[PlatformNode]] = None) -> Optional[PlatformEdge]:
+        """视频 V1：从平台抛物线起跳，仅在抓点落入绳高窗且无中途遮挡时连边。
+
+        已落在本平台上的绳梯直接走 CLIMB_UP，不再生成更低 cost 的 JUMP_GRAB
+        抢占正常爬梯。
+        """
         if ld.top_platform_id is None or ld.top_platform_id == a.id:
+            return None
+        if ld.bottom_platform_id == a.id:
             return None
         good: List[dict] = []
         for source_line in a.raw_lines:
@@ -959,6 +1083,10 @@ class PlatformGraphBuilder:
                 grab_y = jump_y_at(source_y, t)
                 if not ld.y1 <= grab_y <= ld.y2:
                     continue
+                if nodes and self._jump_grab_occluded(
+                        launch_x, source_y, direction, t, nodes,
+                        a.id, ld.top_platform_id):
+                    continue
                 height_margin = min(grab_y - ld.y1, ld.y2 - grab_y)
                 gate_score = min(1.0, (safe[1] - safe[0]) / 25.0)
                 height_score = min(1.0, max(0.0, height_margin) / 40.0)
@@ -979,8 +1107,10 @@ class PlatformGraphBuilder:
         if not good:
             return None
         best = max(good, key=lambda c: c["confidence"])
-        takeoff_range = (min(c["launch_x"] for c in good),
-                         max(c["launch_x"] for c in good))
+        # 只取与最优起跳同侧的合法起跳带，避免左右两侧合并把绳轴正下方死区包进去
+        same_side = [c for c in good if c["direction"] == best["direction"]]
+        takeoff_range = (min(c["launch_x"] for c in same_side),
+                         max(c["launch_x"] for c in same_side))
         # 有效起跳窗的全体候选：同一 launch_x 可能来自多条 raw line，取最高分。
         _cmap: Dict[float, float] = {}
         for c in good:
@@ -1007,6 +1137,33 @@ class PlatformGraphBuilder:
                          f"t={best['t']:.3f}s grab_y={best['grab_y']:.1f} "
                          f"y界=[{ld.y1:.1f},{ld.y2:.1f}] "
                          f"conf={confidence:.3f}"))
+
+    def _jump_grab_occluded(self, launch_x: float, source_y: float,
+                            direction: int, grab_t: float,
+                            nodes: List[PlatformNode],
+                            src_id: int, tgt_id: int) -> bool:
+        """检查跳抓下降支在到达绳轴前是否会被第三方平台截获。"""
+        apex_t = -JUMP_VY0 / JUMP_G
+        if grab_t <= apex_t + 1e-4:
+            return False
+        t_acc = JUMP_V_MAX / JUMP_A_PUSH
+        t = apex_t + 0.02
+        while t < grab_t - 0.01:
+            dx = (0.5 * JUMP_A_PUSH * t * t if t <= t_acc
+                  else JUMP_V_MAX * t - 0.5 * JUMP_V_MAX * JUMP_V_MAX / JUMP_A_PUSH)
+            x = launch_x + direction * dx
+            y = jump_y_at(source_y, t)
+            y_prev = jump_y_at(source_y, max(apex_t, t - 0.02))
+            for nd in nodes:
+                if nd.id in (src_id, tgt_id):
+                    continue
+                if not nd.contains_x(x):
+                    continue
+                sy = nd.surface_y_at(x)
+                if y_prev - 2.0 <= sy <= y + 2.0:
+                    return True
+            t += 0.02
+        return False
 
     def _rope_jump_edges(self, ladders: List[LadderRopeNode]) -> List[PlatformEdge]:
         """视频 V2：两绳高度窗与抛物线联合求 source takeoff_y。"""
@@ -1159,16 +1316,20 @@ class PlatformGraphBuilder:
                     if overlap_hi - overlap_lo >= DOWN_JUMP_MIN_OVERLAP:
                         xs = overlap_lo + SAFE_MARGIN
                         xe = overlap_hi - SAFE_MARGIN
-                        center = 0.5 * (b.x_min + b.x_max)
-                        trigger_x = center if xs <= center <= xe else 0.5 * (xs + xe)
-                        if not self._blocked(trigger_x, a.y, b.y, nodes, a.id, b.id):
+                        clear = self._up_jump_clear_span(
+                            xs, xe, b.y, a.y, nodes, a.id, b.id)
+                        if clear is not None:
+                            cxs, cxe = clear
+                            center = 0.5 * (b.x_min + b.x_max)
+                            trigger_x = (center if cxs <= center <= cxe
+                                         else 0.5 * (cxs + cxe))
                             edges.append(PlatformEdge(
                                 from_id=a.id, to_id=b.id, action=ACT_DOWN_JUMP,
                                 cost=0.18 + ddy / 1000.0, trigger_x=trigger_x,
-                                trigger_x_range=(xs, xe), landing_x=trigger_x,
+                                trigger_x_range=(cxs, cxe), landing_x=trigger_x,
                                 target_y=b.surface_y_at(trigger_x),
                                 description=(f"下跳 P{a.id}->P{b.id} dy={ddy:.0f} "
-                                             f"窗口[{xs:.0f},{xe:.0f}]")))
+                                             f"窗口[{cxs:.0f},{cxe:.0f}]")))
                 if ddy >= DOWN_JUMP_MIN_DY:
                     for direction in (1, -1):
                         edge = self._natural_drop_edge(a, b, nodes, direction)
@@ -1189,7 +1350,7 @@ class PlatformGraphBuilder:
                     ladder_id=ld.id, is_rope=not ld.is_ladder, target_y=ld.y2,
                     description=f"爬梯下 L{ld.id} P{tid}->P{bid} x={ld.x}"))
             for nd in nodes:
-                edge = self._jump_grab_edge(nd, ld)
+                edge = self._jump_grab_edge(nd, ld, nodes)
                 if edge is not None:
                     edges.append(edge)
         edges.extend(self._rope_jump_edges(ladders))
@@ -1381,13 +1542,18 @@ def cache_is_current(payload, map_id, merge_short_platforms, signature,
     if not isinstance(payload, dict) or payload.get("cache_version") != 2:
         return False
     graph = payload.get("graph")
+    if not isinstance(graph, dict) or graph.get("cache_schema") != 2:
+        return False
+    try:
+        cached_tp = float(graph.get("teleport_distance_px", TELEPORT_DISTANCE_PX))
+        want_tp = float(teleport_distance_px)
+    except (TypeError, ValueError):
+        return False
     return bool(
-        isinstance(graph, dict) and graph.get("cache_schema") == 2
-        and str(payload.get("map_id")) == str(map_id)
+        str(payload.get("map_id")) == str(map_id)
         and bool(payload.get("merge_short_platforms")) == bool(merge_short_platforms)
         and bool(payload.get("enable_teleport")) == bool(enable_teleport)
-        and float(graph.get("teleport_distance_px", TELEPORT_DISTANCE_PX))
-        == float(teleport_distance_px)
+        and cached_tp == want_tp
         and str(graph.get("map_id")) == str(map_id)
         and graph.get("source_signature") == signature
         and payload.get("source_signature") == signature

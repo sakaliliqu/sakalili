@@ -27,9 +27,11 @@ class FacingArbiter:
         self.lock_until = max(self.lock_until, float(now) + max(0.0, float(duration)))
 
     def update(self, left_score=0.0, right_score=0.0, now=None, hardware=None):
-        now = time.perf_counter() if now is None else float(now)
+        now = time.monotonic() if now is None else float(now)
         if hardware in ("left", "right"):
             self.current = hardware
+            self.lock_value = hardware
+            self.lock_until = 0.0
             self.pending = None
             self.pending_count = 0
             return hardware
@@ -70,6 +72,7 @@ class TrackedMob:
         x, y, w, h = [float(v) for v in bbox]
         self.track_id = int(track_id)
         self.cx, self.cy = x + w / 2.0, y + h / 2.0
+        self._obs_cx, self._obs_cy = self.cx, self.cy
         self.w, self.h = w, h
         self.vx = self.vy = 0.0
         self.score = float(score)
@@ -87,8 +90,10 @@ class TrackedMob:
     def predict(self, dt_sec, ts):
         dt = max(0.0, float(dt_sec))
         decay = max(0.2, 1.0 - dt * 3.0)
-        self.cx += self.vx * dt * 60.0 * decay
-        self.cy += self.vy * dt * 60.0 * decay
+        self.vx *= decay
+        self.vy *= decay
+        self.cx += self.vx * dt * 60.0
+        self.cy += self.vy * dt * 60.0
         self.time_since_update_sec += dt
         self.last_track_ts = float(ts)
 
@@ -96,12 +101,14 @@ class TrackedMob:
         x, y, w, h = [float(v) for v in bbox]
         new_cx, new_cy = x + w / 2.0, y + h / 2.0
         dt = max(0.005, float(ts) - self.last_update_ts)
-        inst_vx = (new_cx - self.cx) / (dt * 60.0)
-        inst_vy = (new_cy - self.cy) / (dt * 60.0)
+        # 用上一次真实观测中心算瞬时速度，避免 predict() 改写 self.cx 后速度被系统性低估
+        inst_vx = (new_cx - self._obs_cx) / (dt * 60.0)
+        inst_vy = (new_cy - self._obs_cy) / (dt * 60.0)
         self.vx = 0.35 * self.vx + 0.65 * inst_vx
         self.vy = 0.35 * self.vy + 0.65 * inst_vy
         self.cx = 0.75 * new_cx + 0.25 * self.cx
         self.cy = 0.75 * new_cy + 0.25 * self.cy
+        self._obs_cx, self._obs_cy = new_cx, new_cy
         self.w = 0.7 * w + 0.3 * self.w
         self.h = 0.7 * h + 0.3 * self.h
         self.score = float(score)
@@ -113,13 +120,16 @@ class TrackedMob:
         self.consecutive_full_scan_misses = 0
 
     def is_fresh_for_attack(self, now, max_age=0.50, track_max_age=0.30,
-                            max_misses=20):
+                            max_misses=2):
+        """真实观测新鲜度硬门控：不再被 predict() 刷新的 last_track_ts 短路绕过。"""
         age = float(now) - self.last_update_ts
         if age > float(max_age):
             return False
-        if float(now) - self.last_track_ts <= float(track_max_age) and age <= float(max_age):
-            return True
-        return self.consecutive_full_scan_misses <= int(max_misses) and age <= float(max_age)
+        if self.consecutive_full_scan_misses > int(max_misses):
+            return False
+        if self.consecutive_full_scan_misses > 0 and age > float(track_max_age):
+            return False
+        return True
 
 
 class MonsterTracker:
@@ -142,11 +152,22 @@ class MonsterTracker:
 
     def update(self, detections, ts, generation=None):
         ts = float(ts)
-        if generation is not None and int(generation) != self.generation:
-            self.bump_generation(int(generation))
-        detections = [d for d in (detections or [])
+        if generation is not None:
+            gen_i = int(generation)
+            if gen_i < self.generation:
+                # 晚到的旧图批次直接丢弃：既不回退 generation，也不推进 misses 误删新图轨迹
+                return list(self.tracks)
+            if gen_i > self.generation:
+                self.bump_generation(gen_i)
+        raw_dets = list(detections or [])
+        detections = [d for d in raw_dets
                       if d.get("generation") is None
                       or int(d.get("generation")) == self.generation]
+        if raw_dets and not detections:
+            # 整批均属旧代次残留：直接跳过，不当作"当前帧无怪"累加漏检
+            return list(self.tracks)
+        if self.last_ts is not None and ts < self.last_ts:
+            return list(self.tracks)
         dt = 0.0 if self.last_ts is None else max(0.0, ts - self.last_ts)
         for track in self.tracks:
             track.predict(dt, ts)
@@ -192,8 +213,8 @@ def directional_attack_box(rbox, facing, reach, behind_x=40.0, rear=False, later
     """
     x1, y1, x2, y2 = [float(v) for v in rbox]
     cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-    direction = facing if facing in ("left", "right") else None
-    if rear and direction is not None:
+    direction = facing if facing in ("left", "right") else "right"
+    if rear:
         direction = "right" if direction == "left" else "left"
     up = float(reach.get("up", 140.0))
     down = float(reach.get("down", 140.0))
@@ -213,11 +234,8 @@ def directional_attack_box(rbox, facing, reach, behind_x=40.0, rear=False, later
         left, right = cx - lat, cx + lat
     elif direction == "right":
         left, right = cx - behind, cx + forward
-    elif direction == "left":
-        left, right = cx - forward, cx + behind
     else:
-        # 无朝向信息：默认朝右
-        left, right = cx - behind, cx + forward
+        left, right = cx - forward, cx + behind
     return left, cy - up, right, cy + down
 
 

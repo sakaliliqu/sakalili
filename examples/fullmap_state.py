@@ -29,15 +29,16 @@ class BotState(Enum):
 
 # 合法迁移表：把「谁能进谁」写死，避免宿主两条链路各改各的。
 LEGAL_TRANSITIONS = {
-    BotState.IDLE: {BotState.PATROLLING, BotState.ATTACK_ONLY_WAIT, BotState.UNSTUCK},
+    BotState.IDLE: {BotState.PATROLLING, BotState.APPROACHING, BotState.ATTACKING,
+                    BotState.ATTACK_ONLY_WAIT, BotState.UNSTUCK},
     BotState.PATROLLING: {BotState.APPROACHING, BotState.ATTACKING,
-                          BotState.UNSTUCK, BotState.IDLE},
+                          BotState.ATTACK_ONLY_WAIT, BotState.UNSTUCK, BotState.IDLE},
     BotState.APPROACHING: {BotState.ATTACKING, BotState.PATROLLING,
-                           BotState.UNSTUCK, BotState.IDLE},
-    BotState.ATTACKING: {BotState.LOOTING, BotState.PATROLLING,
-                         BotState.UNSTUCK, BotState.IDLE},
-    BotState.LOOTING: {BotState.PATROLLING, BotState.ATTACKING,
-                       BotState.UNSTUCK, BotState.IDLE},
+                           BotState.ATTACK_ONLY_WAIT, BotState.UNSTUCK, BotState.IDLE},
+    BotState.ATTACKING: {BotState.LOOTING, BotState.PATROLLING, BotState.APPROACHING,
+                         BotState.ATTACK_ONLY_WAIT, BotState.UNSTUCK, BotState.IDLE},
+    BotState.LOOTING: {BotState.PATROLLING, BotState.APPROACHING, BotState.ATTACKING,
+                       BotState.ATTACK_ONLY_WAIT, BotState.UNSTUCK, BotState.IDLE},
     BotState.UNSTUCK: {BotState.PATROLLING, BotState.ATTACK_ONLY_WAIT, BotState.IDLE},
     BotState.ATTACK_ONLY_WAIT: {BotState.ATTACKING, BotState.PATROLLING,
                                 BotState.UNSTUCK, BotState.IDLE},

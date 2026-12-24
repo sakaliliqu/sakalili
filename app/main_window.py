@@ -1566,8 +1566,14 @@ class MainWindow(QMainWindow):
             "取消勾选即停止自动识别，回到按需识别（点「识别当前画面」）。"
         )
         self.detect_auto_check.toggled.connect(self._on_auto_toggled)
+        self.preview_pause_check = QCheckBox("省电（暂停预览）")
+        self.preview_pause_check.setChecked(False)
+        self.preview_pause_check.setToolTip(
+            "勾选后暂停主预览画面重绘，降低长时间挂机的 CPU/GPU 占用；\n"
+            "YOLO 识别、小地图定位与自动吃药仍正常全速运行。")
         row.addWidget(self.btn_detect, 1)
         row.addWidget(self.detect_auto_check)
+        row.addWidget(self.preview_pause_check)
         v.addLayout(row)
 
         dev_row = QHBoxLayout()
@@ -1869,6 +1875,7 @@ class MainWindow(QMainWindow):
             "多层挂机：双层挂机的升级版，支持多层地图与自动跳跃；"
             "全图巡路：自动识别当前地图 + 寻路 + 寻怪 + 聚怪的一体化方案")
         self.mode_combo.currentIndexChanged.connect(self._save_key_config_now)
+        self.mode_combo.currentIndexChanged.connect(self._refresh_patrol_overlay)
         key_form.addRow("挂机模式", self.mode_combo)
 
         # 全图巡路：地图搜索（模糊匹配名称库）→ 下拉选择 → 写入 fullmap_map_id
@@ -1889,15 +1896,19 @@ class MainWindow(QMainWindow):
         self.map_pick_combo.activated.connect(self._on_map_picked)
         canvas_form.addRow("地图选择", self.map_pick_combo)
 
-        # 全图巡路：巡路平台多选（不勾=全图；只把勾选平台当目标，路径可路过未勾选平台）
+        # 全图巡路：巡路平台与绳子多选（不勾=全图；勾选后仅按所选平台与绳子规划并校验闭环）
         self.platform_filter_combo = _CheckableComboBox()
         self.platform_filter_combo.setToolTip(
-            "全图巡路的巡路平台（可多选）：\n"
-            "- 只把勾选的平台作为目标，路径允许经过未勾选平台；\n"
-            "- 全部不勾 = 全图巡路；\n"
-            "- 勾选按地图分别保存，换图自动切换。")
+            "全图巡路的巡路平台 / 绳子（可多选）：\n"
+            "- 勾选后只按所选平台（P）与绳/梯（R/L）规划巡路路径；\n"
+            "- 选完自动检测是否能构成闭环并提示「可以闭环」或「巡路无法闭环」；\n"
+            "- 全部不勾 = 全图巡路；按地图分别保存，换图自动切换。")
         self.platform_filter_combo.rowToggled.connect(self._on_platform_filter_row)
-        canvas_form.addRow("巡路平台", self.platform_filter_combo)
+        canvas_form.addRow("巡路平台/绳", self.platform_filter_combo)
+
+        self.patrol_loop_status_label = QLabel("全图巡路（未限制）")
+        self.patrol_loop_status_label.setStyleSheet("color: #8b949e; font-size: 12px;")
+        canvas_form.addRow("闭环校验", self.patrol_loop_status_label)
 
         # 全图巡路：拉黑平台/绳子多选（勾上的平台/绳在脚本侧从拓扑里剔除，不再当平台/绳子用）
         self.blacklist_filter_combo = _CheckableComboBox()
@@ -1908,6 +1919,32 @@ class MainWindow(QMainWindow):
             "- 按地图分别保存，换图自动切换；全不勾 = 不拉黑。")
         self.blacklist_filter_combo.rowToggled.connect(self._on_blacklist_filter_row)
         canvas_form.addRow("拉黑平台", self.blacklist_filter_combo)
+
+        # 全图巡路动作类型总开关（勾选启用，取消后规划路径时跳过该类高风险动作边）
+        edge_row = QHBoxLayout()
+        edge_row.setContentsMargins(0, 0, 0, 0)
+        edge_row.setSpacing(8)
+        self.fullmap_jump_grab_check = QCheckBox("跳抓")
+        self.fullmap_jump_grab_check.setChecked(
+            bool(self.key_config.get("fullmap_enable_jump_grab", True)))
+        self.fullmap_jump_grab_check.setToolTip("允许全图巡路使用「跳抓绳/梯」边")
+        self.fullmap_jump_grab_check.toggled.connect(self._on_fullmap_edge_toggle)
+        self.fullmap_rope_jump_check = QCheckBox("绳跳")
+        self.fullmap_rope_jump_check.setChecked(
+            bool(self.key_config.get("fullmap_enable_rope_jump", True)))
+        self.fullmap_rope_jump_check.setToolTip("允许全图巡路使用「绳上左右跳」边")
+        self.fullmap_rope_jump_check.toggled.connect(self._on_fullmap_edge_toggle)
+        self.fullmap_long_drop_check = QCheckBox("长落")
+        self.fullmap_long_drop_check.setChecked(
+            bool(self.key_config.get("fullmap_enable_long_drop", True)))
+        self.fullmap_long_drop_check.setToolTip("允许全图巡路使用「远跳长落」边")
+        self.fullmap_long_drop_check.toggled.connect(self._on_fullmap_edge_toggle)
+        edge_row.addWidget(self.fullmap_jump_grab_check)
+        edge_row.addWidget(self.fullmap_rope_jump_check)
+        edge_row.addWidget(self.fullmap_long_drop_check)
+        edge_row.addStretch(1)
+        canvas_form.addRow("巡路动作", edge_row)
+
         self._init_map_selection()
         # 延后到事件循环：拓扑构建可能耗时，不阻塞界面搭建
         QTimer.singleShot(0, self._refresh_platform_filter)
@@ -4379,10 +4416,24 @@ class MainWindow(QMainWindow):
                                    or None),
             "fullmap_map_id": (self.key_config.get("fullmap_map_id") or ""),
             "fullmap_map_json": (self.key_config.get("fullmap_map_json") or ""),
-            # 巡路平台多选：只把勾选平台当目标（空 = 全图），脚本每帧从 settings 取
+            # 巡路平台/绳梯多选：勾选后只按所选平台与绳梯规划（空 = 全图）
             "fullmap_platform_whitelist": self._current_platform_whitelist(),
+            "fullmap_ladder_whitelist": self._current_ladder_whitelist(),
             # 拉黑平台/绳子（当前地图）：脚本从拓扑里剔除这些节点/梯绳及其边
             "fullmap_platform_blacklist": self._current_blacklist(),
+            # 全图巡路动作类型开关：关闭后脚本规划时跳过对应高风险动作边
+            "fullmap_enable_jump_grab": (
+                bool(self.fullmap_jump_grab_check.isChecked())
+                if hasattr(self, "fullmap_jump_grab_check")
+                else bool(self.key_config.get("fullmap_enable_jump_grab", True))),
+            "fullmap_enable_rope_jump": (
+                bool(self.fullmap_rope_jump_check.isChecked())
+                if hasattr(self, "fullmap_rope_jump_check")
+                else bool(self.key_config.get("fullmap_enable_rope_jump", True))),
+            "fullmap_enable_long_drop": (
+                bool(self.fullmap_long_drop_check.isChecked())
+                if hasattr(self, "fullmap_long_drop_check")
+                else bool(self.key_config.get("fullmap_enable_long_drop", True))),
         }
 
     def _publish_minimap(self, frame=None) -> None:
@@ -4485,13 +4536,17 @@ class MainWindow(QMainWindow):
                 self._log_script(f"[小地图] {err}")
         markers = result.get("markers", [])
         # 预览里的红圈标记：坐标换成画面内像素（实际检测框左上角 + 局部中心），
-        # stale（丢帧沿用旧位置）也画，界面上用虚线区分。
-        self.display.set_minimap_me([
-            {"x": lx + float(m.get("cx", 0.0)),
-             "y": ly + float(m.get("cy", 0.0)),
-             "w": int(m.get("w", 6)), "h": int(m.get("h", 6)),
-             "stale": bool(m.get("stale"))}
-            for m in markers if m.get("kind") == "me"])
+        # stale（丢帧沿用旧位置）也画，界面上用虚线区分。省电模式下跳过预览重绘。
+        _preview_paused = bool(
+            getattr(self, "preview_pause_check", None) is not None
+            and self.preview_pause_check.isChecked())
+        if not _preview_paused:
+            self.display.set_minimap_me([
+                {"x": lx + float(m.get("cx", 0.0)),
+                 "y": ly + float(m.get("cy", 0.0)),
+                 "w": int(m.get("w", 6)), "h": int(m.get("h", 6)),
+                 "stale": bool(m.get("stale"))}
+                for m in markers if m.get("kind") == "me"])
         for m in markers:
             m["screen_x"] = float(m.get("screen_x", 0.0)) + ox
             m["screen_y"] = float(m.get("screen_y", 0.0)) + oy
@@ -4511,12 +4566,26 @@ class MainWindow(QMainWindow):
             self._log_fullmap_diag(frame, zone, locator)
         if has_any_me:
             self._mm_lost_since = 0.0
+            self._mm_lost_frames = 0
             # 黄点恢复追踪：清掉诊断门控 key，下一次丢失必定重新取证
             self._fullmap_diag_key = None
-        elif diag and self._mm_lost_since == 0.0 and detect_zone is not None:
-            # 每次丢失只取证一次（确认丢失后 stale 帧已不再发布 me）
-            self._mm_lost_since = time.monotonic()
-            self._log_minimap_diag(diag, frame, detect_zone)
+        else:
+            if fullmap and detect_zone is not None:
+                self._mm_lost_frames = int(getattr(self, "_mm_lost_frames", 0)) + 1
+                _now_mm = time.monotonic()
+                if (self._mm_lost_frames >= 3
+                        and _now_mm - float(getattr(self, "_autoframe_reset_at", 0.0)) >= 2.0):
+                    self._autoframe_box = None
+                    self._autoframe_at = 0.0
+                    self._autoframe_pending = None
+                    self._autoframe_miss = 0
+                    self._mm_lost_frames = 0
+                    self._autoframe_reset_at = _now_mm
+                    self._log_script("[小地图] 连续 3 帧黄点丢失，重置自动框重新定位")
+            if diag and self._mm_lost_since == 0.0 and detect_zone is not None:
+                # 每次丢失只取证一次（确认丢失后 stale 帧已不再发布 me）
+                self._mm_lost_since = time.monotonic()
+                self._log_minimap_diag(diag, frame, detect_zone)
 
     def _fullmap_locator(self, frame, zone, markers):
         """全图巡路模式下的影子定位信息（自动框偏差 + 黄点饱和）。
@@ -5689,6 +5758,43 @@ class MainWindow(QMainWindow):
             pass
         self._sync_canvas_reference()
         self._sync_canvas_topology()
+        self._sync_canvas_patrol_path()
+
+    def _sync_canvas_patrol_path(self) -> None:
+        """限频读取脚本写入的 patrol_path.json，把当前规划路径叠加到画布面板。"""
+        panel = getattr(self, "_canvas_panel", None)
+        if panel is None or not hasattr(panel, "set_patrol_path"):
+            return
+        now = time.monotonic()
+        if now - float(getattr(self, "_patrol_path_poll_at", 0.0)) < 0.40:
+            return
+        self._patrol_path_poll_at = now
+        try:
+            path_file = os.path.join(app_dir(), "patrol_path.json")
+            if not os.path.isfile(path_file):
+                return
+            with open(path_file, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                return
+            # 超过 5 秒未更新视为已停止/过期，清空叠加线
+            if time.time() - float(data.get("ts") or 0.0) > 5.0:
+                panel.set_patrol_path([], None, "")
+                return
+            panel.set_patrol_path(
+                data.get("path") or [],
+                data.get("target_pid"),
+                str(data.get("action") or ""))
+        except Exception:
+            pass
+
+    def _on_fullmap_edge_toggle(self, _checked: bool = True) -> None:
+        """全图巡路动作类型（跳抓/绳跳/长落）开关变化：保存配置并立即同步小地图设置。"""
+        self._save_key_config()
+        try:
+            self._publish_minimap()
+        except Exception:
+            pass
 
     def _sync_canvas_reference(self) -> None:
         """把整幅参考小地图美术推给画布面板（换图/参考图重建时推一次）。"""
@@ -5826,10 +5932,15 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-    # ---------------------- 巡路平台多选（全图巡路） ---------------------- #
+    # ---------------------- 巡路平台 / 绳子多选（全图巡路） ---------------------- #
     def _platform_whitelist_map(self) -> dict:
         """读取 {map_id: [pid...]} 勾选表；非法值按空处理。"""
         raw = self.key_config.get("fullmap_platform_whitelist")
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def _ladder_whitelist_map(self) -> dict:
+        """读取 {map_id: [lid...]} 勾选绳梯表；非法值按空处理。"""
+        raw = self.key_config.get("fullmap_ladder_whitelist")
         return dict(raw) if isinstance(raw, dict) else {}
 
     def _current_map_id(self) -> str:
@@ -5848,20 +5959,29 @@ class MainWindow(QMainWindow):
                 continue
         return out
 
+    def _current_ladder_whitelist(self) -> list:
+        """当前地图被勾选的绳/梯 lid 列表；空 = 不限绳梯。"""
+        mid = self._current_map_id()
+        if not mid:
+            return []
+        out = []
+        for value in (self._ladder_whitelist_map().get(mid) or []):
+            try:
+                out.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        return out
+
     def _refresh_platform_filter(self) -> None:
-        """按当前地图重建「巡路平台」列表，并恢复该图已保存的勾选。"""
+        """按当前地图重建「巡路平台/绳」列表（平台 P + 绳 R / 梯 L），恢复勾选并校验闭环。"""
         self._refresh_blacklist_filter()
         combo = getattr(self, "platform_filter_combo", None)
         if combo is None:
             return
         mid = self._current_map_id()
         graph = self._load_platform_graph(mid) if mid else None
-        saved = set()
-        for value in (self._platform_whitelist_map().get(mid) or []):
-            try:
-                saved.add(int(value))
-            except (TypeError, ValueError):
-                continue
+        saved_p = set(self._current_platform_whitelist())
+        saved_l = set(self._current_ladder_whitelist())
         model = combo.model()
         combo.blockSignals(True)
         model.clear()
@@ -5875,17 +5995,37 @@ class MainWindow(QMainWindow):
             node = graph.nodes[pid]
             item = QStandardItem("P%d   x%d~%d   y%d" % (
                 pid, int(node.x_min), int(node.x_max), int(node.y)))
-            item.setData(pid, Qt.UserRole)
+            item.setData("platform:%d" % pid, Qt.UserRole)
             item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Checked if pid in saved else Qt.Unchecked)
+            item.setCheckState(Qt.Checked if pid in saved_p else Qt.Unchecked)
+            model.appendRow(item)
+        ladders = []
+        if graph is not None:
+            ladders = sorted(getattr(graph, "ladders", None) or [],
+                             key=lambda ld: int(getattr(ld, "id", 0) or 0))
+        for ld in ladders:
+            try:
+                lid = int(getattr(ld, "id", 0) or 0)
+                lx = int(round(float(getattr(ld, "x", 0.0))))
+                ly1 = int(round(float(getattr(ld, "y1", 0.0))))
+                ly2 = int(round(float(getattr(ld, "y2", 0.0))))
+            except (TypeError, ValueError):
+                continue
+            is_lad = bool(getattr(ld, "is_ladder", False))
+            item = QStandardItem("%s%d   %s x%d y%d~%d" % (
+                "L" if is_lad else "R", lid, "梯" if is_lad else "绳", lx, ly1, ly2))
+            item.setData("ladder:%d" % lid, Qt.UserRole)
+            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if lid in saved_l else Qt.Unchecked)
             model.appendRow(item)
         combo.setCurrentIndex(-1)
         combo.blockSignals(False)
         self._sync_platform_filter_head()
         self._update_platform_filter_text()
+        self._update_patrol_loop_status(graph)
 
     def _sync_platform_filter_head(self) -> None:
-        """首行「全选 / 全不选」勾选态跟随下方平台项（部分勾选=半选）。"""
+        """首行「全选 / 全不选」勾选态跟随下方平台/绳项（部分勾选=半选）。"""
         combo = getattr(self, "platform_filter_combo", None)
         if combo is None:
             return
@@ -5910,23 +6050,100 @@ class MainWindow(QMainWindow):
                       and model.item(r).checkState() == Qt.Checked)
         return total, checked
 
+    def _platform_filter_split_counts(self) -> tuple:
+        """返回 (总平台, 已选平台, 总绳梯, 已选绳梯)。"""
+        combo = getattr(self, "platform_filter_combo", None)
+        if combo is None:
+            return 0, 0, 0, 0
+        model = combo.model()
+        tp = cp = tl = cl = 0
+        for r in range(1, model.rowCount()):
+            item = model.item(r)
+            if item is None:
+                continue
+            tag = str(item.data(Qt.UserRole) or "")
+            is_chk = item.checkState() == Qt.Checked
+            if tag.startswith("ladder:"):
+                tl += 1
+                if is_chk:
+                    cl += 1
+            else:
+                tp += 1
+                if is_chk:
+                    cp += 1
+        return tp, cp, tl, cl
+
     def _update_platform_filter_text(self) -> None:
         combo = getattr(self, "platform_filter_combo", None)
         if combo is None:
             return
-        total, checked = self._platform_filter_counts()
+        tp, cp, tl, cl = self._platform_filter_split_counts()
+        total = tp + tl
+        checked = cp + cl
         if total <= 0:
             text = "无平台（先选地图）"
         elif checked <= 0:
-            text = "全图（全部 %d 平台）" % total
+            text = "全图（%d 平台 / %d 绳）" % (tp, tl)
         elif checked >= total:
-            text = "全部 %d 平台" % total
+            text = "全部（%d 平台 / %d 绳）" % (tp, tl)
         else:
-            text = "已选 %d/%d 平台" % (checked, total)
+            parts = []
+            if cp:
+                parts.append("%d 平台" % cp)
+            if cl:
+                parts.append("%d 绳" % cl)
+            text = "已选 " + " + ".join(parts)
         combo.lineEdit().setText(text)
 
+    def _update_patrol_loop_status(self, graph=None) -> None:
+        """校验当前勾选的平台与绳子是否可走通闭环，并在界面提示。"""
+        label = getattr(self, "patrol_loop_status_label", None)
+        if label is None:
+            return
+        mid = self._current_map_id()
+        if not mid:
+            label.setText("未选地图")
+            label.setStyleSheet("color: #8b949e; font-size: 12px;")
+            return
+        if graph is None:
+            graph = self._load_platform_graph(mid)
+        if graph is None:
+            label.setText("拓扑未加载")
+            label.setStyleSheet("color: #8b949e; font-size: 12px;")
+            return
+        picked_p = self._current_platform_whitelist()
+        picked_l = self._current_ladder_whitelist()
+        if not picked_p and not picked_l:
+            label.setText("全图巡路（未限制）")
+            label.setToolTip("未勾选特定平台或绳子，默认按全图拓扑巡路。")
+            label.setStyleSheet("color: #8b949e; font-size: 12px;")
+            return
+        try:
+            res = graph.check_closed_loop(picked_p, picked_l)
+        except Exception as exc:
+            label.setText("闭环校验失败")
+            label.setToolTip(str(exc))
+            label.setStyleSheet("color: #d29922; font-size: 12px;")
+            return
+        if res.get("ok"):
+            label.setText("可以闭环")
+            label.setToolTip("所选平台与绳子互通，可构成闭环巡路。")
+            label.setStyleSheet("color: #3fb950; font-weight: bold; font-size: 12px;")
+        else:
+            reason = str(res.get("reason") or "巡路无法闭环")
+            label.setText("巡路无法闭环")
+            label.setToolTip(reason)
+            label.setStyleSheet("color: #f85149; font-weight: bold; font-size: 12px;")
+        sig = (mid, tuple(picked_p), tuple(picked_l), bool(res.get("ok")))
+        if sig != getattr(self, "_patrol_loop_logged_sig", None):
+            self._patrol_loop_logged_sig = sig
+            self._log_script("[全图·闭环校验] %s（平台=%s 绳=%s）" % (
+                "可以闭环" if res.get("ok") else str(res.get("reason") or "巡路无法闭环"),
+                ",".join("P%d" % p for p in picked_p) or "全部",
+                ",".join("R%d" % l for l in picked_l) or "全部"))
+
     def _on_platform_filter_row(self, row: int) -> None:
-        """列表点选一行：切勾选（第 0 行是全选 / 全不选），并即时落盘。"""
+        """列表点选一行：切勾选（第 0 行是全选 / 全不选），并即时落盘与校验闭环。"""
         combo = getattr(self, "platform_filter_combo", None)
         if combo is None:
             return
@@ -5947,32 +6164,46 @@ class MainWindow(QMainWindow):
         self._sync_platform_filter_head()
         self._update_platform_filter_text()
         self._save_platform_whitelist()
+        self._update_patrol_loop_status()
 
     def _save_platform_whitelist(self) -> None:
-        """把当前勾选写进 key_config（全选/全不勾都按全图处理，不落条目）。"""
+        """把当前勾选的平台与绳梯写进 key_config（全选/全不勾都按全图处理）。"""
         combo = getattr(self, "platform_filter_combo", None)
         mid = self._current_map_id()
         if combo is None or not mid:
             return
         model = combo.model()
-        total, _checked = self._platform_filter_counts()
-        if total <= 0:
+        tp, _cp, tl, _cl = self._platform_filter_split_counts()
+        if tp + tl <= 0:
             return
-        picked = []
+        picked_p = []
+        picked_l = []
         for r in range(1, model.rowCount()):
             item = model.item(r)
             if item is None or item.checkState() != Qt.Checked:
                 continue
+            tag = str(item.data(Qt.UserRole) or "")
             try:
-                picked.append(int(item.data(Qt.UserRole)))
+                if tag.startswith("ladder:"):
+                    picked_l.append(int(tag.split(":", 1)[1]))
+                elif tag.startswith("platform:"):
+                    picked_p.append(int(tag.split(":", 1)[1]))
+                else:
+                    picked_p.append(int(item.data(Qt.UserRole)))
             except (TypeError, ValueError):
                 continue
-        whitelist = self._platform_whitelist_map()
-        if 0 < len(picked) < total:
-            whitelist[mid] = sorted(set(picked))
+        wl_p = self._platform_whitelist_map()
+        wl_l = self._ladder_whitelist_map()
+        if 0 < len(picked_p) < tp:
+            wl_p[mid] = sorted(set(picked_p))
         else:
-            whitelist.pop(mid, None)
-        self.key_config["fullmap_platform_whitelist"] = whitelist
+            wl_p.pop(mid, None)
+        if 0 < len(picked_l) < tl:
+            wl_l[mid] = sorted(set(picked_l))
+        else:
+            wl_l.pop(mid, None)
+        self.key_config["fullmap_platform_whitelist"] = wl_p
+        self.key_config["fullmap_ladder_whitelist"] = wl_l
         self._save_key_config_now()
 
     # ---------------------- 拉黑平台 / 绳子（全图巡路） ---------------------- #
@@ -6299,7 +6530,21 @@ class MainWindow(QMainWindow):
             "fullmap_map_id": str(self.key_config.get("fullmap_map_id") or ""),
             "fullmap_map_json": str(self.key_config.get("fullmap_map_json") or ""),
             "fullmap_platform_whitelist": self._platform_whitelist_map(),
+            "fullmap_ladder_whitelist": self._ladder_whitelist_map(),
             "fullmap_platform_blacklist": self._blacklist_map(),
+            "vital_mode": str(self.key_config.get("vital_mode") or "color"),
+            "fullmap_enable_jump_grab": (
+                bool(self.fullmap_jump_grab_check.isChecked())
+                if hasattr(self, "fullmap_jump_grab_check")
+                else bool(self.key_config.get("fullmap_enable_jump_grab", True))),
+            "fullmap_enable_rope_jump": (
+                bool(self.fullmap_rope_jump_check.isChecked())
+                if hasattr(self, "fullmap_rope_jump_check")
+                else bool(self.key_config.get("fullmap_enable_rope_jump", True))),
+            "fullmap_enable_long_drop": (
+                bool(self.fullmap_long_drop_check.isChecked())
+                if hasattr(self, "fullmap_long_drop_check")
+                else bool(self.key_config.get("fullmap_enable_long_drop", True))),
             "teleport_points": list(self.key_config.get("teleport_points") or []),
             "drop_points": list(self.key_config.get("drop_points") or []),
             "safe_zones": list(self.key_config.get("safe_zones") or []),
@@ -7032,12 +7277,18 @@ class MainWindow(QMainWindow):
         if self.zones.get("hp_bar") is None and self.zones.get("mp_bar") is None:
             return
         now = time.monotonic()
-        if now - float(getattr(self, "_vital_ocr_at", 0.0)) < 0.30:
+        mode = str(self.key_config.get("vital_mode") or "color").strip().lower()
+        if mode not in ("color", "ocr"):
+            mode = "color"
+        min_interval = 0.08 if mode == "color" else 0.30
+        if now - float(getattr(self, "_vital_ocr_at", 0.0)) < min_interval:
             return
         self._vital_ocr_at = now
         self._vital_seq = int(getattr(self, "_vital_seq", 0)) + 1
         worker.submit({
             "seq": self._vital_seq,
+            "mode": mode,
+            "color_order": "RGB",
             "hp_crop": self._vital_zone_crop(frame, "hp_bar"),
             "mp_crop": self._vital_zone_crop(frame, "mp_bar"),
         })
@@ -8349,14 +8600,18 @@ class MainWindow(QMainWindow):
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             bgr = False
         self.frame = frame
-        # 预览重绘限到 ~30Hz：识别仍按源帧率（LKVM 60）提交，避免整帧重绘
-        # 占用主线程把检测节拍拖慢到 20FPS 以下。
-        paint_at = time.monotonic()
-        if paint_at - getattr(self, "_display_paint_at", 0.0) >= 1.0 / 30.0:
-            self._display_paint_at = paint_at
-            self.display.set_frame(frame, bgr=bgr)
-        # 识别区锁定预览：每帧按当前识别区/帧尺寸复核（内部有 key 去重，开销常数）
-        self._apply_preview_region_lock()
+        # 预览重绘限到 ~30Hz（勾选省电模式时跳过预览重绘，降低长时间挂机 CPU/GPU 占用；
+        # 识别/小地图/吃药仍按源帧率正常提交）。
+        _preview_paused = bool(
+            getattr(self, "preview_pause_check", None) is not None
+            and self.preview_pause_check.isChecked())
+        if not _preview_paused:
+            paint_at = time.monotonic()
+            if paint_at - getattr(self, "_display_paint_at", 0.0) >= 1.0 / 30.0:
+                self._display_paint_at = paint_at
+                self.display.set_frame(frame, bgr=bgr)
+            # 识别区锁定预览：每帧按当前识别区/帧尺寸复核（内部有 key 去重，开销常数）
+            self._apply_preview_region_lock()
         # UM 报告测谎小游戏进行中：本机识别全部暂停（YOLO / 小地图 CV / 光标探针），
         # 只保留预览画面与 UM 鼠标转发；小游戏结束后 _um_shapes_active 自动恢复。
         if self._um_shapes_active():
@@ -9749,9 +10004,16 @@ class MainWindow(QMainWindow):
         """以 realme 当前位置为中心画蓝色长方形（长宽=寻怪范围）。
 
         与攻击范围完全分开，走独立的 set_patrol_rects；
-        不再按挂机模式门控：脚本开启/任意模式下都显示（按需求去掉模式限制）。
+        全图巡路（patrol）模式不使用寻怪范围框，直接隐藏避免遮挡画面。
         坐标与外层预览里的 realme 框同一层（1:1 屏幕像素）。
         """
+        try:
+            if (hasattr(self, "mode_combo")
+                    and str(self.mode_combo.currentData() or "") == "patrol"):
+                self.display.set_patrol_rects([])
+                return
+        except Exception:
+            pass
         if not hasattr(self, "patrol_range_w_spin") \
                 or not hasattr(self, "patrol_range_h_spin"):
             self.display.set_patrol_rects([])
