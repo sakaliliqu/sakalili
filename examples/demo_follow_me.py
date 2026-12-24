@@ -11023,19 +11023,32 @@ def _vital_state_path() -> str:
 
 
 def _read_vital_state():
-    """读取最新 OCR 状态；文件缺失/损坏/过期返回 None。"""
+    """读取最新血蓝条状态（优先共享内存，回退 JSON 文件）；缺失/损坏/过期返回 None。"""
     path = _vital_state_path()
+    shm_hit = False
     try:
-        st = os.stat(path)
-        key = (st.st_mtime_ns, st.st_size)
-        if key != _VITAL_CACHE["key"]:
-            with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            _VITAL_CACHE["key"] = key
-            _VITAL_CACHE["data"] = data if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        _VITAL_CACHE["key"] = None
-        _VITAL_CACHE["data"] = None
+        from app import shm_ipc as _shm_ipc
+        got = _shm_ipc.read_channel(path, last_seq=_VITAL_CACHE.get("shm_seq"))
+        if got is not None:
+            seq, got_data = got
+            shm_hit = True
+            if got_data is not _shm_ipc.UNCHANGED and isinstance(got_data, dict):
+                _VITAL_CACHE["shm_seq"] = seq
+                _VITAL_CACHE["data"] = got_data
+    except Exception:
+        shm_hit = False
+    if not shm_hit:
+        try:
+            st = os.stat(path)
+            key = (st.st_mtime_ns, st.st_size)
+            if key != _VITAL_CACHE["key"]:
+                with open(path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                _VITAL_CACHE["key"] = key
+                _VITAL_CACHE["data"] = data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            _VITAL_CACHE["key"] = None
+            _VITAL_CACHE["data"] = None
     data = _VITAL_CACHE["data"]
     if not isinstance(data, dict):
         return None

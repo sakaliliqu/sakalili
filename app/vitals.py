@@ -130,14 +130,24 @@ def build_state(hp, mp, hp_zone_set: bool, mp_zone_set: bool,
     }
 
 
+_VITAL_JSON_BACKUP_S = 1.0
+_VITAL_LAST_DISK_AT: dict[str, float] = {}
+
+
 def write_state(payload: dict, path: str | None = None) -> None:
-    """原子写入状态文件；失败只抛 OSError，由调用方决定是否记日志。"""
+    """优先零延迟写入共享内存；JSON 文件按 1s 冷备（SHM 不可用时立即原子写盘）。"""
+    from . import shm_ipc as _shm_ipc
     target = path or vital_state_path()
+    shm_ok = _shm_ipc.write_channel(target, payload, size=32768)
+    now = time.monotonic()
+    if shm_ok and (now - _VITAL_LAST_DISK_AT.get(target, 0.0)) < _VITAL_JSON_BACKUP_S:
+        return
     tmp = target + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, ensure_ascii=False)
         fh.flush()
     os.replace(tmp, target)
+    _VITAL_LAST_DISK_AT[target] = now
 
 
 class VitalWorker(QObject):

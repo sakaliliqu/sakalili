@@ -40,6 +40,9 @@ def _step_py_compile() -> None:
         "app/key_config.py",
         "app/main_window.py",
         "app/vitals.py",
+        "app/shm_ipc.py",
+        "app/minimap_state.py",
+        "app/live_results.py",
         "app/fullmap_canvas_panel.py",
         "app/serial_input.py",
         "examples/fullmap_graph.py",
@@ -256,6 +259,68 @@ def _test_serial_auto_reconnect_mock() -> None:
     print("[PASS] regression: serial HID auto-reconnect & release-all frame")
 
 
+def _test_shm_ipc_cross_process() -> None:
+    import tempfile
+    import time
+    from app import live_results as lr
+    from app import minimap_state as ms
+    from app import shm_ipc
+
+    assert shm_ipc.shm_available(), "multiprocessing.shared_memory should be available"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        mm_path = os.path.join(tmpdir, "minimap_state.json")
+        det_path = os.path.join(tmpdir, "live_results.json")
+        try:
+            # 1) 真实跨进程读写：父进程写 SHM，子进程独立挂载并校验 Seqlock + UNCHANGED
+            ok = shm_ipc.write_channel(mm_path, {"seq": 42, "tag": "hello-shm"})
+            assert ok is True
+            child_code = (
+                "import sys; sys.path.insert(0, %r); "
+                "from app import shm_ipc; "
+                "r = shm_ipc.read_channel(%r); "
+                "assert r is not None and r[1]['seq'] == 42 and r[1]['tag'] == 'hello-shm', r; "
+                "r2 = shm_ipc.read_channel(%r, last_seq=r[0]); "
+                "assert r2 is not None and r2[1] is shm_ipc.UNCHANGED, r2; "
+                "print('CHILD_SHM_OK')"
+            ) % (ROOT, mm_path, mm_path)
+            proc = subprocess.run(
+                [sys.executable, "-c", child_code],
+                cwd=ROOT, capture_output=True, text=True, timeout=10,
+            )
+            assert proc.returncode == 0 and "CHILD_SHM_OK" in proc.stdout, (
+                f"child SHM read failed: rc={proc.returncode} out={proc.stdout} err={proc.stderr}")
+
+            # 2) minimap_state：高频连续写入（无 JSON 落盘间隔等待），MinimapAPI 立刻读到最新 seq
+            ms.publish((0, 0, 100, 100), (1280, 720), [{"kind": "me", "cx": 10, "cy": 20}],
+                       seq=100, path=mm_path)
+            ms.publish((0, 0, 100, 100), (1280, 720), [{"kind": "me", "cx": 55, "cy": 66}],
+                       seq=101, path=mm_path)
+            api = ms.MinimapAPI(path=mm_path)
+            snap = api.snapshot()
+            assert snap is not None and snap.seq == 101 and snap.me["cx"] == 55, snap
+            # 第二次读应走 UNCHANGED 短路并保持一致
+            snap2 = api.snapshot()
+            assert snap2 is not None and snap2.seq == 101
+
+            # 3) live_results：消除 200ms 写盘节流，连发两帧间隔 0ms，读端立刻拿到第 2 帧
+            lr.publish({"seq": 7, "ts": time.time(), "source": "lkvm",
+                        "detections": []}, path=det_path)
+            lr.publish({"seq": 8, "ts": time.time(), "source": "lkvm",
+                        "detections": [{"cls_id": 1, "name": "monster",
+                                        "conf": 0.9, "xyxy": [10, 20, 30, 40]}]},
+                       path=det_path)
+            live = lr.LiveResults(path=det_path, poll=0.005)
+            try:
+                live._refresh()
+                dsnap = live.snapshot()
+                assert dsnap is not None and dsnap.seq == 8 and len(dsnap.detections) == 1
+            finally:
+                live.stop()
+        finally:
+            shm_ipc.close_all(unlink_writers=True)
+    print("[PASS] regression: cross-process SHM IPC (Seqlock + minimap + live_results)")
+
+
 def main() -> int:
     _step_py_compile()
     _step_builtin_selftests()
@@ -265,6 +330,7 @@ def main() -> int:
     _test_tracking_and_attack_interrupt()
     _test_key_config_coercion()
     _test_serial_auto_reconnect_mock()
+    _test_shm_ipc_cross_process()
     print("ALL PATROL REGRESSION TESTS PASSED.")
     return 0
 

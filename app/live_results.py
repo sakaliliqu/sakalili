@@ -20,14 +20,17 @@ import tempfile
 import threading
 import time
 
+from . import shm_ipc as _shm_ipc
+
 RESULT_ENV = "YSD_RESULT_FILE"
 DEFAULT_PATH = os.path.join(tempfile.gettempdir(), "ysd_latest_detection.json")
 
 
 # --------------------------------------------------------------------------- #
-# 降频写盘：内存缓存 + 时间闸（与 minimap_state.py 共用同一策略）
+# 共享内存主通道 + 降频写盘兜底：识别结果每帧零延迟直写 SHM，JSON 仅 1s 冷备
 # --------------------------------------------------------------------------- #
 _DIRTY_INTERVAL_S = 0.20
+_JSON_BACKUP_INTERVAL_S = 1.0
 _last_flush_at: dict[str, float] = {}
 _pending: dict[str, dict] = {}
 
@@ -73,12 +76,14 @@ def flush_now(path: str | None = None) -> None:
 # 主程序侧：写入
 # --------------------------------------------------------------------------- #
 def publish(payload: dict, path: str | None = None) -> None:
-    """原子写入（先写 .tmp 再 os.replace）；200ms 时间闸降频。"""
+    """优先零延迟写入共享内存；JSON 文件按 1s 冷备（SHM 不可用时回退 200ms 原子写盘）。"""
     target = path or result_path()
+    shm_ok = _shm_ipc.write_channel(target, payload)
     _pending[target] = payload
     now = time.monotonic()
     last = _last_flush_at.get(target, 0.0)
-    if now - last >= _DIRTY_INTERVAL_S:
+    interval = _JSON_BACKUP_INTERVAL_S if shm_ok else _DIRTY_INTERVAL_S
+    if now - last >= interval:
         _flush_path(target)
 
 
@@ -273,6 +278,7 @@ class LiveResults:
         self._raw: dict = {}
         self._mtime = -1
         self._size = -1
+        self._shm_seq: int | None = None
         self._stop = False
         self._thread = threading.Thread(target=self._loop, daemon=True, name="detect-snapshot")
         self._thread.start()
@@ -283,6 +289,16 @@ class LiveResults:
             time.sleep(self._poll)
 
     def _refresh(self) -> None:
+        got = _shm_ipc.read_channel(self.path, last_seq=self._shm_seq)
+        if got is not None:
+            seq, data = got
+            if data is _shm_ipc.UNCHANGED:
+                return
+            if isinstance(data, dict):
+                with self._lock:
+                    self._raw = data
+                    self._shm_seq = seq
+                return
         try:
             st = os.stat(self.path)
         except OSError:

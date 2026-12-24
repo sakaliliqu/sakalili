@@ -12,19 +12,16 @@ import os
 import time
 
 from .paths import app_dir
+from . import shm_ipc as _shm_ipc
 
 STATE_NAME = "minimap_state.json"
 
 
 # --------------------------------------------------------------------------- #
-# 降频写盘：内存缓存 + 时间闸
+# 共享内存主通道 + 降频写盘兜底：高频帧直写 SHM（<0.1ms），JSON 仅 1s 冷备
 # --------------------------------------------------------------------------- #
-_DIRTY_INTERVAL_S = 0.015       # 相邻两次真正落盘的最小间隔（秒），约 66Hz 上限；
-                                 # 这里只防"每帧同步写盘"的极端情况，实际节奏由
-                                 # main_window 的小地图 CV 调用闸（约 28Hz）决定，
-                                 # 与识别区（约 20~27 FPS）保持一致。
-                                 # 旧值 0.20（5Hz）/0.04（与调用闸叠加后 ~12Hz）都会
-                                 # 成为爬绳状态机的硬瓶颈。
+_DIRTY_INTERVAL_S = 0.015       # SHM 不可用时的纯文件写盘最小间隔（秒）
+_JSON_BACKUP_INTERVAL_S = 1.0   # SHM 正常时的 JSON 冷备落盘间隔（供外部调试工具读）
 _last_flush_at: dict[str, float] = {}   # key=完整路径, value=上次真正写盘的 monotonic
 _pending: dict[str, dict] = {}           # key=完整路径, value=最近一次待写 payload
 
@@ -155,18 +152,20 @@ def publish(zone, image_size, markers, seq: int, settings: dict | None = None,
         payload["locator"] = dict(locator)
 
     target = path or state_path()
+    shm_ok = _shm_ipc.write_channel(target, payload)
     _pending[target] = payload
 
     now = time.monotonic()
     last = _last_flush_at.get(target, 0.0)
-    if now - last >= _DIRTY_INTERVAL_S:
+    interval = _JSON_BACKUP_INTERVAL_S if shm_ok else _DIRTY_INTERVAL_S
+    if now - last >= interval:
         _flush_path(target)
 
     return payload
 
 
 # --------------------------------------------------------------------------- #
-# 脚本侧读取 API（不变，直接 open 文件；允许最多 _DIRTY_INTERVAL_S 滞后）
+# 脚本侧读取 API（优先无锁共享内存，不可用时无缝回退到 JSON 文件）
 # --------------------------------------------------------------------------- #
 class MinimapSnapshot:
     def __init__(self, raw: dict) -> None:
@@ -226,9 +225,20 @@ class MinimapAPI:
 
     def __init__(self, path: str | None = None) -> None:
         self._path = path
+        self._shm_seq: int | None = None
+        self._shm_raw: dict | None = None
 
     def snapshot(self) -> MinimapSnapshot | None:
         path = self._path or state_path()
+        got = _shm_ipc.read_channel(path, last_seq=self._shm_seq)
+        if got is not None:
+            seq, data = got
+            if data is _shm_ipc.UNCHANGED and isinstance(self._shm_raw, dict):
+                return MinimapSnapshot(self._shm_raw)
+            if isinstance(data, dict):
+                self._shm_seq = seq
+                self._shm_raw = data
+                return MinimapSnapshot(data)
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
