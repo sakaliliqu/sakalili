@@ -10656,13 +10656,13 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                         filter_key=state.get("combat_probe_filter_key"))
                     decision = decided[0] if decided else None
                     _meta_dec = decided[1] if (decided and len(decided) > 1 and isinstance(decided[1], dict)) else {}
-                    if _meta_dec.get("realme_truth"):
-                        state["realme_last_truth_at"] = float(now)
-                    elif (has and not state.get("fullmap_combat_yield")
-                          and _meta_dec
-                          and (float(now) - float(state.get("realme_last_truth_at") or 0.0) > 0.40)):
-                        # realme 超过 0.4s 无真值（仅剩过期记忆框）时不新发起攻击接管，避免原地空挥
-                        has = False
+                    if "truth" in _meta_dec:
+                        if _meta_dec["truth"]:
+                            state["realme_last_truth_at"] = float(now)
+                        elif (has and not state.get("fullmap_combat_yield")
+                              and (float(now) - float(state.get("realme_last_truth_at") or 0.0) > 0.40)):
+                            # realme 超过 0.4s 无真值（仅剩过期记忆框）时不新发起攻击接管，避免原地空挥
+                            has = False
                 if has:
                     if state.get("combat_has_since") is None:
                         state["combat_has_since"] = float(now)
