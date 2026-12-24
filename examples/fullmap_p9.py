@@ -212,7 +212,12 @@ def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str) -> None:
             pass
     for edge in path_edges:
         try:
-            to_pid = int(getattr(edge, "to_pid", None))
+            raw_to = getattr(edge, "to_id", None)
+            if raw_to is None:
+                raw_to = getattr(edge, "to_pid", None)
+            if raw_to is None:
+                continue
+            to_pid = int(raw_to)
             if not pids or pids[-1] != to_pid:
                 pids.append(to_pid)
         except (TypeError, ValueError):

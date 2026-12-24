@@ -318,9 +318,18 @@ def _test_shm_ipc_cross_process() -> None:
                 assert dsnap is not None and dsnap.seq == 8 and len(dsnap.detections) == 1
             finally:
                 live.stop()
+            # 4) 超限负载降级：write_channel 返回 False 时必须把 seq 置 0，读端回退 None 而非卡在 UNCHANGED
+            small_path = os.path.join(tmpdir, "small_chan.json")
+            w_small = shm_ipc.get_writer(small_path, size=4096)
+            assert w_small.write_json({"seq": 1}) is True
+            got1 = shm_ipc.read_channel(small_path)
+            assert got1 is not None and got1[1]["seq"] == 1
+            assert w_small.write_json({"blob": "x" * 8000}) is False
+            got2 = shm_ipc.read_channel(small_path, last_seq=got1[0])
+            assert got2 is None, f"expected None after SHM invalidation, got {got2}"
         finally:
             shm_ipc.close_all(unlink_writers=True)
-    print("[PASS] regression: cross-process SHM IPC (Seqlock + minimap + live_results)")
+    print("[PASS] regression: cross-process SHM IPC (Seqlock + minimap + live_results + fallback)")
 
 
 def _test_p9_coordinator() -> None:
@@ -350,7 +359,26 @@ def _test_p9_coordinator() -> None:
         loot_enabled=True, now=1.3,
     )
     assert r4["state"] == BotState.PATROLLING
-    print("[PASS] regression: P9Coordinator (BotState + LootPlanner + generation)")
+
+    # publish_patrol_path 必须兼容 PlatformEdge.to_id 字段
+    import json
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fake_fsm = types.SimpleNamespace(
+            path=[
+                types.SimpleNamespace(to_id=2, action="CLIMB_UP"),
+                types.SimpleNamespace(to_id=3, action="JUMP_RIGHT"),
+            ],
+            saved_path=[],
+            target_pid=3,
+            saved_target_pid=None,
+        )
+        st = {}
+        p9m.publish_patrol_path(st, fake_fsm, cur_pid=1, out_dir=tmpdir)
+        with open(os.path.join(tmpdir, "patrol_path.json"), "r", encoding="utf-8") as fh:
+            pdata = json.load(fh)
+        assert pdata["path"] == [1, 2, 3] and pdata["target_pid"] == 3, pdata
+    print("[PASS] regression: P9Coordinator (BotState + LootPlanner + generation + patrol_path)")
 
 
 def _test_non_blocking_fsm() -> None:

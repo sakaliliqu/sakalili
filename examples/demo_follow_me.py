@@ -6070,7 +6070,13 @@ def _release_teleport_key(state, reason=""):
 
 
 def _release_inputs(state, reason=""):
-    """停机兜底：释放攻击键、两套方向键状态、休息点跳跃键、瞬移键、定时键与吃药键。"""
+    """停机兜底：先取消非阻塞后台巡路动作线程，再释放攻击键、方向键、跳跃键、瞬移键、定时键与吃药键。"""
+    _fsm = state.get("fullmap_fsm") if isinstance(state, dict) else None
+    if _fsm is not None and hasattr(_fsm, "cancel_async"):
+        try:
+            _fsm.cancel_async()
+        except Exception:
+            pass
     for _tk in list((state.get("timed_held") or {}).keys()):
         try:
             kb.up(_tk)
@@ -10761,9 +10767,18 @@ def _patrol_tick(state, snap, mm, settings) -> None:
         _loot_takeover = False
         if _p9 is not None:
             try:
-                _loc_p9 = getattr(mm, "locator", None) or {}
-                _wp_p9 = _loc_p9.get("world_pos")
-                _px_p9 = float(_wp_p9[0]) if _wp_p9 else None
+                _dets_p9 = getattr(snap, "detections", None) if snap else None
+                # 与 extract_drops 使用同一屏幕检测坐标系（det.cx），避免和世界坐标 world_pos 混算
+                _px_p9 = None
+                _rc_pref = str(CONFIG.get("realme_class") or "realme").strip().lower()
+                _best_r_conf = -1.0
+                for _d in (_dets_p9 or ()):
+                    _dn = str(getattr(_d, "name", "") or "").strip().lower()
+                    if _dn == _rc_pref or _dn.startswith(_rc_pref + "_"):
+                        _cf = float(getattr(_d, "conf", 0.0) or 0.0)
+                        if _cf > _best_r_conf:
+                            _best_r_conf = _cf
+                            _px_p9 = float(getattr(_d, "cx", 0.0))
                 _loot_on = bool(
                     settings.get(
                         "loot_enabled",
@@ -10775,7 +10790,7 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                                CONFIG.get("fullmap_loot_enabled", False)))
                 _drops_p9 = (
                     _p9.extract_drops(
-                        getattr(snap, "detections", None) if snap else None,
+                        _dets_p9,
                         prefixes=CONFIG.get("fullmap_loot_prefixes", ("drop", "item", "meso")),
                         now=now,
                     )
@@ -10804,6 +10819,12 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                         ).strip().lower()
                         _kb_tap(_lkey, 0.05)
                         _p9.note_loot_attempt(_lp["press"], now=now)
+                        _loot_takeover = True
+                    elif (_lp["action"] == "walk"
+                          and _lp["walk_to"] is not None
+                          and _px_p9 is not None):
+                        _wdir = "right" if float(_lp["walk_to"]) > _px_p9 else "left"
+                        _kb_tap(_wdir, 0.08)
                         _loot_takeover = True
             except Exception:
                 pass

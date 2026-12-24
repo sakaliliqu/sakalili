@@ -120,6 +120,14 @@ class ShmChannelWriter:
             self._disabled = True
             return False
 
+    def _invalidate_locked(self) -> None:
+        """写入失败/负载超限时把 seq 置 0，通知读端立即回退到 JSON 文件，避免锁死在旧 seq。"""
+        if self._shm is not None:
+            try:
+                struct.pack_into("<I", self._shm.buf, 4, 0)
+            except Exception:
+                pass
+
     def write_json(self, payload: dict) -> bool:
         """把 dict 编码为 UTF-8 JSON 并用 Seqlock 写入共享内存。"""
         if self._disabled:
@@ -129,9 +137,13 @@ class ShmChannelWriter:
                 payload, ensure_ascii=False, separators=(",", ":")
             ).encode("utf-8")
         except (TypeError, ValueError):
+            with self._lock:
+                self._invalidate_locked()
             return False
         n = len(raw)
         if n == 0 or _HEADER_SIZE + n > self.size:
+            with self._lock:
+                self._invalidate_locked()
             return False
         crc = zlib.crc32(raw) & 0xFFFFFFFF
 
@@ -157,6 +169,7 @@ class ShmChannelWriter:
                 self._seq = even_seq
                 return True
             except Exception:
+                self._invalidate_locked()
                 return False
 
     def close(self, unlink: bool = True) -> None:
