@@ -99,9 +99,16 @@ class P9Coordinator:
                 x = float(cx)
             except (TypeError, ValueError):
                 continue
+            cy = getattr(det, "cy", None)
+            if cy is None and isinstance(det, dict):
+                cy = det.get("cy")
+            try:
+                y = float(cy) if cy is not None else None
+            except (TypeError, ValueError):
+                y = None
             # 以类别 + 量化坐标生成稳定 key，便于 confirm() 判定目标是否消失
             key = f"{name}@{int(round(x / 16.0)) * 16}"
-            drops.append({"id": key, "x": x, "ts": ts, "idx": idx})
+            drops.append({"id": key, "x": x, "cy": y, "ts": ts, "idx": idx})
         return drops
 
     def arbitrate(

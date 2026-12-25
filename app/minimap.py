@@ -914,25 +914,31 @@ class MinimapTracker:
                     if (_dx * _dx + _dy * _dy) ** 0.5 <= ME_CENTER_TOL:
                         me = _cand
 
-        # P2-H4: 更新静止诱饵计数器（仅统计与当前选中的 me 明显分离的静止黄点）
-        if me is not None and len(me_candidates) > 1:
+        # P2-H4: 更新静止诱饵计数器：
+        # 1) 立即清除当前选中 me 周围 ±4px 的旧诱饵记录，防止角色从边缘回到中心时反噬真角色；
+        # 2) 无论本帧候选数量多少，每帧对未再次出现的旧诱饵做衰减清理。
+        _seen_decoys = set()
+        if me is not None:
             _sel_x, _sel_y = float(me.get("cx", 0.0)), float(me.get("cy", 0.0))
-            _seen_decoys = set()
-            for _m in me_candidates:
-                _mx, _my = float(_m.get("cx", 0.0)), float(_m.get("cy", 0.0))
-                if abs(_mx - _sel_x) <= 4.0 and abs(_my - _sel_y) <= 4.0:
-                    continue
-                _k = (int(round(_mx)), int(round(_my)))
-                _seen_decoys.add(_k)
-                self._static_decoy_hits[_k] = min(
-                    600, self._static_decoy_hits.get(_k, 0) + 1)
             for _k in list(self._static_decoy_hits.keys()):
-                if _k not in _seen_decoys:
-                    _nv = self._static_decoy_hits[_k] - 2
-                    if _nv <= 0:
-                        self._static_decoy_hits.pop(_k, None)
-                    else:
-                        self._static_decoy_hits[_k] = _nv
+                if abs(_k[0] - _sel_x) <= 4.0 and abs(_k[1] - _sel_y) <= 4.0:
+                    self._static_decoy_hits.pop(_k, None)
+            if len(me_candidates) > 1:
+                for _m in me_candidates:
+                    _mx, _my = float(_m.get("cx", 0.0)), float(_m.get("cy", 0.0))
+                    if abs(_mx - _sel_x) <= 4.0 and abs(_my - _sel_y) <= 4.0:
+                        continue
+                    _k = (int(round(_mx)), int(round(_my)))
+                    _seen_decoys.add(_k)
+                    self._static_decoy_hits[_k] = min(
+                        600, self._static_decoy_hits.get(_k, 0) + 1)
+        for _k in list(self._static_decoy_hits.keys()):
+            if _k not in _seen_decoys:
+                _nv = self._static_decoy_hits[_k] - 2
+                if _nv <= 0:
+                    self._static_decoy_hits.pop(_k, None)
+                else:
+                    self._static_decoy_hits[_k] = _nv
 
         # 粘连保护（#51）：两个黄点被 3×3 闭运算粘成一团时，质心会被拉向另一个点，
         # 表现为黄点「慢慢飘到别人身上」。和模板尺寸差太多时宁可沿用上帧位置。

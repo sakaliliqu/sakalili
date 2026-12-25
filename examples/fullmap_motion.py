@@ -821,8 +821,12 @@ class MotionController:
             else:
                 tol_eff = tolerance
             if early_takeoff_x is not None and press_dir is not None:
-                if (press_dir == KEY_RIGHT and x >= early_takeoff_x) or \
-                   (press_dir == KEY_LEFT and x <= early_takeoff_x):
+                if (press_dir == KEY_RIGHT
+                        and float(early_takeoff_x) <= float(target_x) + 1e-6
+                        and x >= early_takeoff_x) or \
+                   (press_dir == KEY_LEFT
+                        and float(early_takeoff_x) >= float(target_x) - 1e-6
+                        and x <= early_takeoff_x):
                     self.last_walk_dir = press_dir    # 保持方向键，交给跑跳
                     return True
             dx = target_x - x
@@ -1290,6 +1294,8 @@ class MotionController:
         still = 0
         _pulse_idx = 0
         for _ in range(max_rounds):
+            if self._cancel_requested:
+                return False, self._pos()
             pos = self._pos()
             if pos is None:
                 self._sleep(0.08)
@@ -1310,6 +1316,8 @@ class MotionController:
             prev_x = pos[0]
             # 只按住到目标所需时长的 80%，留出反馈滞后的余量
             dur = min(max(abs(dx) / max(1.0, speed) * 0.8, 0.05), 0.30)
+            if self._cancel_requested:
+                return False, pos
             self._tap_dir(KEY_RIGHT if dx > 0 else KEY_LEFT, dur,
                           react=(_pulse_idx == 0))
             _pulse_idx += 1
@@ -1525,8 +1533,15 @@ class MotionController:
             if lo is not None:
                 targets = [min(max(v, lo), hi) for v in targets]
         elif not up:
-            # P2-H5: 向下入梯趴地试探——对称递增小步序列 (-8, +8, -16, +16, -24, +24)
-            targets = [base] + [base + off for off in (-8.0, 8.0, -16.0, 16.0, -24.0, 24.0)]
+            # P2-H5: 向下入梯趴地试探——优先朝绳心一侧递增试探，避免偏停单侧扫不到绳心
+            _sign_d = 1.0 if tx >= base else -1.0
+            targets = [base] + [
+                base + off for off in (
+                    _sign_d * 8.0, -_sign_d * 8.0,
+                    _sign_d * 16.0, -_sign_d * 16.0,
+                    _sign_d * 24.0, -_sign_d * 24.0,
+                )
+            ]
             if lo is not None:
                 targets = [min(max(v, lo), hi) for v in targets]
             _uniq = []
@@ -1555,9 +1570,6 @@ class MotionController:
         _need_dy = (min(float(moved_px), max(12.0, 0.85 * _q))
                     if (not up and _q > 4.0) else float(moved_px))
 
-        ref_p = self._pos()
-        y_ref = float(ref_p[1]) if ref_p else None
-        y_ext = y_ref
         prev_x = base
         for i, want_x in enumerate(targets):
             if self._cancel_requested:
@@ -1565,13 +1577,17 @@ class MotionController:
             delta_px = want_x - prev_x
             prev_x = want_x
             if abs(delta_px) >= (3.0 if not up else 4.0):
-                # 下梯试探用短点按（25~45ms 按比例夹紧）微调到绳心
-                tap_s = (min(0.045, max(0.025, abs(delta_px) / CLIMB_SPEED_EST))
+                # P2-H5: 按真实跨度放行微调时长（上限 0.40s），避免大跨度反扫被 45ms 硬截断困在单侧
+                tap_s = (min(0.40, max(0.025, abs(delta_px) / CLIMB_SPEED_EST))
                          if not up else min(0.30, abs(delta_px) / CLIMB_SPEED_EST))
                 self._tap_dir(KEY_RIGHT if delta_px > 0 else KEY_LEFT,
                               tap_s, react=False)
                 self._sleep_hold(random.uniform(0.06, 0.12) if not up
                                  else random.uniform(0.08, 0.20))
+            # 每次按 vert 前重新采样当前位置基准，避免跨轮累积 y_ext 造成斜坡/抖动假入梯
+            ref_p = self._pos()
+            y_ref = float(ref_p[1]) if ref_p else None
+            y_ext = y_ref
             self.driver.key_down(vert)
             try:
                 t0 = self._clock()
@@ -1598,7 +1614,8 @@ class MotionController:
                                 mono_down += 1
                                 last_probe_y = float(p[1])
                         dy = y_ext - y_ref
-                        if (up and dy <= -_need_dy) or (not up and (dy >= _need_dy or mono_down >= 2)):
+                        if (up and dy <= -_need_dy) or (
+                                not up and (dy >= _need_dy or (mono_down >= 2 and dy >= 6.0))):
                             # 文档 05 §4.4 is_climbing：黄点 X 锁死 + Y 方向进度。
                             if abs(p[0] - x_at_press) <= CLIMB_GRAB_X_TOL:
                                 grabbed = True
@@ -2344,6 +2361,26 @@ class MotionController:
                     _fb_hi = float(from_bounds[1]) - 4.0
                     if _fb_hi > _fb_lo:
                         early_tx = min(max(early_tx, _fb_lo), _fb_hi)
+                # P2-H6: 若角色当前已站在起跳点前方（如打完怪停在窄台右沿却要向右跳），
+                # 先退到助跑线后方再正向助跑，防止量化容差下原地贴沿起跳直接冲崖。
+                _cur_j = self._pos()
+                if _cur_j is not None:
+                    _ahead = ((direction == KEY_RIGHT and float(_cur_j[0]) > early_tx)
+                              or (direction == KEY_LEFT and float(_cur_j[0]) < early_tx))
+                    if _ahead:
+                        _retreat_x = (early_tx - 16.0 if direction == KEY_RIGHT
+                                      else early_tx + 16.0)
+                        if from_bounds is not None:
+                            _r_lo = float(from_bounds[0]) + 4.0
+                            _r_hi = float(from_bounds[1]) - 4.0
+                            if _r_hi > _r_lo:
+                                _retreat_x = min(max(_retreat_x, _r_lo), _r_hi)
+                        self.log("· [跳跃] 当前 x=%.0f 已超起跳线 %.0f，先退回 %.0f 再助跑"
+                                 % (_cur_j[0], early_tx, _retreat_x))
+                        if not self.walk_to_x(_retreat_x, tolerance=4.0,
+                                              platform_bounds=from_bounds,
+                                              safe_margin=0.0):
+                            return False
                 self.log("· [跳跃] 起跳 x=%.0f（提前量 %.0fpx→%.0f，目标落点 %.0f，air=%.2fs，travel=%.0f）"
                          % (tx, _lead_px, early_tx,
                             edge.landing_x if edge.landing_x is not None else 0,
@@ -3018,7 +3055,9 @@ class PlatformPatrolFSM:
         canceled = self._async_runner.cancel(self.motion, timeout_s=timeout_s)
         self._async_edge_ctx = None
         self._async_pos_ctx = None
-        if canceled and self.phase in (PatrolPhase.EXECUTE, PatrolPhase.POSITIONING):
+        # P2-B1: 无论旧线程是否在 timeout_s 内退出，_run_id 已推进作废旧任务；
+        # 统一退回 OBSERVE，待旧线程结束后按最新位置重规划，避免保留旧 self.edge 盲发动作。
+        if self.phase in (PatrolPhase.EXECUTE, PatrolPhase.POSITIONING):
             self.pending = None
             self.edge = None
             self.stall_origin = None

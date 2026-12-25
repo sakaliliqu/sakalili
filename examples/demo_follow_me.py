@@ -751,7 +751,7 @@ CONFIG = {
     # 直接跳过，交给普通走位/补跳，避免“瞬移一下没变化 → 退避 4s”的顿挫。
     "patrol_teleport_min_h_ratio": 0.5,
     # 瞬移后等下一帧新识别结果的最长时间（秒）；超过就放弃本次判定，恢复走位。
-    "patrol_teleport_pending_max_s": 0.35,
+    "patrol_teleport_pending_max_s": 0.55,
     "patrol_teleport_cooldown_s": (0.55, 0.9), # 两次瞬移之间的冷却
     "patrol_teleport_min_gain_px": 30.0,       # 瞬移后至少缩短这么多才算有效
     "patrol_teleport_fail_backoff_s": 4.0,     # 瞬移无效后，普通走位的退避时长
@@ -7393,6 +7393,18 @@ def _attack_cycle(state, why: str, snap, mbox, rbox) -> None:
                         # 避免多余的左右点按造成画面抽动。
                         _diag(f"[拟人化] 朝向已对正 {side.upper()}，不补方向键")
                     else:
+                        # P2-H8: 若当前持续按住攻击键，先松开攻击键再发转向点按，
+                        # 根治连发按住状态吞转向键的问题；下一拍由 _attack_key_hold 重按并 mark()。
+                        if state.get("z_held"):
+                            _hk = (str(state.get("atk_key_held") or ATTACK_KEY)
+                                   .strip().lower() or ATTACK_KEY)
+                            try:
+                                kb.up(_hk)
+                            except Exception as exc:
+                                log(f"换向松开 {_hk.upper()} 失败（忽略）：{exc}")
+                            state["z_held"] = False
+                            state["atk_key_held"] = None
+                            sleep(0.02)
                         # 拟人化：攻击换向枢轴 + 可选反按（连续过渡，不等识别帧）
                         if CONFIG["human_enabled"] and old_side:
                             gap = _rand_ms(CONFIG["human_atk_turn_windup_ms"])
@@ -8540,7 +8552,7 @@ def _patrol_teleport_tick(state, delta, seq, target, settings,
             state["patrol_tp_pending"] = None
         elif seq is None or seq == pending.get("seq") or not _frame_fresh:
             wait_s = max(0.08, float(CONFIG.get(
-                "patrol_teleport_pending_max_s", 0.35)))
+                "patrol_teleport_pending_max_s", 0.55)))
             if now - float(pending.get("at") or now) > wait_s:
                 state["patrol_tp_pending"] = None
             else:
@@ -10916,8 +10928,9 @@ def _patrol_tick(state, snap, mm, settings) -> None:
         if _p9 is not None:
             try:
                 _dets_p9 = getattr(snap, "detections", None) if snap else None
-                # 与 extract_drops 使用同一屏幕检测坐标系（det.cx），避免和世界坐标 world_pos 混算
+                # 与 extract_drops 使用同一屏幕检测坐标系（det.cx / det.cy），避免世界坐标混算与跨层误拾
                 _px_p9 = None
+                _py_p9 = None
                 _rc_pref = str(CONFIG.get("realme_class") or "realme").strip().lower()
                 _best_r_conf = -1.0
                 for _d in (_dets_p9 or ()):
@@ -10927,11 +10940,14 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                         if _cf > _best_r_conf:
                             _best_r_conf = _cf
                             _px_p9 = float(getattr(_d, "cx", 0.0))
+                            _dcy = getattr(_d, "cy", None)
+                            _py_p9 = float(_dcy) if _dcy is not None else None
                 if _px_p9 is None:
                     _lb = state.get("realme_last_box")
                     _la = float(state.get("realme_last_at") or 0.0)
                     if _lb is not None and (float(now) - _la) <= 0.5:
                         _px_p9 = 0.5 * (float(_lb[0]) + float(_lb[2]))
+                        _py_p9 = 0.5 * (float(_lb[1]) + float(_lb[3]))
                 _loot_on = bool(
                     settings.get(
                         "loot_enabled",
@@ -10949,6 +10965,13 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                     )
                     if _loot_on else []
                 )
+                if _drops_p9 and _py_p9 is not None:
+                    _max_drop_dy = float(CONFIG.get("fullmap_loot_max_dy_px", 70.0) or 70.0)
+                    _drops_p9 = [
+                        _dr for _dr in _drops_p9
+                        if _dr.get("cy") is None
+                        or abs(float(_dr["cy"]) - _py_p9) <= _max_drop_dy
+                    ]
                 _p9_res = _p9.arbitrate(
                     stuck=(state.get("fullmap_phase") == "RECOVER"),
                     patrol_enabled=bool(CONFIG.get("fullmap_autopilot", False)),

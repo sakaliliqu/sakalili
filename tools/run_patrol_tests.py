@@ -1223,7 +1223,175 @@ def _test_part2_audit_fixes() -> None:
         f"merge_short_platforms failed: nomerge={len(g_nomerge.nodes)}, merge={len(g_merge.nodes)}"
     )
 
-    print("[PASS] regression: Part 2 audit fixes (P2-B1/B2/H1~H10/S1/S2)")
+    # --- 复核补强 1: CLIMB_DOWN 偏置 ±16px 跨绳微调必须真实跨过绳心并入梯成功 ---
+    for _init_off in (-16.0, 16.0):
+        _drv_d = fm.MockDriver()
+        _st_d = {"t": 0.0, "x": 100.0 + _init_off, "y": 200.0, "down_t": None}
+        def _d_clk(_s=_st_d):
+            return _s["t"]
+        def _d_slp(dt, _s=_st_d, _drv=_drv_d):
+            dt = float(dt)
+            _s["t"] += dt
+            if fm.KEY_RIGHT in _drv.pressed:
+                _s["x"] += fm.CLIMB_SPEED_EST * dt
+            elif fm.KEY_LEFT in _drv.pressed:
+                _s["x"] -= fm.CLIMB_SPEED_EST * dt
+            if fm.KEY_DOWN in _drv.pressed and abs(_s["x"] - 100.0) <= 5.0:
+                if _s["down_t"] is None:
+                    _s["down_t"] = _s["t"]
+                if _s["t"] - _s["down_t"] >= 0.10:
+                    _s["y"] = min(280.0, _s["y"] + 120.0 * dt)
+            else:
+                _s["down_t"] = None
+        _mc_d = fm.MotionController(
+            _drv_d, lambda _s=_st_d: (_s["x"], _s["y"]),
+            sleep=_d_slp, clock=_d_clk, get_quantum=lambda: 16.0,
+        )
+        # 强制 _align_x 停在偏置 ±16px 处，专测下梯趴地试探微调（曾因 45ms 截断卡死单侧）
+        _mc_d._align_x = lambda _tx, **_kw: (True, (_st_d["x"], _st_d["y"]))
+        _ok_off = _mc_d.climb_ladder(100.0, up=False, timeout_sec=3.0)
+        assert _ok_off is True and _st_d["y"] == 280.0, (
+            f"CLIMB_DOWN failed from offset {_init_off:+.0f}px: ok={_ok_off}, final=({_st_d['x']:.1f},{_st_d['y']:.1f})"
+        )
+
+    # --- 复核补强 2: 窄台反向退回起跳（x=195 > early_tx=171, mag=4 量化下不原地贴沿冲崖）---
+    _drv_j = fm.MockDriver()
+    _st_j = {"t": 0.0, "x": 195.0, "y": 155.0}
+    def _j_clk():
+        return _st_j["t"]
+    def _j_slp(dt):
+        dt = float(dt)
+        _st_j["t"] += dt
+        if fm.KEY_RIGHT in _drv_j.pressed:
+            _st_j["x"] += 125.0 * dt
+        elif fm.KEY_LEFT in _drv_j.pressed:
+            _st_j["x"] -= 125.0 * dt
+    _mc_j = fm.MotionController(
+        _drv_j, lambda: (_st_j["x"], _st_j["y"]),
+        sleep=_j_slp, clock=_j_clk, get_quantum=lambda: 16.0,
+    )
+    _takeoff_obs = []
+    def _rec_jump(edge, direction, air, src_y, to_bounds=None):
+        _takeoff_obs.append((_st_j["x"], _mc_j.last_walk_dir, direction))
+        _mc_j.stop()
+        return True
+    _mc_j._run_jump_with_fallback = _rec_jump
+    _edge_j = fg.PlatformEdge(
+        1, 2, fg.ACT_JUMP_RIGHT, cost=1.0,
+        takeoff_x=185.0, takeoff_y=200.0, landing_x=260.0, target_y=200.0,
+    )
+    assert _mc_j.execute_edge(_edge_j, from_bounds=(100.0, 200.0), to_bounds=(230.0, 320.0)) is True
+    assert len(_takeoff_obs) == 1
+    _tx_fire, _walk_dir_fire, _jump_dir_fire = _takeoff_obs[0]
+    assert _tx_fire <= 185.0 and _tx_fire >= 104.0, (
+        f"narrow-ledge reverse side-jump fired outside safe zone: x={_tx_fire:.1f}"
+    )
+    assert _walk_dir_fire == fm.KEY_RIGHT and _jump_dir_fire == fm.KEY_RIGHT, (
+        f"side-jump must run forward before takeoff: walk_dir={_walk_dir_fire}"
+    )
+
+    # --- 复核补强 3: 触边停留 120 帧后走回地图中央，中心真角色不被旧静止诱饵表误杀 ---
+    _stubbed_np2 = False
+    if "numpy" not in sys.modules:
+        try:
+            import numpy as _np_check2  # noqa: F401
+        except ImportError:
+            _np_stub2 = types.ModuleType("numpy")
+            _np_stub2.ndarray = object
+            _np_stub2.uint8 = int
+            _np_stub2.array = lambda v, dtype=None: v
+            sys.modules["numpy"] = _np_stub2
+            _stubbed_np2 = True
+    import app.minimap as mm_mod2
+    _orig_det2, _orig_cv2_2, _orig_tpl2 = mm_mod2.detect, mm_mod2.cv2, mm_mod2.ME_TPL_ENABLE
+    try:
+        _cands2 = []
+        mm_mod2.cv2 = object()
+        mm_mod2.ME_TPL_ENABLE = False
+        mm_mod2.detect = lambda _f, _z: {"markers": list(_cands2), "errors": []}
+
+        class _DummyFrame2:
+            shape = (200, 300, 3)
+            size = 200 * 300 * 3
+
+        _tr2 = mm_mod2.MinimapTracker()
+        _z2 = (0, 0, 128, 80)
+        _h2 = (64.0, 40.0)
+        _tr2._zone = _z2
+        _tr2._prev = (16.0, 40.0)
+        _tr2._vel = (0.0, 0.0)
+        # 120 帧停在左边缘 cx=16，同时中央 (64,40) 静止黄灯泡累积诱饵计数 >=90
+        for _ in range(120):
+            _cands2[:] = [
+                {"kind": "me", "cx": 64.0, "cy": 40.0, "w": 6, "h": 6, "conf": 0.99},
+                {"kind": "me", "cx": 16.0, "cy": 40.0, "w": 6, "h": 6, "conf": 0.90},
+            ]
+            _tr2.detect(_DummyFrame2(), _z2, center_hint=_h2)
+        assert _tr2._static_decoy_hits.get((64, 40), 0) >= 90
+        # 角色从 cx=16 一路走回面板中央 cx=64
+        for _rx in (24.0, 32.0, 40.0, 48.0, 56.0, 64.0):
+            _cands2[:] = [{"kind": "me", "cx": _rx, "cy": 40.0, "w": 6, "h": 6, "conf": 0.95}]
+            _out2 = _tr2.detect(_DummyFrame2(), _z2, center_hint=_h2)
+            _me2 = [m for m in _out2["markers"] if m.get("kind") == "me"]
+            assert len(_me2) == 1 and abs(_me2[0]["cx"] - _rx) < 1.0
+        # 回到中心后，(64,40) 周围旧诱饵记录必须已立即清除
+        assert _tr2._static_decoy_hits.get((64, 40), 0) == 0
+        # 模拟局部丢锁 + 远处出现新路人 (100,40)，中心重捕必须锁定中心真角色 (64,40) 而非远处路人
+        _tr2._prev = (10.0, 10.0)  # 制造局部窗不命中，走 center_hint 重捕
+        _tr2._vel = (0.0, 0.0)
+        _cands2[:] = [
+            {"kind": "me", "cx": 64.0, "cy": 40.0, "w": 6, "h": 6, "conf": 0.92},
+            {"kind": "me", "cx": 100.0, "cy": 40.0, "w": 6, "h": 6, "conf": 0.99},
+        ]
+        # 让 _prev 处于非边缘区触发 center_hint
+        _tr2._prev = (40.0, 40.0)
+        _out3 = _tr2.detect(_DummyFrame2(), _z2, center_hint=_h2)
+        _me3 = [m for m in _out3["markers"] if m.get("kind") == "me"]
+        assert len(_me3) == 1 and abs(_me3[0]["cx"] - 64.0) < 1.0, (
+            f"returning to center misclassified real player as decoy: {_me3}"
+        )
+    finally:
+        mm_mod2.detect, mm_mod2.cv2, mm_mod2.ME_TPL_ENABLE = _orig_det2, _orig_cv2_2, _orig_tpl2
+        if _stubbed_np2:
+            sys.modules.pop("numpy", None)
+            sys.modules.pop("app.minimap", None)
+
+    # --- 复核补强 4: _align_x 取消零刷键 + cancel_async 超时仍退回 OBSERVE ---
+    _drv_al = fm.MockDriver()
+    _mc_al = fm.MotionController(_drv_al, lambda: (100.0, 200.0), sleep=lambda _s: None)
+    _mc_al.request_cancel()
+    _drv_al.events.clear()
+    _ok_al, _ = _mc_al._align_x(500.0, tol=5.0)
+    _press_ev = [e for e in _drv_al.events if e[0] in ("down", "tap")]
+    assert _ok_al is False and len(_press_ev) == 0, (
+        f"_align_x emitted key presses after cancel: {_press_ev}"
+    )
+
+    _unblock2 = threading.Event()
+    _entered2 = threading.Event()
+    _fsm_c = fm.PlatformPatrolFSM(
+        g_h9, fm.MotionController(fm.MockDriver(), lambda: (200.0, 255.0)),
+        non_blocking=True,
+    )
+    _fsm_c.phase = fm.PatrolPhase.EXECUTE
+    _fsm_c.edge = e_l1
+    assert _fsm_c._async_runner.start(lambda: (_entered2.set(), _unblock2.wait(2.0), True)[2]) is True
+    assert _entered2.wait(timeout=0.5)
+    _c_res = _fsm_c.cancel_async(timeout_s=0.02)
+    assert _c_res is False
+    assert _fsm_c.phase == fm.PatrolPhase.OBSERVE and _fsm_c.edge is None, (
+        f"cancel_async timeout must still reset FSM to OBSERVE, got phase={_fsm_c.phase}, edge={_fsm_c.edge}"
+    )
+    _unblock2.set()
+    for _ in range(50):
+        if not _fsm_c.is_executing_async():
+            break
+        time.sleep(0.01)
+
+    # --- 复核补强 5: P9 extract_drops 记录 cy 供跨层过滤 ---
+    assert drops_p9[0].get("cy") == 400.0, f"extract_drops must preserve cy: {drops_p9[0]}"
+
+    print("[PASS] regression: Part 2 audit fixes (P2-B1/B2/H1~H10/S1/S2 + 5 review hardening fixes)")
 
 
 def main() -> int:

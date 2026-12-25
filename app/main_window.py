@@ -4580,7 +4580,11 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
                                 if _need_sy:
                                     _oy = float(_soff[1])
                                     _clamped_y = (_oy <= 2.0 or _oy >= _ch_panel - float(zh) - 2.0)
-                            if not _clamped_x and not _clamped_y:
+                            _all_clamped = (
+                                (not _need_sx or _clamped_x)
+                                and (not _need_sy or _clamped_y)
+                            )
+                            if not _all_clamped:
                                 center_hint = (float(zw) / 2.0, float(zh) / 2.0)
             except Exception:
                 center_hint = None
@@ -4673,10 +4677,11 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
             self._autoframe_miss = 0
             self._autoframe_at = 0.0
             self._autoframe_pending = None
-            # 换图：平台归属迟滞状态作废（旧图 pid 编号不可沿用）
+            # 换图：平台归属迟滞与卷轴偏移缓存作废（旧图 pid / scroll_off 不可沿用）
             self._platform_id_cand = None
             self._platform_id_run = 0
             self._last_platform_id = None
+            self._last_scroll_off = None
         has_manual = zone is not None
         if has_manual:
             zx, zy, zw, zh = (int(v) for v in zone)
