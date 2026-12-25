@@ -36,6 +36,7 @@ DEFAULT_KEY_CONFIG = {
     "hp_potion_pct": 0,
     "mp_potion_pct": 0,
     "input_backend": "serial",         # serial=物理串口；foreground=前台；background=窗口后台；moonlight=SDL 后台
+    "allow_local_fallback": False,     # B1: serial 后端下默认禁止串口故障回退本机 SendInput
     "reconnect_enabled": False,
     "reconnect_login_mode": "auto",    # auto / official / classic
     "reconnect_account": "",
@@ -857,7 +858,8 @@ def _coerce(data) -> dict:
             out["combat_fence"] = None
     _vmode = str(data.get("vital_mode") or out.get("vital_mode", "color")).strip().lower()
     out["vital_mode"] = _vmode if _vmode in ("color", "ocr") else "color"
-    for _ef in ("fullmap_enable_jump_grab", "fullmap_enable_rope_jump",
+    for _ef in ("allow_local_fallback",
+                "fullmap_enable_jump_grab", "fullmap_enable_rope_jump",
                 "fullmap_enable_long_drop"):
         _ev = data.get(_ef, DEFAULT_KEY_CONFIG[_ef])
         if isinstance(_ev, str):

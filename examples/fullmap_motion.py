@@ -1762,7 +1762,9 @@ class MotionController:
         if self._cancel_requested or self.last_walk_priority_interrupted:
             return False
         # 首跳为原地垂直跳（dir_key=None）且未抓中：16px 量化格内读数差 0px 也可能真偏 ±6~8px，
-        # 不再受 >3px 限制，直接按首选方向 → 反方向各做一次短推扫绳重抓。
+        # 不再受 >3px 限制，依次向首选方向 (+Δ) 与反方向 (-Δ) 扫绳重抓。
+        # 注意第 2 跳沿 first_dir 推进了 +Δ，若第 3 跳直接起跳仅推 -Δ 会退回原位 x0；
+        # 因此第 3 跳起跳前先在地面沿 second_dir 轻移 ~55ms 抵消第 2 跳偏移，再起跳覆盖 x0 - Δ。
         if dir_key is None:
             self._wait_rope_fall_landing(timeout_sec=0.45)
             cur_after = _best_x(self._pos())
@@ -1774,6 +1776,13 @@ class MotionController:
             if self._cancel_requested or self.last_walk_priority_interrupted:
                 return False
             self._wait_rope_fall_landing(timeout_sec=0.45)
+            try:
+                self.driver.swap_direction(second_dir)
+                self._sleep_hold(0.055)
+            finally:
+                self.driver.key_up(second_dir)
+            if self._cancel_requested or self.last_walk_priority_interrupted:
+                return False
             if _do_grab_jump(second_dir):
                 return True
         if not self._cancel_requested and not self.last_walk_priority_interrupted:
@@ -2358,7 +2367,7 @@ class AsyncMotionRunner:
                 err = None
                 try:
                     ok = bool(fn())
-                except Exception as exc:  # noqa: BLE001
+                except BaseException as exc:  # noqa: BLE001 - 捕获含 PhysicalOutputLost/ScriptStopped 的异常交由主线程重抛
                     err = exc
                     ok = False
                 finally:
@@ -2925,6 +2934,8 @@ class PlatformPatrolFSM:
                     return
                 edge, pid = self._async_edge_ctx
                 self._async_edge_ctx = None
+                if _err is not None and not isinstance(_err, Exception):
+                    raise _err
                 self._finish_execute(edge, pid, bool(ok))
                 return
         edge = self.edge
@@ -3362,6 +3373,8 @@ class PlatformPatrolFSM:
                 if not finished:
                     return
                 self._async_pos_ctx = None
+                if _err is not None and not isinstance(_err, Exception):
+                    raise _err
                 self._finish_position(pos_ctx, bool(ok))
                 return
         pid = self.current_pid

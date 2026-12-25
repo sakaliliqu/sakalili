@@ -733,7 +733,107 @@ def _test_security_boundary_fixes() -> None:
         })
         assert 20.0 <= snap_s3.age_ms <= 500.0, f"S3: monotonic age_ms broken: {snap_s3.age_ms}"
 
-        print("[PASS] regression: security boundaries & concurrency (B1/H1/H2/H3/H4/H5/H7/S1/S3)")
+        # --- 审查补全 1 & 2: PhysicalOutputLost 继承 BaseException + _send 硬防火墙拦 move_to/move_by/scroll ---
+        assert not issubclass(ia.PhysicalOutputLost, Exception), (
+            "PhysicalOutputLost must inherit BaseException so except Exception cannot swallow it"
+        )
+        core_fw = ia.InputCore(backend="serial", allow_local_fallback=False)
+        core_fw._serial_disabled_reason = "simulated-offline"
+        try:
+            for label, fn in (
+                ("move_to", lambda: core_fw.move_to(100, 100)),
+                ("move_by", lambda: core_fw.move_by(10, 10)),
+                ("scroll", lambda: core_fw.scroll(1.0)),
+            ):
+                hit_fw = False
+                try:
+                    fn()
+                except ia.PhysicalOutputLost:
+                    hit_fw = True
+                assert hit_fw, f"B1 firewall: {label} fell through to SendInput when serial disabled"
+        finally:
+            core_fw.close()
+
+        # --- 审查补全 3: key_config 白名单收录 allow_local_fallback ---
+        import app.key_config as kc
+        assert kc._coerce({"allow_local_fallback": True})["allow_local_fallback"] is True
+        assert kc._coerce({"allow_local_fallback": "false"})["allow_local_fallback"] is False
+        assert kc._coerce({})["allow_local_fallback"] is False
+
+        # --- 审查补全 4: ScriptRunner._release_stuck_input 在 serial 模式下不发本机 monitor 按键 ---
+        core_r4 = ia.InputCore(backend="serial", allow_local_fallback=False)
+        ser_r4 = _HealthySerial()
+        core_r4._serial = ser_r4
+        mon_r4 = ia.InputStateMonitor()
+        mon_r4._keys["f12"] = 1
+        mon_r4._buttons["left"] = 1
+        runner_r4 = sr.ScriptRunner(core_r4, mon_r4, lambda _m: None)
+        try:
+            runner_r4._release_stuck_input()
+            assert "f12" not in ser_r4.up_keys, (
+                f"serial _release_stuck_input must not send host monitor keys: {ser_r4.up_keys}"
+            )
+            assert ser_r4.released_all >= 1, "serial _release_stuck_input must still call force_release_all"
+        finally:
+            core_r4.close()
+
+        # --- 审查补全 5: serial_link_ok 在非 serial 后端返回 True ---
+        core_fg = ia.InputCore(backend="foreground")
+        try:
+            assert core_fg.serial_link_ok is True, "serial_link_ok must be True on foreground backend"
+        finally:
+            core_fg.close()
+
+        # --- 审查补全 1b & 8: AsyncMotionRunner 透传 BaseException + static_rope_grab 第 3 跳反向微移 ---
+        import fullmap_motion as fm
+        runner_be = fm.AsyncMotionRunner()
+        def _boom_base():
+            raise ia.PhysicalOutputLost("async-worker-lost")
+        runner_be.start(_boom_base)
+        for _ in range(40):
+            if not runner_be.is_running():
+                break
+            time.sleep(0.005)
+        fin_be, ok_be, err_be = runner_be.poll()
+        assert fin_be and not ok_be and isinstance(err_be, ia.PhysicalOutputLost), (
+            f"AsyncMotionRunner must surface BaseException: {(fin_be, ok_be, err_be)}"
+        )
+
+        # 验证 static_rope_grab 3 跳逻辑：垂直跳失败 → 右推跳失败 → 地面左微移 → 左推跳
+        class _GrabTraceDriver(fm.MockDriver):
+            def __init__(self):
+                super().__init__()
+                self.trace: list[tuple[str, str]] = []
+            def key_down(self, key):
+                self.trace.append(("down", key))
+                super().key_down(key)
+            def key_up(self, key):
+                self.trace.append(("up", key))
+                super().key_up(key)
+            def swap_direction(self, key):
+                self.trace.append(("swap", key))
+                super().key_down(key)
+
+        drv_g = _GrabTraceDriver()
+        mc_g = fm.MotionController(
+            drv_g, lambda: (100.0, 200.0),
+            sleep=lambda _s: None,
+            get_is_climbing=lambda: False,
+        )
+        mc_g._wait_rope_attach = lambda *_a, **_kw: False
+        mc_g._wait_rope_fall_landing = lambda *_a, **_kw: None
+        edge_g = types.SimpleNamespace(
+            from_id=1, to_id=2, action="JUMP_GRAB",
+            rope_x=100.0, trigger_x=100.0, takeoff_x=100.0,
+            takeoff_y=200.0, target_y=120.0,
+        )
+        ok_g = mc_g.static_rope_grab(edge_g, walk_to_rope=False)
+        assert ok_g is False
+        swaps = [k for op, k in drv_g.trace if op == "swap"]
+        # first_dir=right 一次，接着 second_dir=left 地面反向微移一次 + 起跳扫绳一次
+        assert swaps == ["right", "left", "left"], f"unexpected static_rope_grab swap sequence: {swaps}"
+
+        print("[PASS] regression: security boundaries & concurrency (B1/H1/H2/H3/H4/H5/H7/S1/S3 + 8 audit fixes)")
     finally:
         for _m in stubbed_mods:
             sys.modules.pop(_m, None)

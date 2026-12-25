@@ -2758,14 +2758,18 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
         if ok:
             self.monitor.on_panic(lambda: self.bridge.panic.emit())
             self.monitor.on_start(lambda: self.bridge.start_script.emit())
+            # H7: 主进程同步把 F10 转发到子进程 stdin 控制管道（子进程 pynput 失效时仍可人工抢权，
+            # 子进程侧带 200ms 防抖避免与自身监听重复翻转）
+            self.monitor.on_pause(lambda: self.script_runner.toggle_pause())
             self._log_script(
                 f"[监听] 全局热键已就绪：{self.monitor.start_key.upper()} 启动脚本、"
+                f"{self.monitor.pause_key.upper()} 人工抢权暂停、"
                 f"{self.monitor.panic_key.upper()} 急停（只监听不拦截，"
-                "两个键仍会传给前台游戏）")
+                "按键仍会传给前台游戏）")
         else:
             self._log_script(
                 f"[监听] 键鼠全局监听启动失败: {self.monitor.error} → "
-                "F11 启动 / F12 急停热键都不可用，只能用界面上的「运行」「停止」按钮")
+                "F11 启动 / F10 暂停 / F12 急停热键都不可用，只能用界面上的「运行」「停止」按钮")
 
     # ------------------------------------------------------------------ #
     # 区域

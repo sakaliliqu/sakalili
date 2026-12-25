@@ -232,6 +232,17 @@ class VitalWorker(QObject):
                 "pct": round(float(pct), 2), "text": text[:64]}
 
     def run(self) -> None:
+        # H8: 限制 OCR 后台线程的 OpenCV/PyTorch 线程池，避免与 GUI/YOLO 争抢 CPU
+        try:
+            import cv2
+            cv2.setNumThreads(1)
+        except Exception:
+            pass
+        try:
+            import torch
+            torch.set_num_threads(min(4, max(1, (os.cpu_count() or 4) // 2)))
+        except Exception:
+            pass
         while not self._stop:
             payload = self._pending
             self._pending = None

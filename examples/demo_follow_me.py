@@ -5720,11 +5720,20 @@ def _human_hold_s(seconds, sigma=0.35, min_s=0.0, max_s=None) -> float:
     return value if ceiling is None else min(ceiling, value)
 
 
+def _interruptible_sleep(seconds: float) -> None:
+    """S2: 可中断睡眠——优先走 api.sleep（10ms 粒度），停止标志置位后立刻返回。"""
+    _api = globals().get("api")
+    if _api is not None and hasattr(_api, "sleep"):
+        _api.sleep(seconds)
+        return
+    time.sleep(max(0.0, float(seconds)))
+
+
 def _poll_sleep():
-    """主循环节拍：围绕 poll_interval 右偏抖动，打散固定网格。"""
+    """主循环节拍：围绕 poll_interval 右偏抖动，打散固定网格（可被停止信号打断）。"""
     base = max(0.02, float(CONFIG.get("poll_interval", 0.08)))
-    time.sleep(_rand_lognorm_ms(base * 1000.0, 0.10,
-                                base * 700.0, base * 1400.0) / 1000.0)
+    _interruptible_sleep(_rand_lognorm_ms(base * 1000.0, 0.10,
+                                          base * 700.0, base * 1400.0) / 1000.0)
 
 
 def _attack_tap_gap_s() -> float:
@@ -9009,14 +9018,14 @@ class _FullmapKbDriver:
                 return          # #11 占空比续按/连续脉冲：跳过起步反应延迟
             # 落地/到台续跑窗口内（arm_resume）用短反应延迟；新任务起步仍用完整起步延迟
             if time.monotonic() < float(getattr(self, "_resume_until", 0.0)):
-                time.sleep(self._ms("fullmap_resume_start_ms", 0.05))
+                _interruptible_sleep(self._ms("fullmap_resume_start_ms", 0.05))
             else:
-                time.sleep(self._ms("human_move_start_ms", 0.16))
+                _interruptible_sleep(self._ms("human_move_start_ms", 0.16))
             return
         if old not in ("left", "right"):
             return
         try:
-            time.sleep(self._ms("human_turn_follow_ms", 0.10))   # 人还在往前走
+            _interruptible_sleep(self._ms("human_turn_follow_ms", 0.10))   # 人还在往前走
             kb.up(old)
             self._down.discard(old)
             self._held = None
@@ -9024,7 +9033,7 @@ class _FullmapKbDriver:
             if random.random() < float(CONFIG.get("human_turn_overshoot_prob", 0.0)):
                 ovs = float(CONFIG.get("human_turn_overshoot_tap_ms", 45))
                 _tap_key(old, f"全图换向反按 {old.upper()}", ovs)
-            time.sleep(self._ms("human_turn_windup_ms", 0.05))   # 收脚到转向的间隔
+            _interruptible_sleep(self._ms("human_turn_windup_ms", 0.05))   # 收脚到转向的间隔
         except Exception:
             pass
 
@@ -9061,7 +9070,7 @@ class _FullmapKbDriver:
             kb.down(key)
             self._down.add(key)
             self._span_start(key)
-            time.sleep(dur)
+            _interruptible_sleep(dur)
         finally:
             self._span_close()
             try:
@@ -9707,6 +9716,7 @@ def _fullmap_get_motion(mm, state=None):
 
         _FULLMAP_MOTION = _fm.MotionController(
             _FullmapKbDriver(), _wp, log=_fullmap_log,
+            sleep=_interruptible_sleep,
             jump_key=str(CONFIG.get("jump_key") or "c"),
             get_is_climbing=_is_climbing,
             humanize_hold=_human_hold_s,
@@ -9754,15 +9764,6 @@ def _jump_test_record(platform, rope_x, takeoff_x, pre_x, ok, end_x, note):
                 str(note or "").replace(",", "/")))
     except Exception:
         pass
-
-
-def _interruptible_sleep(seconds: float) -> None:
-    """S2: 可中断睡眠——优先走 api.sleep，停止标志置位后立刻返回。"""
-    _api = globals().get("api")
-    if _api is not None and hasattr(_api, "sleep"):
-        _api.sleep(seconds)
-        return
-    time.sleep(max(0.0, float(seconds)))
 
 
 def _jump_test_dismount(mc) -> None:
@@ -15113,6 +15114,24 @@ def main():
                         pass
                 _poll_sleep()
                 continue
+            # S1: 物理串口正在自动重连/链路暂不可用时暂停挂机并同步清空软件侧按键持有态，
+            # 防止重连成功后底层下发全零帧而软件状态仍误以为键按着。
+            if _api is not None and hasattr(_api, "link_ok") and not _api.link_ok():
+                _now_lk = time.monotonic()
+                if _now_lk - float(state.get("_serial_link_warn_at") or 0.0) >= 3.0:
+                    state["_serial_link_warn_at"] = _now_lk
+                    log("⚠️ [串口] 物理输出链路重连中/暂不可用，暂停挂机并清空按键状态")
+                try:
+                    timed.release_due(state, force=True)
+                except BaseException:
+                    pass
+                try:
+                    _release_inputs(state, "物理串口重连中暂停")
+                    _hard_release_move_keys(state, "物理串口重连中暂停")
+                except BaseException:
+                    pass
+                _poll_sleep()
+                continue
             # jc 完全由 UnifiedMonitor 驱动：先判测谎状态，测谎期间不抓快照、不做识别
             _um_jc_tick(state)
             # UM 鼠标目标：只取最新一帧，脚本自己用物理输出发送（桥接不发串口）
@@ -15479,11 +15498,14 @@ def main():
 
     finally:
         # 正常退出/异常退出统一兜底：Z 与可能还按着的方向键都要抬起；
-        # H2: kb.up / release_all_keys 不再被 ScriptStopped 拦截，finally 补全释放
-        _release_inputs(state, "脚本退出")
+        # H2/B1: 串口已断线时释放可能再抛 PhysicalOutputLost，不能打断收尾和外层告警
+        try:
+            _release_inputs(state, "脚本退出")
+        except BaseException:
+            pass
         try:
             kb.release_all_keys()
-        except Exception:
+        except BaseException:
             pass
 
 
@@ -15491,10 +15513,13 @@ def main():
 _PhysicalOutputLost = globals().get("PhysicalOutputLost")
 try:
     main()
-except Exception as _exc:
+except BaseException as _exc:
     if _PhysicalOutputLost is not None and isinstance(_exc, _PhysicalOutputLost):
         log(f"⛔ 物理串口输出中断，已立即停机（禁止回退本机 SendInput）：{_exc}")
         _notify_script_stopped(f"物理输出中断：{_exc}")
         raise
-    log("脚本异常终止：\n" + traceback.format_exc())
-    _notify_script_stopped("未捕获异常终止")
+    if isinstance(_exc, Exception):
+        log("脚本异常终止：\n" + traceback.format_exc())
+        _notify_script_stopped("未捕获异常终止")
+    else:
+        raise

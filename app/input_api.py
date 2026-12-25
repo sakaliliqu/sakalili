@@ -277,8 +277,12 @@ def normalize_key_name(name: str) -> str:
 SERIAL_IDLE_CLOSE_S = 10.0
 
 
-class PhysicalOutputLost(RuntimeError):
-    """物理串口输出不可用且禁止回退本机 SendInput 时抛出的阻断异常（B1）。"""
+class PhysicalOutputLost(BaseException):
+    """物理串口输出不可用且禁止回退本机 SendInput 时抛出的阻断异常（B1）。
+
+    继承自 BaseException（与 ScriptStopped 对齐），确保不会被脚本业务层的
+    ``except Exception:`` 静默吞掉，串口故障时能立即中止主循环并停机告警。
+    """
 
 
 # --------------------------------------------------------------------------- #
@@ -341,12 +345,16 @@ class InputCore:
 
     @property
     def serial_link_ok(self) -> bool:
-        """物理串口链路当前是否健康（S1：供脚本检测重连中/已断线）。"""
-        if self._closed or self._serial_disabled_reason:
+        """物理串口链路当前是否健康（S1：非串口后端恒为 True，串口重连中/已断线返回 False）。"""
+        if self._closed:
+            return False
+        if self._backend != "serial":
+            return True
+        if self._serial_disabled_reason:
             return False
         ser = self._serial
         if ser is None:
-            return self._backend == "serial"
+            return True
         return bool(getattr(ser, "link_ok", True))
 
     # ------------------------------ 后端管理 ------------------------------ #
@@ -538,8 +546,13 @@ class InputCore:
                 action(self._serial_backend())
                 self._serial_last_used = time.monotonic()
             return True
-        except Exception as exc:  # noqa: BLE001 - 统一回退前台
-            self._degrade_serial(exc)
+        except PhysicalOutputLost:
+            return False
+        except Exception as exc:  # noqa: BLE001 - 依 allow_local_fallback 决定记录或返回 False
+            try:
+                self._degrade_serial(exc)
+            except PhysicalOutputLost:
+                pass
             return False
 
     def physical_move_abs(self, nx: int, ny: int) -> bool:
@@ -636,7 +649,7 @@ class InputCore:
             with self._serial_io_lock:
                 self._serial_backend()
                 self._serial_last_used = time.monotonic()
-        except Exception as exc:  # noqa: BLE001 - 打不开串口就不启用
+        except (Exception, PhysicalOutputLost) as exc:  # noqa: BLE001 - 打不开串口就不启用
             self._manual_forward = False
             return False, f"{type(exc).__name__}: {exc}"
         return True, ""
@@ -654,9 +667,15 @@ class InputCore:
                     ser.wheel(int(wheel))
                 self._serial_last_used = time.monotonic()
             return True
+        except PhysicalOutputLost:
+            self._manual_forward = False
+            return False
         except Exception as exc:  # noqa: BLE001 - 串口失效即停止转发
             self._manual_forward = False
-            self._degrade_serial(exc)
+            try:
+                self._degrade_serial(exc)
+            except PhysicalOutputLost:
+                pass
             return False
 
     def end_manual_forward(self) -> None:
@@ -836,6 +855,13 @@ class InputCore:
         with self._lock:
             if self._closed:
                 raise RuntimeError("InputCore 已关闭，拒绝发送本机 SendInput")
+            # B1 硬防火墙：serial 后端且未显式进入 local_input()、且禁止本地回退时，
+            # 任何键鼠路径（包括 move_to/move_by/scroll）均绝不允许落到本机 SendInput。
+            if (self._backend == "serial"
+                    and not self._serial_suspended
+                    and not self._allow_local_fallback):
+                reason = self._serial_disabled_reason or "serial 后端禁止走本机 SendInput"
+                raise PhysicalOutputLost(f"物理串口输出不可用：{reason}")
         n = len(inputs)
         if n == 0:
             return
@@ -1697,13 +1723,13 @@ class InputCore:
             try:
                 _, up_flag, xdata = _BUTTONS[button]
                 self._send([self._mouse_input(up_flag, data=xdata)])
-            except Exception:
+            except (Exception, PhysicalOutputLost):
                 pass
         # 后台模式下 _held_keys 应为空；有值说明已降级到前台，这里照常补 up
         for vk in keys:
             try:
                 self._send([self._key_input(vk, up=True)])
-            except Exception:
+            except (Exception, PhysicalOutputLost):
                 pass
 
     def force_release_all(self, extra_keys=()) -> dict | None:
@@ -1733,7 +1759,7 @@ class InputCore:
                     self._serial_last_used = time.monotonic()
                 info = sent or None
                 break
-            except Exception as exc:  # noqa: BLE001 - 补发失败只记日志
+            except (Exception, PhysicalOutputLost) as exc:  # noqa: BLE001 - 补发失败只记日志
                 if attempt >= 6 or not _looks_port_busy(exc):
                     self._log(
                         f"[输入] 补发按键释放失败：{type(exc).__name__}: {exc}")

@@ -25,6 +25,7 @@ import ctypes
 import os
 import sys
 import threading
+import time
 import traceback
 from ctypes import wintypes
 
@@ -111,16 +112,16 @@ def _watch_parent(parent_pid: int, core: InputCore, monitor) -> None:
         _kernel32.CloseHandle(handle)
     try:
         core.release_all()
-    except Exception:
+    except (Exception, PhysicalOutputLost):
         pass
     for button in list(getattr(monitor, "buttons_down", []) or []):
         try:
             core.mouse_up(button)
-        except Exception:
+        except (Exception, PhysicalOutputLost):
             pass
     try:
         core.close()
-    except Exception:
+    except (Exception, PhysicalOutputLost):
         pass
     _out("[host] 主程序已退出，脚本进程自行结束")
     os._exit(0)
@@ -470,6 +471,8 @@ def main(argv: list[str]) -> int:
     # 主动释放 COM4，主程序补发就不会和子进程抢串口（PermissionError/补发延迟）。
     stop_event = threading.Event()
     pause_event = threading.Event()
+    pause_lock = threading.Lock()
+    pause_toggle_at = [0.0]
 
     def _on_panic_stop() -> None:
         if stop_event.is_set():
@@ -477,7 +480,7 @@ def main(argv: list[str]) -> int:
         stop_event.set()
         try:
             core.release_all()
-        except Exception:
+        except (Exception, PhysicalOutputLost):
             pass
         try:
             _out("[脚本] 收到停止信号，已释放键鼠，正在退出")
@@ -485,21 +488,29 @@ def main(argv: list[str]) -> int:
             pass
 
     def _set_pause(paused: bool) -> None:
-        if paused:
-            if not pause_event.is_set():
-                pause_event.set()
-                try:
-                    core.release_all()
-                except Exception:
-                    pass
-                _out("[脚本] 人工抢权暂停（F10）：已释放键鼠，再按 F10 恢复挂机")
-        else:
-            if pause_event.is_set():
-                pause_event.clear()
-                _out("[脚本] 人工抢权解除（F10）：恢复挂机")
+        with pause_lock:
+            if paused:
+                if not pause_event.is_set():
+                    pause_event.set()
+                    try:
+                        core.release_all()
+                    except (Exception, PhysicalOutputLost):
+                        pass
+                    _out("[脚本] 人工抢权暂停（F10）：已释放键鼠，再按 F10 恢复挂机")
+            else:
+                if pause_event.is_set():
+                    pause_event.clear()
+                    _out("[脚本] 人工抢权解除（F10）：恢复挂机")
 
     def _on_pause_toggle() -> None:
-        _set_pause(not pause_event.is_set())
+        now_m = time.monotonic()
+        with pause_lock:
+            # H7 防抖：主进程与子进程可能同时捕获同一次 F10 按键，200ms 内合并为一次切换
+            if now_m - pause_toggle_at[0] < 0.20:
+                return
+            pause_toggle_at[0] = now_m
+            target = not pause_event.is_set()
+        _set_pause(target)
 
     monitor.on_panic(_on_panic_stop)
     monitor.on_pause(_on_pause_toggle)

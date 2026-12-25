@@ -28,7 +28,7 @@ import tempfile
 import threading
 import time
 
-from .input_api import InputCore, InputStateMonitor
+from .input_api import InputCore, InputStateMonitor, PhysicalOutputLost
 from .live_results import DetectAPI
 from .notify import WeChatNotifier
 from .paths import app_dir
@@ -104,7 +104,7 @@ class ScriptInputAPI:
             left = end - time.monotonic()
             if left <= 0:
                 return
-            time.sleep(min(left, 0.02))
+            time.sleep(min(left, 0.01))
 
     def log(self, *args) -> None:
         self._log_fn(" ".join(str(a) for a in args))
@@ -498,33 +498,44 @@ class ScriptRunner:
             return False
 
     def _release_stuck_input(self) -> None:
-        """按"当前真实按下"的状态补发释放，覆盖子进程注入残留的键与鼠标键。"""
+        """按"当前真实按下"的状态补发释放，覆盖子进程注入残留的键与鼠标键。
+
+        仅在前台后端下按本机 monitor 补发 mouse_up/key_up；双机串口模式下不把控制机
+        人手正按着的鼠标/F12 发往串口，也不在子进程尚未退出前用无重试的单键调用抢 COM 口，
+        统一交由带端口占用重试的 force_release_all() 兜底。
+        """
+        active_backend = "foreground"
         try:
-            buttons = list(self._monitor.buttons_down)
-        except Exception:
-            buttons = []
-        for button in buttons:
-            try:
-                self._core.mouse_up(button)
-            except Exception:
-                pass
-        try:
-            keys = list(self._monitor.keys_down)
-        except Exception:
-            keys = []
-        for key in keys:
-            try:
-                self._core.key_up(key)
-            except Exception:
-                pass
-        try:
-            self._core.release_all()
+            active_backend = str(self._core.backend_info().get("active") or "foreground")
         except Exception:
             pass
-        # 兜底：直接扫描系统真实按下状态，覆盖 pyautogui/pynput 注入与强杀来不及清理的情况
+        if active_backend == "foreground":
+            try:
+                buttons = list(self._monitor.buttons_down)
+            except Exception:
+                buttons = []
+            for button in buttons:
+                try:
+                    self._core.mouse_up(button)
+                except (Exception, PhysicalOutputLost):
+                    pass
+            try:
+                keys = list(self._monitor.keys_down)
+            except Exception:
+                keys = []
+            for key in keys:
+                try:
+                    self._core.key_up(key)
+                except (Exception, PhysicalOutputLost):
+                    pass
+        try:
+            self._core.release_all()
+        except (Exception, PhysicalOutputLost):
+            pass
+        # 兜底：串口带 6 次端口占用重试补全零帧，前台扫描系统真实按下状态
         try:
             self._core.force_release_all()
-        except Exception:
+        except (Exception, PhysicalOutputLost):
             pass
 
     def _release_moonlight_held(self) -> None:
@@ -603,6 +614,13 @@ class ScriptRunner:
                     self._log(line)
         except Exception:
             pass
+        finally:
+            for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
         try:
             code = proc.wait(timeout=5)
         except Exception:
