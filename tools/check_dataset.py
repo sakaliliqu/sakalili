@@ -80,18 +80,27 @@ def load_yaml(path: str) -> dict:
         return yaml.safe_load(fh) or {}
 
 
-def resolve_dirs(args) -> tuple[str, str, int]:
+def _extract_class_names(names_obj) -> list[str]:
+    if isinstance(names_obj, dict):
+        return [str(v) for _, v in sorted(names_obj.items(), key=lambda kv: int(kv[0]))]
+    if isinstance(names_obj, (list, tuple)):
+        return [str(v) for v in names_obj]
+    return []
+
+
+def resolve_dirs(args) -> tuple[str, str, int, list[str]]:
     if args.data:
         data_path = _clean_path(args.data)
         cfg = load_yaml(data_path)
         root = cfg.get("path") or os.path.dirname(os.path.abspath(data_path))
         if not os.path.isabs(root):
             root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(data_path)), root))
-        names = cfg.get("names") or {}
-        nc = len(names)
-        return root, str(cfg.get("val") or "images/val"), nc
+        names_list = _extract_class_names(cfg.get("names") or {})
+        nc = len(names_list)
+        return root, str(cfg.get("val") or "images/val"), nc, names_list
     root = os.path.abspath(_clean_path(args.root))
-    return root, "images/val", len(args.classes or [])
+    names_list = [str(c) for c in (args.classes or [])]
+    return root, "images/val", len(names_list), names_list
 
 
 def check_split(images_dir: str, labels_dir: str, nc: int, split: str) -> tuple[list[str], list[str], dict[int, int]]:
@@ -133,10 +142,14 @@ def check_split(images_dir: str, labels_dir: str, nc: int, split: str) -> tuple[
                     continue
                 if cls < 0 or (nc and cls >= nc):
                     errors.append(f"[{split}] {name}:{lineno} 类别编号 {cls} 超出 0..{nc - 1}")
-                if not all(0.0 < v < 1.0 for v in (cx, cy, w, h)):
-                    errors.append(f"[{split}] {name}:{lineno} 坐标越界: {line!r}")
-                if w <= 0 or h <= 0:
-                    errors.append(f"[{split}] {name}:{lineno} 宽高必须 > 0: {line!r}")
+                # P3-S1：允许贴边/满宽框（0<=cx,cy<=1 且 0<w,h<=1），同时校验框体四角不越出 [0,1]
+                if not (0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0):
+                    errors.append(f"[{split}] {name}:{lineno} 中心点越界: {line!r}")
+                if not (0.0 < w <= 1.0 and 0.0 < h <= 1.0):
+                    errors.append(f"[{split}] {name}:{lineno} 宽高越界（须满足 0 < w,h <= 1）: {line!r}")
+                elif (cx - w / 2.0 < -1e-4 or cx + w / 2.0 > 1.0001
+                      or cy - h / 2.0 < -1e-4 or cy + h / 2.0 > 1.0001):
+                    errors.append(f"[{split}] {name}:{lineno} 框体边缘越出图像 [0,1]: {line!r}")
                 counts[cls] = counts.get(cls, 0) + 1
 
     stems = {os.path.splitext(n)[0] for n in images}
@@ -149,6 +162,15 @@ def check_split(images_dir: str, labels_dir: str, nc: int, split: str) -> tuple[
     return errors, warnings, counts
 
 
+def _has_directional_classes(class_names: list[str]) -> list[str]:
+    found = []
+    for n in class_names:
+        low = str(n or "").strip().lower()
+        if low.startswith("realme_") or low.endswith(("_l", "_r", "_m", "_left", "_right")):
+            found.append(str(n))
+    return found
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="YOLO 数据集体检")
     parser.add_argument("--data", default="", help="data.yaml 路径（推荐）")
@@ -158,9 +180,15 @@ def main(argv: list[str] | None = None) -> int:
     if not args.data and not args.root:
         parser.error("需要 --data 或 --root")
 
-    root, val_rel, nc = resolve_dirs(args)
+    root, val_rel, nc, class_names = resolve_dirs(args)
     print(f"数据集根目录: {root}")
     print(f"类别数: {nc or '未知'}")
+    dir_classes = _has_directional_classes(class_names)
+    if dir_classes:
+        print(
+            f"提示: 检测到带方向语义类别 {dir_classes}，"
+            "训练时务必保持 fliplr=0.0（train/train.py 已默认关闭水平翻转）。"
+        )
 
     total_errors = 0
     for split in ("train", "val"):

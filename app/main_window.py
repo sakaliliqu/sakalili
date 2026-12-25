@@ -326,6 +326,39 @@ def zone_default_compressed(name: str, rect) -> bool:
 
 
 
+def apply_hud_mask(frame_rgb, rects, bottom_px: int = 0, fill: int = 114):
+    """P3-H2：对送检外层帧副本遮挡 HUD 区域（小地图/血蓝条/底部快捷栏），避免误检。
+
+    绝不原地修改调用方持有的 frame_rgb（预览/小地图/血蓝条仍读原始帧）。
+    """
+    if frame_rgb is None:
+        return frame_rgb
+    fh, fw = frame_rgb.shape[:2]
+    valid: list[tuple[int, int, int, int]] = []
+    for rect in (rects or ()):
+        if not rect or len(rect) < 4:
+            continue
+        x, y, w, h = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+        x1 = max(0, min(fw, x))
+        y1 = max(0, min(fh, y))
+        x2 = max(x1, min(fw, x + max(0, w)))
+        y2 = max(y1, min(fh, y + max(0, h)))
+        if x2 > x1 and y2 > y1:
+            valid.append((x1, y1, x2, y2))
+    bp = max(0, min(fh, int(bottom_px or 0)))
+    if bp > 0:
+        valid.append((0, fh - bp, fw, fh))
+    if not valid:
+        return frame_rgb
+    masked = frame_rgb.copy()
+    for x1, y1, x2, y2 in valid:
+        masked[y1:y2, x1:x2] = fill
+    return masked
+
+
+_DEVICE_UNSET = object()
+
+
 # --------------------------------------------------------------------------- #
 # 后台识别线程
 # --------------------------------------------------------------------------- #
@@ -340,7 +373,8 @@ class DetectWorker(QObject):
         super().__init__()
         self._queue: queue.Queue = queue.Queue()
         self._detector = YoloDetector()
-        self._device: str | None = "cpu"
+        self._device: str | None = None
+        self._loaded_device: object = _DEVICE_UNSET
         self._loaded_path = ""
         self._seq = 0
         self._result_path = result_path()
@@ -377,18 +411,13 @@ class DetectWorker(QObject):
                 return
             _, req_id, path, jobs, conf, iou, meta = item
             try:
-                # 在检测线程里同步设备（含 CUDA 快路径重建/关闭），避免 UI 线程
+                # 在检测线程里同步设备（含 CUDA/DirectML 快路径重建/关闭），避免 UI 线程
                 # 与正在进行的推理并发改模型状态
                 self._detector.set_device(self._device)
-                if path != self._loaded_path or not self._detector.loaded:
-                    self.busy.emit(True)
-                    self._detector.load(path, self._device)
-                    self._loaded_path = path
-                    self._warned.clear()
-                    self.loaded.emit(path)
-                    # 预热：把 CUDA/cudnn 首次初始化的数秒耗时挪进“加载模型”阶段，
-                    # 否则第一帧会被统计成 3~5 秒的“推理慢”。
-                    warm_imgsz = None
+                need_load = path != self._loaded_path or not self._detector.loaded
+                device_changed = (not need_load and self._device != self._loaded_device)
+                warm_imgsz = None
+                if need_load or device_changed:
                     for _job in jobs:
                         try:
                             if _job.get("imgsz"):
@@ -396,6 +425,20 @@ class DetectWorker(QObject):
                                 break
                         except (TypeError, ValueError):
                             continue
+                if need_load:
+                    self.busy.emit(True)
+                    self._detector.load(path, self._device)
+                    self._loaded_path = path
+                    self._loaded_device = self._device
+                    self._warned.clear()
+                    self.loaded.emit(path)
+                    # 预热：把 CUDA/cudnn 首次初始化的数秒耗时挪进“加载模型”阶段，
+                    # 否则第一帧会被统计成 3~5 秒的“推理慢”。
+                    self._detector.warmup(warm_imgsz)
+                elif device_changed:
+                    # P3-H1：运行中切换推理设备（如 CPU→GPU/Auto）后同步预热，避免首帧卡顿 3~5s
+                    self.busy.emit(True)
+                    self._loaded_device = self._device
                     self._detector.warmup(warm_imgsz)
                 note = self._detector.pop_note()
                 if note:
@@ -1602,8 +1645,8 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
             "CPU 兼容性最好；GPU 需要 CUDA 版 torch 与可用的 NVIDIA 显卡。\n"
             "切换后下一帧识别即生效，无需重新加载模型。")
         idx = self.infer_device.findData(
-            str(self.capture_config.get("infer_device") or "cpu"))
-        self.infer_device.setCurrentIndex(idx if idx >= 0 else 1)
+            str(self.capture_config.get("infer_device") or "auto"))
+        self.infer_device.setCurrentIndex(idx if idx >= 0 else 0)
         self.infer_device.currentIndexChanged.connect(self._on_infer_device_changed)
         dev_row.addWidget(self.infer_device, 1)
         v.addLayout(dev_row)
@@ -2750,7 +2793,7 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
         self.detect_worker.busy.connect(self._on_busy)
         self.detect_worker.warned.connect(self._log_script)
         self.detect_worker.set_device(
-            str(self.capture_config.get("infer_device") or "cpu"))
+            str(self.capture_config.get("infer_device") or "auto"))
         self.detect_thread.start()
 
     def _setup_monitor(self) -> None:
@@ -3286,17 +3329,21 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
         self.sub_label.setText("\n".join(lines))
 
     def _outer_classes(self) -> tuple[str, ...]:
-        """整块外层区域要跑的类别：monster 前缀 + jz 前缀 + realme 类别名。
+        """整块外层区域要跑的类别：monster 前缀 + jz 前缀 + realme 类别名 + P9 掉落物前缀。
 
-        `monster*` / `jz*` 由推理线程按模型类名展开，因此模型里新增 monster3、
-        jz11 都不用改代码。模型暂时没有 jz 类别时只会提示一次，不影响其他类别。
+        `monster*` / `jz*` / `drop*` 等由推理线程按模型类名展开，模型里缺失的类别
+        会自动静默跳过，不影响其他类别。
         """
         prefix = str(self.monster_prefix or "monster").strip().rstrip("*")
         jz = str(self.jz_prefix or "jz").strip().rstrip("*")
         # realme 用前缀写法：模型把主角色拆成 realme_l/r/m（朝向）后依然能命中，
         # 旧模型只有 realme 时行为不变。
         realme = str(self.realme_class or "realme").strip().rstrip("*")
-        return (f"{prefix}*", f"{jz}*", f"{realme}*")
+        out: list[str] = []
+        for item in (f"{prefix}*", f"{jz}*", f"{realme}*", "drop*", "item*", "meso*"):
+            if item and item not in out:
+                out.append(item)
+        return tuple(out)
 
     def _refresh_sub_label(self) -> None:
         """兼容旧方法名。"""
@@ -7441,15 +7488,15 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
 
     def _infer_device_value(self) -> str:
         try:
-            return str(self.infer_device.currentData() or "cpu")
+            return str(self.infer_device.currentData() or "auto")
         except AttributeError:
-            return str(self.capture_config.get("infer_device") or "cpu")
+            return str(self.capture_config.get("infer_device") or "auto")
 
     def _infer_device_label(self) -> str:
         try:
             return self.infer_device.currentText()
         except AttributeError:
-            return str(self.capture_config.get("infer_device") or "cpu")
+            return str(self.capture_config.get("infer_device") or "auto")
 
     def _on_infer_device_changed(self, _index: int = -1) -> None:
         device = self._infer_device_value()
@@ -7463,6 +7510,7 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
                 and self.model_path):
             self.model_status.setText(
                 f"模型：已加载 {os.path.basename(self.model_path)} · 设备 {label}")
+        self._refresh_status()
 
     def _save_capture_config(self) -> None:
         if getattr(self, "_restoring_session", False):
@@ -8033,20 +8081,24 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
         # 只保留预览画面与 UM 鼠标转发；小游戏结束后 _um_shapes_active 自动恢复。
         if self._um_shapes_active():
             return
-        # 小游戏期间逐帧定位真实光标（模板），供轨迹取证与首帧闭环初始化
-        try:
-            self._update_cursor_probe(frame)
-        except Exception as exc:  # noqa: BLE001 - 取证失败不能打断预览
-            if not self._cursor_probe_error_logged:
-                self._cursor_probe_error_logged = True
-                self._log_script(f"[UGP1] 画面光标定位异常（只记一次）：{exc}")
-        # 自动吃药：按血条/蓝条区域裁图送后台 OCR（限频，不阻塞抓帧/识别）
-        try:
-            self._maybe_vital_ocr(frame)
-        except Exception as exc:  # noqa: BLE001 - OCR 失败不影响预览/识别
-            if not getattr(self, "_vital_submit_err_logged", False):
-                self._vital_submit_err_logged = True
-                self._log_script(f"[吃药] OCR 提交异常（忽略）：{exc}")
+        _script_running = bool(
+            getattr(self, "script_runner", None) is not None
+            and self.script_runner.running)
+        if _script_running:
+            # 小游戏期间逐帧定位真实光标（模板），供轨迹取证与首帧闭环初始化
+            try:
+                self._update_cursor_probe(frame)
+            except Exception as exc:  # noqa: BLE001 - 取证失败不能打断预览
+                if not self._cursor_probe_error_logged:
+                    self._cursor_probe_error_logged = True
+                    self._log_script(f"[UGP1] 画面光标定位异常（只记一次）：{exc}")
+            # 自动吃药：按血条/蓝条区域裁图送后台 OCR（限频，不阻塞抓帧/识别）
+            try:
+                self._maybe_vital_ocr(frame)
+            except Exception as exc:  # noqa: BLE001 - OCR 失败不影响预览/识别
+                if not getattr(self, "_vital_submit_err_logged", False):
+                    self._vital_submit_err_logged = True
+                    self._log_script(f"[吃药] OCR 提交异常（忽略）：{exc}")
         # 首帧到达前显示组件没有图像尺寸，set_zone 会把矩形夹成空框；
         # 图像尺寸一变就重新推一次，保证两块子区域框始终可见
         size = (frame.shape[1], frame.shape[0])
@@ -8054,10 +8106,15 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
             self._display_size = size
             self._sync_zones_to_display()
             self._refresh_platform_marker()
-        # #8（2026-12-20）：任何抓取源/模式都不再限制小地图帧率——来一帧就发布一次，
-        # 不再按 runtime_demand 的 15/10/2Hz 动态节拍降频（巡路走位/跳抓曾因此只有
-        # 12~15Hz 观测，滞后被拉长）。runtime_demand.json 仍继续写，仅作兼容保留。
-        self._publish_minimap(frame)
+        # #8（2026-12-20）：挂机运行期任何抓取源/模式都不限制小地图帧率——来一帧就发布一次；
+        # P3-H3：脚本未运行（待机预览态）时将小地图 CV 限频到 5Hz，避免纯预览空转占满 CPU。
+        if _script_running:
+            self._publish_minimap(frame)
+        else:
+            now_mm = time.monotonic()
+            if now_mm - float(getattr(self, "_idle_mm_pub_at", 0.0)) >= 0.2:
+                self._idle_mm_pub_at = now_mm
+                self._publish_minimap(frame)
         if self.detect_auto_check.isChecked():
             self._maybe_auto_detect()
 
@@ -8300,6 +8357,14 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
 
         try:
             while not stop_event.is_set():
+                if (getattr(self, "_minimized", False)
+                        and not bool(getattr(self, "script_runner", None) is not None
+                                     and self.script_runner.running)):
+                    # P3-H3：窗口最小化且未跑脚本时暂停抓帧与 BGR→RGB 转换，
+                    # 同步刷新 last_change 避免恢复时误判 seq 停滞重连。
+                    time.sleep(0.2)
+                    last_change = time.monotonic()
+                    continue
                 try:
                     res = reader.read_bgr(wait_new=True, timeout=0.3,
                                           last_seq=last_seq, copy_payload=False)
@@ -9021,6 +9086,22 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
         if self.frame is None or self.region is None:
             return []
         fh, fw = self.frame.shape[:2]
+        hud_mask_on = bool(self.key_config.get("hud_mask_enabled", True))
+        try:
+            hud_bottom_px = int(self.key_config.get("hud_mask_bottom_px", 68) or 0)
+        except (TypeError, ValueError):
+            hud_bottom_px = 68
+
+        def _hud_rects_in_crop(off_x: int, off_y: int) -> list[tuple[int, int, int, int]]:
+            rects = []
+            for key in ("me", "hp_bar", "mp_bar"):
+                z = self.zones.get(key)
+                if z is None and key == "me":
+                    z = getattr(self, "_autoframe_box", None)
+                if z and len(z) >= 4:
+                    rects.append((int(z[0]) - off_x, int(z[1]) - off_y, int(z[2]), int(z[3])))
+            return rects
+
         if self.capture_source in ("camera", "lkvm"):
             # 采集卡/LKVM：只裁剪识别区域送检（默认整帧时与原来完全一致）
             rx, ry, rw, rh = (int(v) for v in self.region)
@@ -9029,6 +9110,8 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
             rw = max(1, min(rw, fw - rx))
             rh = max(1, min(rh, fh - ry))
             crop = np.ascontiguousarray(self.frame[ry:ry + rh, rx:rx + rw])
+            if hud_mask_on:
+                crop = apply_hud_mask(crop, _hud_rects_in_crop(rx, ry), bottom_px=hud_bottom_px)
             jobs = [{
                 "zone": "outer",
                 "frame": crop,
@@ -9039,10 +9122,14 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
             zoom = self._build_realme_zoom_job(fh, fw, 0, 0)
         else:
             ox, oy = self._outer_origin_screen()
+            outer_frame = self.frame
+            if hud_mask_on:
+                outer_frame = apply_hud_mask(
+                    outer_frame, _hud_rects_in_crop(0, 0), bottom_px=hud_bottom_px)
             jobs = [{
                 # outer：整块外层区域推理；imgsz 仍按训练尺度换算（640 × 长边 / 1024）
                 "zone": "outer",
-                "frame": self.frame,
+                "frame": outer_frame,
                 "rect": (ox, oy, fw, fh),
                 "classes": self._outer_classes(),
                 "imgsz": zone_imgsz("outer", fw, fh),
@@ -9135,6 +9222,19 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
     def _on_model_loaded(self, path: str) -> None:
         self.model_status.setText(
             f"模型：已加载 {os.path.basename(path)} · 设备 {self._infer_device_label()}")
+        # P3-B2: 若模型含 realme_l / realme_m / realme_r 朝向类，高亮提示当前后缀→朝向映射供核对
+        try:
+            names = [str(v).strip().lower()
+                     for v in (getattr(self.detect_worker._detector, "names", None) or {}).values()]
+            if any(n.endswith(("_l", "_m", "_r")) and "realme" in n for n in names):
+                fl = str(self.key_config.get("realme_facing_l") or "left")
+                fm = str(self.key_config.get("realme_facing_m") or "right")
+                fr = str(self.key_config.get("realme_facing_r") or "middle")
+                self._log_script(
+                    f"[模型·朝向核对] 检测到朝向后缀类，当前映射：_l→{fl} / _m→{fm} / _r→{fr}"
+                    "（如与数据集标注不同请在界面修改）")
+        except Exception:
+            pass
 
     def _final_realme_display_det(self):
         """读取挂机脚本最终采用的主角色框；过期或无效时不显示。"""
@@ -10783,7 +10883,7 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
 
     # ------------------------------------------------------------------ #
     def _refresh_status(self) -> None:
-        parts = ["设备：CPU"]
+        parts = [f"设备：{self._infer_device_label()}"]
         if self.monitor.running:
             parts.append(f"键鼠监听：正常（{self.monitor.start_key.upper()} 启动 / "
                          f"{self.monitor.panic_key.upper()} 急停）")
@@ -10795,7 +10895,9 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
     def changeEvent(self, event) -> None:  # noqa: N802
         # 最小化/还原时更新脚本可见状态，并停止/恢复识别，避免对不可见画面空转
         if event.type() == QEvent.WindowStateChange and hasattr(self, "display"):
-            if self.isMinimized():
+            minimized = bool(self.isMinimized())
+            self._minimized = minimized
+            if minimized:
                 self.capture_timer.stop()
                 self._publish_region_state("窗口已最小化")
             else:

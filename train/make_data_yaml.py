@@ -1,17 +1,12 @@
 """按类别名生成 YOLO 的 data.yaml。
 
-用法（在 outputs 目录下执行，用同一个 venv 解释器）：
+用法（在仓库根目录下执行，用同一个 venv 解释器）：
 
-    python train/make_data_yaml.py --classes person helmet
-   cd E:\w11\自动\2026-11-16\yolo-screen-detector\outputs
-     "E:\w11\自动\2026-11-16\yolo-screen-detector\work\.venv\Scripts\python.exe"  train/make_data_yaml.py --classes 0:person 1:helmet --root train/dataset --out train/data.yaml
+    python train/make_data_yaml.py --classes realme_l realme_m realme_r monster jz drop
+    python train/make_data_yaml.py --classes 0:realme_l 1:realme_m 2:realme_r 3:monster 4:jz 5:drop --root train/dataset --out train/data.yaml
 
-    # Windows 反斜杠路径可以直接传，不会被当成转义字符
-    ..\work\.venv\Scripts\python.exe train\make_data_yaml.py --classes 0:me 1:T 2:monster 3:jc --root train\dataset --out train\data.yaml
-
-    cd "E:\w11\自动\2026-11-16\yolo-screen-detector\outputs"
-..\work\.venv\Scripts\python.exetrain\make_data_yaml.py --classes me T monster jc
 类别编号默认按给出顺序从 0 开始；也可以用 `编号:名称` 显式指定编号。
+注意：含 realme_l/realme_m/realme_r 朝向类时，训练必须保持 fliplr=0.0（train/train.py 已默认关闭）。
 生成后会顺便统计 images/train、images/val、labels/train、labels/val 的文件数，
 目录不存在时会提示（但仍然会生成 yaml，方便先建配置再补数据）。
 """

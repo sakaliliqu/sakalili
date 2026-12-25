@@ -67,8 +67,8 @@ def summarize(detections: list[Detection]) -> list[dict]:
 
 
 _FAST_IMGSZ = 640          # 快路径固定输入边长
-_FAST_TAG = "ts_v1"        # TorchScript 缓存键版本标记（导出参数变更时递增）
-_FAST_TAG_ONNX = "onnx_v1" # ONNX Runtime 缓存键版本标记
+_FAST_TAG = "ts_v2"        # TorchScript 缓存键版本标记（P3-H1: 修复 half=True 后递增）
+_FAST_TAG_ONNX = "onnx_v2" # ONNX Runtime 缓存键版本标记（P3-H1: 修复 half=True 后递增）
 
 
 class YoloDetector:
@@ -199,7 +199,7 @@ class YoloDetector:
 
         os.makedirs(cache_dir, exist_ok=True)
         last_exc: Exception | None = None
-        for quant, ts_path in ((16, ts16), (None, ts32)):
+        for use_half, ts_path in ((True, ts16), (False, ts32)):
             exp_dir = tempfile.mkdtemp(prefix="exp_", dir=cache_dir)
             try:
                 # ultralytics 导出内部用 ts.save(路径)，含中文路径会失败；
@@ -209,8 +209,8 @@ class YoloDetector:
                 exp_model = YOLO(pt_copy)
                 kwargs = {"format": "torchscript", "imgsz": _FAST_IMGSZ,
                           "device": int(cuda_idx)}
-                if quant is not None:
-                    kwargs["quantize"] = quant
+                if use_half:
+                    kwargs["half"] = True
                 out = str(exp_model.export(**kwargs))
                 if not os.path.isfile(out):
                     cand = os.path.join(exp_dir, "model.torchscript")
@@ -222,7 +222,7 @@ class YoloDetector:
                     os.replace(out, ts_path)
                 except OSError:
                     shutil.copy2(out, ts_path)
-                return ts_path, quant == 16
+                return ts_path, use_half
             except Exception as exc:  # FP16 不支持时自动再试 FP32
                 last_exc = exc
             finally:
@@ -269,46 +269,55 @@ class YoloDetector:
         return static_in, graph, gy
 
     def _init_fast_path(self, path: str, device: str | None) -> None:
-        """尝试建立 CUDA 快路径：优先 ONNX Runtime，其次 TorchScript；
-        都不可用时保持 _fast_kind=None 回退 ultralytics 原推理。"""
+        """尝试建立硬件加速快路径：
+        1) CUDA 可用且请求 GPU：ONNX Runtime CUDA → TorchScript+CUDA Graph；
+        2) 无 CUDA 且未显式指定 cpu：ONNX Runtime DirectML（DmlExecutionProvider）；
+        3) 支持直接加载 .onnx 与 .pt 模型；全部不可用时回退 ultralytics 原推理。"""
         if self._model is None:
             return
-        if not str(path).lower().endswith(".pt"):
+        ext = os.path.splitext(str(path).lower())[1]
+        if ext not in (".pt", ".onnx"):
             self._clear_fast_path()
-            self._note = "[识别] 非 .pt 模型，使用 ultralytics 原推理"
+            self._note = "[识别] 非 .pt/.onnx 模型，使用 ultralytics 原推理"
             return
+        dev_str = str(device or "").strip().lower()
+        if dev_str.startswith("cpu"):
+            self._clear_fast_path()
+            self._note = "[识别] YOLO 使用 CPU 推理"
+            return
+        torch = None
         try:
-            import torch
-        except Exception as exc:  # pragma: no cover
+            import torch as _torch
+            torch = _torch
+        except Exception:
+            torch = None
+        idx = self._cuda_index(device, torch) if torch is not None else None
+        if idx is not None and idx < torch.cuda.device_count():
+            if self._fast_kind in ("ort", "ts") and self._fast_cuda == idx:
+                return  # 同一块 GPU 上快路径已就绪
             self._clear_fast_path()
-            self._note = f"[识别] 未启用 YOLO 加速（torch 不可用：{exc}）"
+            ort_err = self._init_ort_path(path, idx, torch)
+            if ort_err is None:
+                return
+            if ext == ".pt":
+                ts_err = self._init_ts_path(path, idx, torch)
+                if ts_err is None:
+                    self._note = (f"{self._note}（ONNX Runtime 不可用，已回退 TorchScript："
+                                  f"{ort_err[:120]}）")
+                    return
+                self._note = (f"[识别] 未启用 YOLO 加速（ONNX Runtime: {ort_err[:120]}；"
+                              f"TorchScript: {ts_err[:120]}），使用 ultralytics 原推理")
+                return
+            self._note = f"[识别] ONNX CUDA 不可用（{ort_err[:120]}），尝试 DirectML/原推理"
+        # P3-H1: 无 CUDA 时尝试 ONNX Runtime DirectML（AMD/Intel 显卡或 CPU 版 torch 均可加速）
+        if self._fast_kind == "ort_dml":
             return
-        if not torch.cuda.is_available():
-            self._clear_fast_path()
-            self._note = "[识别] YOLO 使用 ultralytics 原推理（CUDA 不可用）"
-            return
-        idx = self._cuda_index(device, torch)
-        if idx is None:
-            self._clear_fast_path()
-            self._note = "[识别] YOLO 使用 ultralytics 原推理（推理设备不是 GPU）"
-            return
-        if idx >= torch.cuda.device_count():
-            self._clear_fast_path()
-            self._note = f"[识别] YOLO 使用 ultralytics 原推理（GPU {idx} 不存在）"
-            return
-        if self._fast_kind is not None and self._fast_cuda == idx:
-            return  # 同一块 GPU 上快路径已就绪（如 "0" → "auto" 的等价切换）
         self._clear_fast_path()
-        ort_err = self._init_ort_path(path, idx, torch)
-        if ort_err is None:
+        dml_err = self._init_ort_dml_path(path)
+        if dml_err is None:
             return
-        ts_err = self._init_ts_path(path, idx, torch)
-        if ts_err is None:
-            self._note = (f"{self._note}（ONNX Runtime 不可用，已回退 TorchScript："
-                          f"{ort_err[:120]}）")
-            return
-        self._note = (f"[识别] 未启用 YOLO 加速（ONNX Runtime: {ort_err[:120]}；"
-                      f"TorchScript: {ts_err[:120]}），使用 ultralytics 原推理")
+        self._note = (f"[识别] YOLO 使用 ultralytics 原推理（CUDA 不可用；"
+                      f"DirectML: {dml_err[:100]}）")
 
     def _init_ts_path(self, path: str, idx: int, torch) -> str | None:
         """TorchScript+CUDA Graph 兜底快路径；成功返回 None，失败返回原因。"""
@@ -355,10 +364,12 @@ class YoloDetector:
         cache_dir = os.path.join(tempfile.gettempdir(), "ysd_onnx_cache")
         return cache_dir, os.path.join(cache_dir, f"onnx_{key}_{_FAST_IMGSZ}.onnx")
 
-    def _ensure_onnx(self, path: str, cuda_idx: int) -> tuple[str, bool]:
-        """返回 (ONNX 文件路径, 是否 FP16)；优先 FP16，失败再试 FP32。"""
+    def _ensure_onnx(self, path: str, cuda_idx: int | None) -> tuple[str, bool]:
+        """返回 (ONNX 文件路径, 是否 FP16)；直接加载 .onnx 或按需导出（优先 FP16，失败再试 FP32）。"""
+        if str(path).lower().endswith(".onnx") and os.path.isfile(path):
+            return path, False
         cache_dir, f16 = self._onnx_cache_paths(path, "fp16")
-        if os.path.isfile(f16) and os.path.getsize(f16) > 0:
+        if cuda_idx is not None and os.path.isfile(f16) and os.path.getsize(f16) > 0:
             return f16, True
         _, f32 = self._onnx_cache_paths(path, "fp32")
         if os.path.isfile(f32) and os.path.getsize(f32) > 0:
@@ -367,7 +378,8 @@ class YoloDetector:
 
         os.makedirs(cache_dir, exist_ok=True)
         last_exc: Exception | None = None
-        for quant, dst in ((16, f16), (None, f32)):
+        plans = ((True, f16), (False, f32)) if cuda_idx is not None else ((False, f32),)
+        for use_half, dst in plans:
             exp_dir = tempfile.mkdtemp(prefix="exp_", dir=cache_dir)
             try:
                 # 导出在缓存目录（通常是 ASCII 的 %TEMP%）进行，规避中文路径问题
@@ -375,9 +387,10 @@ class YoloDetector:
                 shutil.copy2(path, pt_copy)
                 exp_model = YOLO(pt_copy)
                 kwargs = {"format": "onnx", "imgsz": _FAST_IMGSZ,
-                          "device": int(cuda_idx), "opset": 17, "simplify": False}
-                if quant is not None:
-                    kwargs["quantize"] = quant
+                          "device": (int(cuda_idx) if cuda_idx is not None else "cpu"),
+                          "opset": 17, "simplify": False}
+                if use_half:
+                    kwargs["half"] = True
                 out = str(exp_model.export(**kwargs))
                 if not os.path.isfile(out):
                     cand = os.path.join(exp_dir, "model.onnx")
@@ -389,12 +402,47 @@ class YoloDetector:
                     os.replace(out, dst)
                 except OSError:
                     shutil.copy2(out, dst)
-                return dst, quant == 16
+                return dst, use_half
             except Exception as exc:
                 last_exc = exc
             finally:
                 shutil.rmtree(exp_dir, ignore_errors=True)
         raise last_exc if last_exc is not None else RuntimeError("ONNX 导出失败")
+
+    def _init_ort_dml_path(self, path: str) -> str | None:
+        """ONNX Runtime DirectML 路径（AMD/Intel 显卡及无 CUDA PyTorch 回退）；成功返回 None。"""
+        try:
+            import numpy as np
+            import onnxruntime as ort
+
+            avail = set(ort.get_available_providers() or ())
+            if "DmlExecutionProvider" not in avail:
+                return "未安装 onnxruntime-directml"
+            onnx_path, _ = self._ensure_onnx(path, None)
+            so = ort.SessionOptions()
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            so.intra_op_num_threads = 1
+            so.inter_op_num_threads = 1
+            so.log_severity_level = 3
+            sess = ort.InferenceSession(
+                onnx_path, sess_options=so,
+                providers=["DmlExecutionProvider", "CPUExecutionProvider"])
+            providers = sess.get_providers()
+            if "DmlExecutionProvider" not in providers:
+                raise RuntimeError(f"DmlExecutionProvider 未生效（实际 {providers}）")
+            inp = sess.get_inputs()[0]
+            np_dtype = np.float16 if "float16" in inp.type else np.float32
+            self._ort = {"sess": sess, "inp_name": inp.name, "np_dtype": np_dtype}
+            self._fast_dev = None
+            self._fast_half = (np_dtype == np.float16)
+            self._fast_cuda = None
+            self._fast_kind = "ort_dml"
+            self._note = (f"[识别] YOLO 加速已启用：ONNX Runtime DirectML"
+                          f"{'+FP16' if self._fast_half else ''}（imgsz={_FAST_IMGSZ}）")
+            return None
+        except Exception as exc:
+            self._clear_fast_path()
+            return f"{type(exc).__name__}: {exc}"
 
     def _init_ort_path(self, path: str, idx: int, torch) -> str | None:
         """ONNX Runtime CUDA 路径（FP16/FP32 + IO Binding 复用 GPU 缓冲）；
@@ -403,7 +451,7 @@ class YoloDetector:
             import numpy as np
             import onnxruntime as ort
 
-            onnx_path, half = self._ensure_onnx(path, idx)
+            onnx_path, _ = self._ensure_onnx(path, idx)
             so = ort.SessionOptions()
             so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             so.intra_op_num_threads = 1
@@ -419,7 +467,8 @@ class YoloDetector:
             inp = sess.get_inputs()[0]
             out_meta = sess.get_outputs()[0]
             np_dtype = np.float16 if "float16" in inp.type else np.float32
-            torch_dtype = torch.float16 if np_dtype == np.float16 else torch.float32
+            half = (np_dtype == np.float16)
+            torch_dtype = torch.float16 if half else torch.float32
             dev = torch.device(f"cuda:{idx}")
             static_u8 = torch.zeros((1, _FAST_IMGSZ, _FAST_IMGSZ, 3),
                                     dtype=torch.uint8, device=dev)
@@ -511,14 +560,15 @@ class YoloDetector:
     def predict_rgb(self, image_rgb, conf: float = 0.25, iou: float = 0.45,
                     imgsz: int | None = None,
                     classes: list[int] | None = None) -> tuple[list[Detection], dict]:
-        """RGB 帧推理入口：640 输入且 CUDA 快路径可用时走 ONNX Runtime /
-        TorchScript 快路径，否则转成 BGR 回退原 predict（ultralytics 约定 numpy 为 BGR）。"""
+        """RGB 帧推理入口：<=640 输入（含 512 小窗与 outer_zoom）且快路径可用时走
+        ONNX Runtime(CUDA/DirectML) / TorchScript 快路径，否则转 BGR 回退原 predict。"""
         if self._model is None:
             raise DetectorUnavailable("尚未加载模型")
         if (self._fast_kind is not None
-                and (imgsz is None or int(imgsz) == _FAST_IMGSZ)):
+                and (imgsz is None or int(imgsz) <= _FAST_IMGSZ)):
             try:
-                return self._predict_fast_frame(image_rgb, conf, iou, classes)
+                return self._predict_fast_frame(
+                    image_rgb, conf, iou, classes, target_sz=imgsz)
             except Exception as exc:
                 self._clear_fast_path()
                 self._note = (f"[识别] YOLO 加速运行异常，已回退 ultralytics 原推理："
@@ -531,15 +581,18 @@ class YoloDetector:
         return self.predict(bgr, conf, iou, imgsz=imgsz, classes=classes)
 
     def _predict_fast_frame(self, image_rgb, conf: float, iou: float,
-                            classes: list[int] | None) -> tuple[list[Detection], dict]:
-        """按当前快路径类型分发（ORT 优先，TS 兜底）。"""
+                            classes: list[int] | None,
+                            target_sz: int | None = None) -> tuple[list[Detection], dict]:
+        """按当前快路径类型分发（ORT CUDA / ORT DirectML / TS）。"""
         if self._fast_kind == "ort":
-            return self._predict_ort(image_rgb, conf, iou, classes)
-        return self._predict_ts(image_rgb, conf, iou, classes)
+            return self._predict_ort(image_rgb, conf, iou, classes, target_sz=target_sz)
+        if self._fast_kind == "ort_dml":
+            return self._predict_ort_dml(image_rgb, conf, iou, classes, target_sz=target_sz)
+        return self._predict_ts(image_rgb, conf, iou, classes, target_sz=target_sz)
 
     @staticmethod
-    def _letterbox(image_rgb):
-        """把 RGB 帧缩放到 640 长边并居中填充成 640×640（填充 114）。"""
+    def _letterbox(image_rgb, target_sz: int | None = None):
+        """把 RGB 帧按 target_sz（<=640）缩放后居中填充进固定 640×640（填充 114）。"""
         import cv2
         import numpy as np
 
@@ -547,8 +600,9 @@ class YoloDetector:
         if not img.flags["C_CONTIGUOUS"]:
             img = np.ascontiguousarray(img)
         h, w = int(img.shape[0]), int(img.shape[1])
-        # 与 ultralytics LetterBox 相同的缩放/居中填充算法
-        r = min(_FAST_IMGSZ / float(w), _FAST_IMGSZ / float(h))
+        eff = _FAST_IMGSZ if target_sz is None else min(_FAST_IMGSZ, max(32, int(target_sz)))
+        # 与 ultralytics LetterBox 相同的缩放/居中填充算法（先按 eff 等效缩放，再居中填满 640）
+        r = min(eff / float(w), eff / float(h))
         nw = max(int(round(w * r)), 1)
         nh = max(int(round(h * r)), 1)
         resized = img if (nw, nh) == (w, h) else cv2.resize(
@@ -602,13 +656,14 @@ class YoloDetector:
         return detections
 
     def _predict_ort(self, image_rgb, conf: float, iou: float,
-                     classes: list[int] | None) -> tuple[list[Detection], dict]:
-        """ONNX Runtime 单帧：letterbox→GPU 归一化→IO Binding 推理→NMS。"""
+                     classes: list[int] | None,
+                     target_sz: int | None = None) -> tuple[list[Detection], dict]:
+        """ONNX Runtime CUDA 单帧：letterbox→GPU 归一化→IO Binding 推理→NMS。"""
         import torch
 
         t0 = time.perf_counter()
         st = self._ort
-        canvas, r, left, top, h, w = self._letterbox(image_rgb)
+        canvas, r, left, top, h, w = self._letterbox(image_rgb, target_sz=target_sz)
         # 复用绑定的 GPU 缓冲：uint8 → GPU 原地归一化成 NCHW（不换 buffer 指针）
         st["static_u8"].copy_(torch.from_numpy(canvas).unsqueeze(0))
         st["x"].copy_(st["static_u8"].permute(0, 3, 1, 2))
@@ -619,13 +674,33 @@ class YoloDetector:
         ms = (time.perf_counter() - t0) * 1000.0
         return detections, {"infer_ms": ms, "total_ms": ms}
 
+    def _predict_ort_dml(self, image_rgb, conf: float, iou: float,
+                         classes: list[int] | None,
+                         target_sz: int | None = None) -> tuple[list[Detection], dict]:
+        """ONNX Runtime DirectML 单帧：纯 numpy 输入免绑 CUDA tensor→NMS。"""
+        import numpy as np
+        import torch
+
+        t0 = time.perf_counter()
+        st = self._ort
+        canvas, r, left, top, h, w = self._letterbox(image_rgb, target_sz=target_sz)
+        x_np = np.ascontiguousarray(
+            canvas.transpose(2, 0, 1)[None].astype(st["np_dtype"]) / 255.0
+        )
+        out_np = st["sess"].run(None, {st["inp_name"]: x_np})[0]
+        detections = self._postprocess(
+            torch.from_numpy(out_np), conf, iou, classes, h, w, r, left, top)
+        ms = (time.perf_counter() - t0) * 1000.0
+        return detections, {"infer_ms": ms, "total_ms": ms}
+
     def _predict_ts(self, image_rgb, conf: float, iou: float,
-                    classes: list[int] | None) -> tuple[list[Detection], dict]:
+                    classes: list[int] | None,
+                    target_sz: int | None = None) -> tuple[list[Detection], dict]:
         """TorchScript 兜底单帧：letterbox→CUDA Graph/TS 前向→NMS。"""
         import torch
 
         t0 = time.perf_counter()
-        canvas, r, left, top, h, w = self._letterbox(image_rgb)
+        canvas, r, left, top, h, w = self._letterbox(image_rgb, target_sz=target_sz)
         if self._fast_graph is not None:
             self._fast_static_in.copy_(torch.from_numpy(canvas).unsqueeze(0))
             self._fast_graph.replay()
@@ -643,22 +718,18 @@ class YoloDetector:
         return detections, {"infer_ms": ms, "total_ms": ms}
 
     def warmup(self, imgsz: int | None = None) -> float:
-        """加载后跑一次推理预热（CUDA context / cudnn 选算法），返回耗时 ms。
-
-        首帧冷启动实测可达 3~5 秒，预热后同一尺寸只需几十毫秒；把这段
-        耗时挪进“加载模型”阶段，可避免第一帧被 FPS 统计误判为“推理慢”。
-        """
+        """加载后或切换设备后跑一次推理预热（CUDA/DirectML 上下文与算子选择），返回耗时 ms。"""
         if self._model is None:
             return 0.0
         t0 = time.perf_counter()
         fast_done = False
         if (self._fast_kind is not None
-                and (imgsz is None or int(imgsz) == _FAST_IMGSZ)):
+                and (imgsz is None or int(imgsz) <= _FAST_IMGSZ)):
             try:
                 import numpy as np  # noqa: WPS433  仅预热用，延迟导入
 
                 dummy = np.zeros((360, 640, 3), dtype=np.uint8)
-                self._predict_fast_frame(dummy, 0.25, 0.45, None)
+                self._predict_fast_frame(dummy, 0.25, 0.45, None, target_sz=imgsz)
                 fast_done = True
             except Exception as exc:
                 self._clear_fast_path()
@@ -667,9 +738,6 @@ class YoloDetector:
         try:
             import numpy as np  # noqa: WPS433  仅预热用，延迟导入
 
-            # 快路径启用时仍预热一次 ultralytics predictor：它首次初始化
-            # （AutoBackend/CUDA）耗时较长，若拖到 zoom 兜底帧才发生会造成
-            # 数秒卡顿；放在加载阶段消化掉（与改动前行为一致）。
             dummy = np.zeros((480, 640, 3), dtype=np.uint8)
             kwargs = {"verbose": False}
             if self.device:
@@ -687,6 +755,7 @@ def default_model_candidates() -> list[str]:
     """按优先级返回本地可用的模型路径候选。
 
     打包后同时看 exe 旁边的 models/ 和内置 resources/models/，同名的以外层为准。
+    P3-S2: 自定义业务权重优先于通用预训练 yolov8n.pt，避免「默认」按钮误加载 COCO 模型。
     """
     from .paths import resource_dirs
 
@@ -701,10 +770,10 @@ def default_model_candidates() -> list[str]:
                 continue          # 外层同名文件优先，忽略内置副本
             seen.add(key)
             out.append(os.path.join(models_dir, name))
-    # 自带 yolov8n 优先，避免放进来的自定义模型抢走「默认」按钮
+    # P3-S2: 自定义业务模型（非 yolo* 通用预训练底模）排最前，yolov8n* 排最后作兜底
     out.sort(key=lambda p: (
-        0 if os.path.basename(p).lower().startswith("yolov8n") else
-        1 if os.path.basename(p).lower().startswith("yolo") else 2,
+        2 if os.path.basename(p).lower().startswith("yolov8n") else
+        1 if os.path.basename(p).lower().startswith("yolo") else 0,
         os.path.basename(p).lower(),
     ))
     return out

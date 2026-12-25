@@ -76,7 +76,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--project", default=os.path.join(HERE, "runs"), help="训练输出根目录")
     parser.add_argument("--name", default="train", help="本次训练的子目录名")
     parser.add_argument("--resume", action="store_true", help="从上次中断处续训")
-    parser.add_argument("--amp", action="store_true", help="混合精度（CPU 上不要开）")
+    parser.add_argument("--amp", action="store_true", default=None,
+                        help="显式开启混合精度（GPU 默认已开启，CPU 自动关闭）")
+    parser.add_argument("--no-amp", action="store_true",
+                        help="强制关闭混合精度（排查 NaN 时使用）")
+    parser.add_argument("--fliplr", type=float, default=0.0,
+                        help="水平翻转概率（默认 0.0：严禁翻转保护 realme 左右朝向与 UI 文字）")
+    parser.add_argument("--flipud", type=float, default=0.0,
+                        help="垂直翻转概率（默认 0.0：2D 横版游戏无上下颠倒视角）")
+    parser.add_argument("--degrees", type=float, default=0.0,
+                        help="随机旋转角度（默认 0.0：像素横版无旋转视角）")
     parser.add_argument("--copy-to", default="",
                         help="训练完成后把 best.pt 复制到该路径，如 models/helmet_20261117.pt")
     return parser.parse_args(argv)
@@ -115,14 +124,15 @@ def main(argv: list[str] | None = None) -> int:
     device, is_cpu = pick_device(args.device)
     project = os.path.abspath(_clean_path(args.project))
     copy_to = _clean_path(args.copy_to)
+    amp_enabled = False if (is_cpu or args.no_amp) else True
     print(f"数据配置: {data_path}")
     print(f"预训练权重: {weights}")
-    print(f"device={device}  epochs={args.epochs}  imgsz={args.imgsz}  batch={args.batch}")
+    print(f"device={device}  epochs={args.epochs}  imgsz={args.imgsz}  batch={args.batch}  "
+          f"amp={amp_enabled}  fliplr={args.fliplr}  flipud={args.flipud}  degrees={args.degrees}")
     if is_cpu:
         print(CPU_TIPS)
         if args.amp:
             print("[提示] CPU 上不支持 AMP，已自动关闭 --amp")
-            args.amp = False
 
     from ultralytics import YOLO  # 延迟导入，避免没装依赖时 --help 也跑不起来
 
@@ -138,7 +148,10 @@ def main(argv: list[str] | None = None) -> int:
         project=project,
         name=args.name,
         exist_ok=True,
-        amp=bool(args.amp),
+        amp=amp_enabled,
+        fliplr=float(args.fliplr),
+        flipud=float(args.flipud),
+        degrees=float(args.degrees),
         resume=args.resume,
         seed=0,
         plots=True,

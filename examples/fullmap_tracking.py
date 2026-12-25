@@ -76,6 +76,8 @@ class TrackedMob:
         self.w, self.h = w, h
         self.vx = self.vy = 0.0
         self.score = float(score)
+        self.peak_score = float(score)
+        self.peak_h = float(h)
         self.name = str(name)
         self.last_update_ts = float(ts)
         self.last_track_ts = float(ts)
@@ -112,6 +114,10 @@ class TrackedMob:
         self.w = 0.7 * w + 0.3 * self.w
         self.h = 0.7 * h + 0.3 * self.h
         self.score = float(score)
+        if self.score > self.peak_score:
+            self.peak_score = self.score
+        if self.h > self.peak_h:
+            self.peak_h = self.h
         self.name = str(name)
         self.hits += 1
         self.time_since_update_sec = 0.0
@@ -119,13 +125,24 @@ class TrackedMob:
         self.last_track_ts = float(ts)
         self.consecutive_full_scan_misses = 0
 
+    def is_fading(self) -> bool:
+        """P3-H2：怪物死亡淡出动画判定（置信度或高度骤降 >35%）。"""
+        if self.hits < 2:
+            return False
+        if self.peak_score > 0.0 and self.score < self.peak_score * 0.65:
+            return True
+        if self.peak_h > 0.0 and self.h < self.peak_h * 0.65:
+            return True
+        return False
+
     def is_fresh_for_attack(self, now, max_age=0.50, track_max_age=0.30,
                             max_misses=2):
         """真实观测新鲜度硬门控：不再被 predict() 刷新的 last_track_ts 短路绕过。"""
         age = float(now) - self.last_update_ts
         if age > float(max_age):
             return False
-        if self.consecutive_full_scan_misses > int(max_misses):
+        eff_max_misses = 0 if self.is_fading() else int(max_misses)
+        if self.consecutive_full_scan_misses > eff_max_misses:
             return False
         if self.consecutive_full_scan_misses > 0 and age > float(track_max_age):
             return False

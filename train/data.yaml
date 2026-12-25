@@ -1,10 +1,12 @@
-# 由 train/make_data_yaml.py 生成
-path: E:\w11\自动\2026-11-16\yolo-screen-detector\outputs\train\dataset
+# 由 train/make_data_yaml.py 生成（请确保训练时 fliplr=0.0 以保护 realme 左右朝向）
+path: dataset
 train: images/train
 val: images/val
 
 names:
-  0: me
-  1: T
-  2: monster
-  3: jc
+  0: realme_l
+  1: realme_m
+  2: realme_r
+  3: monster
+  4: jz
+  5: drop

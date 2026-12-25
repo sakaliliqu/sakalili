@@ -51,7 +51,11 @@ def _step_py_compile() -> None:
         "app/minimap_state.py",
         "app/live_results.py",
         "app/fullmap_canvas_panel.py",
+        "app/detector.py",
         "app/serial_input.py",
+        "train/train.py",
+        "train/make_data_yaml.py",
+        "tools/check_dataset.py",
         "examples/demo_auto_flow.py",
         "examples/fullmap_scroll.py",
         "examples/build_minimap_reference.py",
@@ -1695,6 +1699,176 @@ def _test_part2_audit_fixes() -> None:
     print("[PASS] regression: Part 2 audit fixes (P2-B1/B2/H1~H10/S1/S2 + review hardening)")
 
 
+def _test_part3_audit_fixes() -> None:
+    import ast
+    import tempfile
+    import importlib.util
+
+    # --- P3-B1: train/train.py 默认关闭 fliplr/flipud/degrees 且 GPU 默认开启 AMP ---
+    spec_tr = importlib.util.spec_from_file_location(
+        "train_entry", os.path.join(ROOT, "train", "train.py"))
+    train_mod = importlib.util.module_from_spec(spec_tr)
+    spec_tr.loader.exec_module(train_mod)
+    args = train_mod.parse_args([])
+    assert args.fliplr == 0.0, f"fliplr default must be 0.0, got {args.fliplr}"
+    assert args.flipud == 0.0, f"flipud default must be 0.0, got {args.flipud}"
+    assert args.degrees == 0.0, f"degrees default must be 0.0, got {args.degrees}"
+    assert args.no_amp is False, f"no_amp default must be False, got {args.no_amp}"
+    train_src = open(os.path.join(ROOT, "train", "train.py"), encoding="utf-8").read()
+    assert "fliplr=float(args.fliplr)" in train_src
+    assert "flipud=float(args.flipud)" in train_src
+    assert "degrees=float(args.degrees)" in train_src
+
+    # --- P3-B2: data.yaml 与当前类别对齐；宿主 _outer_classes 包含 drop*/item*/meso* ---
+    spec_cd = importlib.util.spec_from_file_location(
+        "check_dataset_mod", os.path.join(ROOT, "tools", "check_dataset.py"))
+    cd_mod = importlib.util.module_from_spec(spec_cd)
+    spec_cd.loader.exec_module(cd_mod)
+    data_cfg = cd_mod.load_yaml(os.path.join(ROOT, "train", "data.yaml"))
+    assert str(data_cfg.get("path", "")).strip() == "dataset", (
+        f"data.yaml path must be relative 'dataset', got {data_cfg.get('path')!r}")
+    names_list = cd_mod._extract_class_names(data_cfg.get("names"))
+    for must_have in ("realme_l", "realme_m", "realme_r", "monster", "jz", "drop"):
+        assert must_have in names_list, f"data.yaml missing class {must_have}: {names_list}"
+    mw_src = open(os.path.join(ROOT, "app", "main_window.py"), encoding="utf-8").read()
+    assert '"drop*"' in mw_src and '"item*"' in mw_src and '"meso*"' in mw_src
+    assert "[模型·朝向核对]" in mw_src
+
+    # --- P3-H1: detector.py half=True（无 quantize=16）、DirectML 回退、imgsz<=640 走快路径 ---
+    import app.detector as det_mod
+    det_src = open(os.path.join(ROOT, "app", "detector.py"), encoding="utf-8").read()
+    assert 'kwargs["quantize"]' not in det_src, "quantize=16 typo must be removed"
+    assert 'kwargs["half"] = True' in det_src
+    assert "DmlExecutionProvider" in det_src
+    assert det_mod._FAST_TAG == "ts_v2"
+    assert det_mod._FAST_TAG_ONNX == "onnx_v2"
+
+    # 验证 imgsz=512 与 imgsz=320（<=640）均走 _predict_fast_frame 而不回退 ultralytics.predict
+    yd = det_mod.YoloDetector()
+    yd._model = object()
+    yd._fast_kind = "ort_dml"
+    yd._fast_imgsz = 640
+    yd._fast_model = object()
+    fast_calls = []
+
+    def _fake_fast(image_rgb, conf, iou, classes, target_sz=None):
+        fast_calls.append(target_sz)
+        return [], {}
+
+    yd._predict_fast_frame = _fake_fast
+    _prev_cv2 = sys.modules.get("cv2")
+    if _prev_cv2 is None:
+        sys.modules["cv2"] = types.SimpleNamespace()
+    try:
+        yd.predict_rgb(object(), imgsz=512)
+        yd.predict_rgb(object(), imgsz=320)
+        yd.predict_rgb(object(), imgsz=640)
+    finally:
+        if _prev_cv2 is None:
+            sys.modules.pop("cv2", None)
+    assert fast_calls == [512, 320, 640], f"imgsz<=640 must hit fast path: {fast_calls}"
+
+    # main_window 默认 infer_device 为 auto、状态栏动态显示设备、切换设备触发预热
+    assert 'get("infer_device") or "auto"' in mw_src
+    assert 'parts = [f"设备：{self._infer_device_label()}"]' in mw_src
+    assert "elif device_changed:" in mw_src
+
+    # --- P3-H2: HUD 遮挡不修改原帧 & 死亡淡出怪物立即停攻 ---
+    mw_tree = ast.parse(mw_src)
+    hud_fn_node = next(
+        n for n in mw_tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "apply_hud_mask"
+    )
+    hud_ns = {}
+    exec(compile(ast.Module(body=[hud_fn_node], type_ignores=[]), "<hud>", "exec"), hud_ns)
+    apply_hud_mask = hud_ns["apply_hud_mask"]
+
+    class _FakeImg:
+        def __init__(self, h, w, val=255):
+            self.shape = (h, w, 3)
+            self._data = [[val for _ in range(w)] for _ in range(h)]
+
+        def copy(self):
+            c = _FakeImg(self.shape[0], self.shape[1], 0)
+            c._data = [row[:] for row in self._data]
+            return c
+
+        def __setitem__(self, key, val):
+            ys, xs = key
+            y0, y1, _ = ys.indices(self.shape[0])
+            x0, x1, _ = xs.indices(self.shape[1])
+            for y in range(y0, y1):
+                for x in range(x0, x1):
+                    self._data[y][x] = val
+
+    orig = _FakeImg(100, 120, val=255)
+    masked = apply_hud_mask(orig, [(5, 5, 20, 10), (30, 80, 25, 8)], bottom_px=12, fill=114)
+    assert orig._data[6][6] == 255 and orig._data[95][50] == 255, "source frame must not be mutated"
+    assert masked._data[6][6] == 114, "minimap rect must be masked"
+    assert masked._data[82][35] == 114, "hp/mp rect must be masked"
+    assert masked._data[95][100] == 114, "bottom HUD strip must be masked"
+    assert masked._data[50][60] == 255, "playfield center must remain untouched"
+
+    import fullmap_tracking as ft
+    mob = ft.TrackedMob(1, (100, 100, 40, 60), score=0.90, name="monster", ts=1.0)
+    mob.update((100, 100, 40, 60), score=0.90, name="monster", ts=1.05)
+    assert not mob.is_fading()
+    mob.consecutive_full_scan_misses = 1
+    assert mob.is_fresh_for_attack(now=1.10, max_misses=2), "healthy mob tolerates 1 miss"
+    # 置信度骤降至峰值 65% 以下（死亡淡出动画），一旦丢检 1 帧立即不可攻击
+    mob.update((100, 110, 40, 50), score=0.45, name="monster", ts=1.12)
+    assert mob.is_fading(), "score drop >35% must mark mob as fading"
+    mob.consecutive_full_scan_misses = 1
+    assert not mob.is_fresh_for_attack(now=1.15, max_misses=2), (
+        "fading mob must stop attack immediately on first miss")
+
+    # --- P3-H3: 窗口最小化暂停 LKVM 读取 & 待机降频 ---
+    assert "self._minimized = minimized" in mw_src
+    assert 'getattr(self, "_minimized", False)' in mw_src
+    assert "_idle_mm_pub_at" in mw_src
+
+    # --- P3-S1: check_dataset 允许贴边/满宽框、拦截边缘越界、提示方向类 fliplr=0.0 ---
+    with tempfile.TemporaryDirectory() as td:
+        img_dir = os.path.join(td, "images", "train")
+        lbl_dir = os.path.join(td, "labels", "train")
+        os.makedirs(img_dir)
+        os.makedirs(lbl_dir)
+        open(os.path.join(img_dir, "ok.png"), "wb").close()
+        open(os.path.join(lbl_dir, "ok.txt"), "w", encoding="utf-8").write(
+            "0 0.5 0.5 1.0 0.5\n"
+        )
+        errs, _warns, counts = cd_mod.check_split(img_dir, lbl_dir, 6, "train")
+        assert not errs and counts.get(0) == 1, f"full-width box must pass: {errs}"
+
+        open(os.path.join(img_dir, "bad.png"), "wb").close()
+        open(os.path.join(lbl_dir, "bad.txt"), "w", encoding="utf-8").write(
+            "0 0.9 0.5 0.4 0.2\n"
+        )
+        errs2, _warns2, _counts2 = cd_mod.check_split(img_dir, lbl_dir, 6, "train")
+        assert any("框体边缘越出图像" in e for e in errs2), f"overflow box must fail: {errs2}"
+
+    dir_hits = cd_mod._has_directional_classes(["realme_l", "realme_m", "monster"])
+    assert "realme_l" in dir_hits and "realme_m" in dir_hits
+
+    # --- P3-S2: default_model_candidates 优先业务权重，yolov8n 垫底 ---
+    import app.paths as paths_mod
+    with tempfile.TemporaryDirectory() as td:
+        for fn in ("yolov8n.pt", "best.pt", "yolo11s.pt", "mydata5.pt"):
+            open(os.path.join(td, fn), "wb").close()
+        _orig_rdirs = paths_mod.resource_dirs
+        paths_mod.resource_dirs = lambda *_a, **_kw: [td]
+        try:
+            cands = [os.path.basename(p) for p in det_mod.default_model_candidates()]
+        finally:
+            paths_mod.resource_dirs = _orig_rdirs
+        assert cands[-1] == "yolov8n.pt", f"yolov8n.pt must be last: {cands}"
+        assert cands[0] in ("best.pt", "mydata5.pt") and cands[1] in ("best.pt", "mydata5.pt"), (
+            f"custom weights must precede generic yolo*: {cands}"
+        )
+
+    print("[PASS] regression: Part 3 audit fixes (P3-B1/B2/H1~H3/S1/S2)")
+
+
 def main() -> int:
     _step_py_compile()
     _step_builtin_selftests()
@@ -1709,6 +1883,7 @@ def main() -> int:
     _test_non_blocking_fsm()
     _test_security_boundary_fixes()
     _test_part2_audit_fixes()
+    _test_part3_audit_fixes()
     print("ALL PATROL REGRESSION TESTS PASSED.")
     return 0
 
