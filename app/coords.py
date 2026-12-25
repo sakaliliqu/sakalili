@@ -16,7 +16,14 @@ Moonlight 按等比缩放把画面放进客户区；宽高比不一致时会留�
 
 from __future__ import annotations
 
+import math
+
 ABS_MAX = 32767
+
+
+def round_half_up(x: float) -> int:
+    """P2-H2: 传统四舍五入 floor(x + 0.5)，消除 .5 处银行家舍入的奇偶偏移。"""
+    return int(math.floor(float(x) + 0.5))
 
 
 def _rect4(value) -> tuple[float, float, float, float] | None:
@@ -80,6 +87,6 @@ def screen_point_to_abs(point, client_rect, frame_size=None
         sx, sy = float(point[0]), float(point[1])
     except (TypeError, ValueError, IndexError):
         return None
-    nx = int(round((sx - left) / w * ABS_MAX))
-    ny = int(round((sy - top) / h * ABS_MAX))
+    nx = round_half_up((sx - left) / w * ABS_MAX)
+    ny = round_half_up((sy - top) / h * ABS_MAX)
     return max(0, min(ABS_MAX, nx)), max(0, min(ABS_MAX, ny))

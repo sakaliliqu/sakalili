@@ -2878,6 +2878,16 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
     def _zones_config_path(self):
         return os.path.join(app_dir(), "zones.json")
 
+    @staticmethod
+    def _atomic_write_json(path: str, payload, indent: int = 2) -> None:
+        """P2-H10: 原子 JSON 落盘（.tmp + allow_nan=False + flush + fsync + replace）。"""
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=indent, allow_nan=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+
     def _save_zones(self) -> None:
         """把屏幕模式的外层 + 子区域（屏幕绝对坐标）写入 zones.json。
 
@@ -2895,10 +2905,8 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
                 data["zones"][name] = [ox + int(rect[0]), oy + int(rect[1]),
                                        int(rect[2]), int(rect[3])]
         try:
-            import json
-            with open(self._zones_config_path(), "w", encoding="utf-8") as fh:
-                json.dump(data, fh, ensure_ascii=False, indent=2)
-        except OSError:
+            self._atomic_write_json(self._zones_config_path(), data, indent=2)
+        except (OSError, TypeError, ValueError):
             pass
 
     def _persist_regions(self) -> None:
@@ -3645,9 +3653,8 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
             path += ".json"
         payload = self._dual_geometry_payload()
         try:
-            with open(path, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, ensure_ascii=False, indent=2)
-        except OSError as exc:
+            self._atomic_write_json(path, payload, indent=2)
+        except (OSError, TypeError, ValueError) as exc:
             self._log_script(f"[双层挂机] 导出失败：{exc}")
             QMessageBox.warning(self, "导出失败", str(exc))
             return
@@ -4556,10 +4563,25 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
                     if _mm is not None:
                         _k = self._panel_to_canvas_scale(_mm)
                         _cw, _ch = _mm.canvas_size
-                        if (_k > 0.0
-                                and (_cw > float(zw) * _k + 2.0
-                                     or _ch > float(zh) * _k + 2.0)):
-                            center_hint = (float(zw) / 2.0, float(zh) / 2.0)
+                        _need_sx = _k > 0.0 and _cw > float(zw) * _k + 2.0
+                        _need_sy = _k > 0.0 and _ch > float(zh) * _k + 2.0
+                        if _need_sx or _need_sy:
+                            # P2-H4: 卷轴已触及画布最左/最右（或最上/最下）边界时，角色真黄点
+                            # 会自然离开面板中心走向边缘，此时禁用 center_hint 防假黄点劫持。
+                            _soff = getattr(self, "_last_scroll_off", None)
+                            _clamped_x = False
+                            _clamped_y = False
+                            if _soff is not None and _k > 0.0:
+                                _cw_panel = float(_cw) / _k
+                                _ch_panel = float(_ch) / _k
+                                if _need_sx:
+                                    _ox = float(_soff[0])
+                                    _clamped_x = (_ox <= 2.0 or _ox >= _cw_panel - float(zw) - 2.0)
+                                if _need_sy:
+                                    _oy = float(_soff[1])
+                                    _clamped_y = (_oy <= 2.0 or _oy >= _ch_panel - float(zh) - 2.0)
+                            if not _clamped_x and not _clamped_y:
+                                center_hint = (float(zw) / 2.0, float(zh) / 2.0)
             except Exception:
                 center_hint = None
             try:
@@ -4943,10 +4965,12 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
                                     except Exception:
                                         world_scale = None
                                     # 吸附到最近平台（x 覆盖 + y 最近），供脚本寻路
+                                    # P2-H3: world_pos[1] 是身体中心，与下方 node_at 一致先 +SNAP_CHAR_OFFSET 还原脚底
                                     try:
                                         platform = _fs.snap_to_foothold(
                                             (world_meta or {}).get("footholds") or [],
-                                            world_pos[0], world_pos[1])
+                                            world_pos[0],
+                                            world_pos[1] + SNAP_CHAR_OFFSET)
                                     except Exception:
                                         platform = None
                                     # 平台拓扑图：世界坐标 → 拓扑平台 id（寻路起点）。
@@ -5086,6 +5110,8 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
                 if world_res is not None else False)
             self._last_platform = platform
             self._last_platform_id = platform_id
+            self._last_scroll_off = (tuple(float(v) for v in scroll_off)
+                                     if scroll_off else None)
         except Exception:
             pass
         # 画布视图：把本帧定位结果喂给面板（限频贴图+黄点显示）
@@ -5967,9 +5993,8 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
         payload["hp_bar_zone_ratio"] = vital_zones.get("hp_bar")
         payload["mp_bar_zone_ratio"] = vital_zones.get("mp_bar")
         try:
-            with open(path, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, ensure_ascii=False, indent=2)
-        except OSError as exc:
+            self._atomic_write_json(path, payload, indent=2)
+        except (OSError, TypeError, ValueError) as exc:
             self._log_script(f"[按键] 导出失败：{exc}")
             QMessageBox.warning(self, "导出失败", str(exc))
             return

@@ -79,8 +79,8 @@ class P9Coordinator:
     @staticmethod
     def extract_drops(detections, prefixes=("drop", "item", "meso"),
                       now: Optional[float] = None) -> list[dict]:
-        """从 YOLO 检测列表提取掉落物条目，转换成 LootPlanner 所需格式。"""
-        ts = time.time() if now is None else float(now)
+        """从 YOLO 检测列表提取掉落物条目，转换成 LootPlanner 所需格式（统一 monotonic 时钟）。"""
+        ts = time.monotonic() if now is None else float(now)
         prefs = tuple(str(p).strip().lower() for p in (prefixes or ()) if str(p).strip())
         if not prefs:
             return []
@@ -163,8 +163,9 @@ class P9Coordinator:
         }
 
     def note_loot_attempt(self, target_id: str, now: Optional[float] = None) -> bool:
-        self._last_loot_press_at = time.monotonic() if now is None else float(now)
-        return self.loot.note_attempt(target_id)
+        t = time.monotonic() if now is None else float(now)
+        self._last_loot_press_at = t
+        return self.loot.note_attempt(target_id, now=t)
 
 
 # ---------------------------------------------------------------------- #

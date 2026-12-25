@@ -7113,6 +7113,28 @@ def _tap_dir_once(state, key: str, hold_ms: float | None = None,
     return ms
 
 
+def _get_attack_cadence(state):
+    """P2-H8: 获取/延迟初始化 AttackCadence 技能后摇门控（attack_cast_lock_ms=0 时关闭）。"""
+    lock_ms = float(CONFIG.get("attack_cast_lock_ms", 180.0) or 0.0)
+    if lock_ms <= 0.0:
+        return None
+    cad = state.get("attack_cadence")
+    tier = max(0.1, float(CONFIG.get("attack_speed_tier", 1.0) or 1.0))
+    delay_s = lock_ms / 1000.0
+    if cad is None:
+        try:
+            from fullmap_combat import AttackCadence
+            cad = AttackCadence(attack_delay_sec=delay_s, speed_tier=tier,
+                                min_cooldown_s=min(0.10, delay_s))
+            state["attack_cadence"] = cad
+        except Exception:
+            return None
+    else:
+        cad.attack_delay_sec = delay_s
+        cad.speed_tier = tier
+    return cad
+
+
 def _attack_key_hold(state) -> None:
     """按住当前打怪模式对应的攻击键（只 down 一次）。
 
@@ -7172,6 +7194,10 @@ def _attack_key_hold(state) -> None:
         kb.down(key)
         state["z_held"] = True
         state["atk_key_held"] = key
+        # P2-H8: 记录技能施放硬直起点，硬直窗口内暂缓一次性转向 tap
+        _cad = _get_attack_cadence(state)
+        if _cad is not None:
+            _cad.mark(time.monotonic())
         extra = (f"（群体攻击，范围内 {int(state.get('attack_hit_count', 0) or 0)} 只）"
                  if key != ATTACK_KEY else "")
         _diag(f"已锁定 {MONSTER}，按住 {key.upper()} 持续攻击{extra}")
@@ -7348,7 +7374,10 @@ def _attack_cycle(state, why: str, snap, mbox, rbox) -> None:
                 side = (lock.get("key") if abs(_dx_pred) <= facing_db
                         else ("left" if _dx_pred < 0 else "right"))
                 tap_gap_s = float(lock.get("tap_gap_s") or _attack_tap_gap_s())
+                _cad_turn = _get_attack_cadence(state)
+                _cad_ready = (_cad_turn is None or _cad_turn.ready(now))
                 if (CONFIG.get("attack_predict_enabled", True)
+                        and _cad_ready
                         and lock.get("key") != side
                         and now - float(lock.get("tap_at", 0.0)) >= tap_gap_s):
                     old_side = lock.get("key")
@@ -8446,24 +8475,43 @@ def _do_patrol_teleport(state, key, order, reason) -> bool:
     return ok
 
 
+def _reset_after_teleport(state) -> None:
+    """P2-H7: 瞬移后立刻清空旧视口追踪与定位速度外推缓存，避免旧帧反向拉回。"""
+    state["realme_last_box"] = None
+    state["realme_last_at"] = 0.0
+    _tr = state.get("fullmap_tracker")
+    if _tr is not None and hasattr(_tr, "reset"):
+        try:
+            _tr.reset()
+        except Exception:
+            pass
+    _loc_obj = state.get("fullmap_locator_obj")
+    if _loc_obj is not None and hasattr(_loc_obj, "reset"):
+        try:
+            _loc_obj.reset()
+        except Exception:
+            pass
+    _mc = globals().get("_FULLMAP_MOTION")
+    if _mc is not None and hasattr(_mc, "reset_motion_cache"):
+        try:
+            _mc.reset_motion_cache()
+        except Exception:
+            pass
+
+
 def _patrol_teleport_tick(state, delta, seq, target, settings,
                           landing_guard=None) -> bool:
     """平台巡逻的瞬移接近；返回 True 表示本帧由瞬移流程接管。
 
-    - 只在「新识别帧」上判定上一次瞬移是否有效：距离没缩短（撞墙/瞬移失败）
-      就记录一次日志并退避一段时间，退回普通走位，不反复瞬移；
+    - 只在「瞬移完成 +60ms 后采集的新识别帧」上判定瞬移是否有效（P2-H7），
+      避免异步检测线程刚吐出的瞬移前旧帧误判撞墙/反向拉回；
     - 触发条件：距离 > 阈值、无 jc 抑制、冷却已过、未在退避期；
-    - 触发后等下一帧新识别结果再决策，期间不重复按键；瞬移是跳变，
-      同时清掉速度估计基线。
+    - 触发后清空定位/怪物追踪缓存并等新鲜帧再决策。
     """
     enabled, threshold, order = _patrol_teleport_conf(settings)
     if not enabled or threshold <= 0:
-        # 未勾选（或阈值 0）：脚本侧直接不套用瞬移，退回普通走位
         state["patrol_tp_pending"] = None
         return False
-    # 攻击范围内已有可打的怪：直接交攻击流程处理，本帧不瞬移，
-    # 同时取消待判定的瞬移，避免怪物进范围后还补一发无效瞬移。
-    # 复用 _platform_patrol_tick 已缓存的本帧 _attack_probe 结果，不重复检测。
     probe = state.get("probe")
     if probe and probe[0] and not state.get("jc_suppress"):
         if state.get("patrol_tp_pending") is not None:
@@ -8475,20 +8523,23 @@ def _patrol_teleport_tick(state, delta, seq, target, settings,
 
     pending = state.get("patrol_tp_pending")
     if pending:
+        tp_done_ts = float(pending.get("done_ts") or pending.get("at") or 0.0)
+        snap_ts = state.get("_latest_snap_mono")
+        mm_ts = state.get("_latest_mm_mono")
+        # P2-H7: 不仅要求 seq 变化，还要求 snap 与 mm 采集时刻均晚于 tp_done_ts + 0.06s
+        _frame_fresh = (
+            (snap_ts is None or float(snap_ts) >= tp_done_ts + 0.06)
+            and (mm_ts is None or float(mm_ts) >= tp_done_ts + 0.06)
+        )
         if state.get("jc_suppress"):
             state["patrol_tp_pending"] = None
         elif (target is not None and pending.get("target") is not None
+              and _frame_fresh
               and math.hypot(float(target[0]) - float(pending["target"][0]),
                              float(target[1]) - float(pending["target"][1])) > 40.0):
-            # 目标大幅换位（>40px）才作废判定；小幅移动仍按“距离是否缩短”
-            # 评估，否则怪物每帧动 1~2px 就会跳过瞬移效果验证，
-            # 验证形同虚设，只剩下冷却在限频。
             state["patrol_tp_pending"] = None
-        elif seq is None or seq == pending.get("seq"):
-            # 等下一帧新识别结果；识别长时间不更新就放弃判定，交回普通走位。
-            # 等待上限默认 0.6s（原 1.5s），且不再在 tick 内额外 sleep，
-            # 由主循环统一 _poll_sleep()，避免一次等待被放大成两个轮询周期。
-            wait_s = max(0.05, float(CONFIG.get(
+        elif seq is None or seq == pending.get("seq") or not _frame_fresh:
+            wait_s = max(0.08, float(CONFIG.get(
                 "patrol_teleport_pending_max_s", 0.35)))
             if now - float(pending.get("at") or now) > wait_s:
                 state["patrol_tp_pending"] = None
@@ -8515,15 +8566,12 @@ def _patrol_teleport_tick(state, delta, seq, target, settings,
         return False
     if dist <= threshold:
         return False
-    # 同一识别帧只决策一次；没有新识别结果就不瞬移，避免高频循环连发
     if seq is None or seq == state.get("patrol_tp_last_seq"):
         return False
     dx = float(delta[0] or 0.0)
     h_ratio = max(0.0, min(1.0, float(CONFIG.get(
         "patrol_teleport_min_h_ratio", 0.5))))
     if dist <= 0.0 or abs(dx) < max(2.0, dist * h_ratio):
-        # 目标以纵向为主：横向瞬移收不到距离，交给普通走位/补跳。
-        # 不再朝正上方/正下方的怪打一次无效瞬移，避免“瞬移没变化 → 4s 退避”的顿挫。
         if abs(dx) >= 2.0:
             _diag(f"瞬移跳过：横向 {abs(dx):.0f}px 不足总距离 {dist:.0f}px 的 "
                   f"{h_ratio * 100:.0f}%")
@@ -8539,22 +8587,25 @@ def _patrol_teleport_tick(state, delta, seq, target, settings,
         return False
     reason = f"距目标 {dist:.0f}px > {threshold:.0f}px"
     ok = _do_patrol_teleport(state, key, order, reason)
+    tp_done_ts = time.monotonic()
     # patrol_teleport_cooldown_s 的单位是秒，用 _rand_s（右偏对数正态，秒制不换算）
     cooldown = _rand_s(CONFIG["patrol_teleport_cooldown_s"])
-    state["patrol_tp_next_at"] = time.monotonic() + cooldown
+    state["patrol_tp_next_at"] = tp_done_ts + cooldown
     state["patrol_tp_last_seq"] = seq
-    # 瞬移是跳变：旧的方向/速度/补跳基线作废，下一帧重新判定
+    # 瞬移是跳变：旧的方向/速度/补跳/追踪基线全部作废，下一帧重新判定
     state["plat_seq"] = None
     state["plat_me"] = None
     _reset_jump_state(state, "瞬移")
+    _reset_after_teleport(state)
     if not ok:
         state["patrol_tp_pending"] = None
-        state["patrol_tp_block_until"] = time.monotonic() + float(
+        state["patrol_tp_block_until"] = tp_done_ts + float(
             CONFIG["patrol_teleport_fail_backoff_s"])
         return True
     state["patrol_tp_pending"] = {"seq": seq, "dist": dist,
                                   "target": target,
-                                  "at": time.monotonic()}
+                                  "at": tp_done_ts,
+                                  "done_ts": tp_done_ts}
     _diag(f"平台巡逻：{reason}，瞬移接近（{key} + "
           f"{str(CONFIG['teleport_key']).upper()}，时序={order}），"
           f"冷却 {cooldown * 1000:.0f}ms")
@@ -10876,6 +10927,11 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                         if _cf > _best_r_conf:
                             _best_r_conf = _cf
                             _px_p9 = float(getattr(_d, "cx", 0.0))
+                if _px_p9 is None:
+                    _lb = state.get("realme_last_box")
+                    _la = float(state.get("realme_last_at") or 0.0)
+                    if _lb is not None and (float(now) - _la) <= 0.5:
+                        _px_p9 = 0.5 * (float(_lb[0]) + float(_lb[2]))
                 _loot_on = bool(
                     settings.get(
                         "loot_enabled",
@@ -15159,6 +15215,18 @@ def main():
 
             snap = _snapshot()
             mm = _minimap_snapshot()
+            _now_cap = time.monotonic()
+            state["_latest_snap_mono"] = (
+                (_now_cap - max(0.0, float(getattr(snap, "age_ms", 0.0) or 0.0)) / 1000.0)
+                if snap is not None else None
+            )
+            _mm_mono = getattr(mm, "mono_ts", None) if mm is not None else None
+            state["_latest_mm_mono"] = (
+                float(_mm_mono) if _mm_mono is not None else (
+                    (_now_cap - max(0.0, float(getattr(mm, "age_ms", 0.0) or 0.0)) / 1000.0)
+                    if mm is not None else None
+                )
+            )
             reconnect_live["snap"] = snap
             reconnect_live["mm"] = mm
             if reconnect is not None and reconnect.tick():

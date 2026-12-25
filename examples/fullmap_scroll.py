@@ -23,13 +23,22 @@
 from __future__ import annotations
 
 import base64
+import math
 
-import numpy as np
+try:
+    import numpy as np
+except Exception:
+    np = None
 
 try:
     import cv2
 except Exception:  # 缺 cv2 时只剩「无卷轴」这条不需要图像的路径
     cv2 = None
+
+
+def round_half_up(x: float) -> int:
+    """P2-H2: 传统四舍五入 floor(x + 0.5)，消除 Python 银行家舍入在 .5 处的奇偶偏移。"""
+    return int(math.floor(float(x) + 0.5))
 
 SCROLL_TOL_PX = 5          # 可视窗口比 canvas 小超过它才算发生卷轴（文档 §6）
 MATCH_MIN_SCORE = 0.35     # 模板匹配可信门限，低于它改走几何兜底
@@ -205,15 +214,15 @@ class MinimapMeta:
 
     @property
     def canvas_size(self) -> tuple[int, int]:
-        """完整 canvas 的像素尺寸：显式值 → 解码尺寸 → width/mag 推算。"""
+        """完整 canvas 的像素尺寸：显式值 → 解码尺寸 → width/(2**mag) 推算（P2-H1）。"""
         override = getattr(self, "_canvas_size_override", None)
         if override:
             return override
         if self.canvas is not None and getattr(self.canvas, "size", 0):
             return int(self.canvas.shape[1]), int(self.canvas.shape[0])
-        mg = max(1e-6, self.magnification)
-        return (max(1, int(round(self.width / mg))),
-                max(1, int(round(self.height / mg))))
+        step = float(2.0 ** max(0.0, float(self.magnification)))
+        return (max(1, round_half_up(self.width / step)),
+                max(1, round_half_up(self.height / step)))
 
     def has_canvas(self) -> bool:
         return self.canvas is not None and getattr(self.canvas, "size", 0) > 0
@@ -258,32 +267,18 @@ def _geometric_offset(local: float, visible: float, canvas_len: int) -> int:
         return 0
     span = canvas_len - visible
     if local >= visible * GEOM_MID_HI:
-        return int(round(span))
+        return round_half_up(span)
     if local <= visible * GEOM_MID_LO:
         return 0
     ratio = (local - visible * GEOM_MID_LO) / max(1e-6, visible * (GEOM_MID_HI - GEOM_MID_LO))
-    return int(round(span * ratio))
+    return round_half_up(span * ratio)
 
 
 def local_to_world(meta: MinimapMeta | None,
                    local_x: float, local_y: float,
                    visible_wh: tuple[float, float],
                    crop=None, stitched_off=None) -> dict:
-    """把黄点在可视窗口内的局部坐标换成世界坐标。
-
-    参数：
-        meta          MinimapMeta；为 None 时若能给 stitched_off 就只输出画布坐标
-        local_x/y     黄点在可视窗口内的局部坐标（小地图像素，浮点）
-        visible_wh    当前可视窗口尺寸 (w, h)，来自自动寻框
-        crop          当前可视窗口的图像（BGR 或灰度），用于模板匹配；可缺省
-        stitched_off  画布累积拼接得到的偏移 (x, y)；无 canvas 图时用它替代
-                      模板匹配与几何兜底（文档没有这一层，是本作的过渡方案）
-
-    返回 dict：
-        ok / world_x / world_y / canvas_x / canvas_y
-        offset_x / offset_y / matched_x / matched_y / score / reason
-        canvas_w / canvas_h / visible_w / visible_h / need_scroll_x / need_scroll_y
-    """
+    """把黄点在可视窗口内的局部坐标换成世界坐标。"""
     out = {
         "ok": False, "world_x": None, "world_y": None,
         "canvas_x": None, "canvas_y": None,
@@ -304,7 +299,7 @@ def local_to_world(meta: MinimapMeta | None,
                 return out
             out.update(ok=True, canvas_x=ox + float(local_x),
                        canvas_y=oy + float(local_y),
-                       offset_x=int(round(ox)), offset_y=int(round(oy)),
+                       offset_x=round_half_up(ox), offset_y=round_half_up(oy),
                        matched_x=True, matched_y=True,
                        visible_w=float(visible_wh[0]),
                        visible_h=float(visible_wh[1]),
@@ -322,7 +317,8 @@ def local_to_world(meta: MinimapMeta | None,
     local_x = min(max(0.0, float(local_x)), vw)
     local_y = min(max(0.0, float(local_y)), vh)
 
-    offset_x = offset_y = 0
+    offset_x = 0.0
+    offset_y = 0.0
     matched_x = matched_y = True
     score = 0.0
     reason = REASON_NO_SCROLL
@@ -335,26 +331,26 @@ def local_to_world(meta: MinimapMeta | None,
         if gray_canvas is not None and gray_crop is not None:
             found = _template_offset(gray_canvas, gray_crop, crop_mask)
         if found is not None and found[2] >= MATCH_MIN_SCORE:
-            offset_x = found[0] if need_x else 0
-            offset_y = found[1] if need_y else 0
+            offset_x = float(found[0]) if need_x else 0.0
+            offset_y = float(found[1]) if need_y else 0.0
             score = found[2]
             reason = REASON_TEMPLATE
         elif stitched_off is not None:
-            # 无 canvas 图：用画布累积偏移（比几何兜底可靠，接近模板匹配）
+            # P2-H2: 保留亚像素浮点卷轴偏移，避免先取整再乘 16 产生 ±8 世界px 台阶跳变
             try:
-                offset_x = int(round(float(stitched_off[0]))) if need_x else 0
-                offset_y = int(round(float(stitched_off[1]))) if need_y else 0
+                offset_x = float(stitched_off[0]) if need_x else 0.0
+                offset_y = float(stitched_off[1]) if need_y else 0.0
                 reason = REASON_STITCH
                 matched_x = matched_y = True
             except (TypeError, ValueError, IndexError):
-                offset_x = _geometric_offset(local_x, vw, cw) if need_x else 0
-                offset_y = _geometric_offset(local_y, vh, ch) if need_y else 0
+                offset_x = float(_geometric_offset(local_x, vw, cw)) if need_x else 0.0
+                offset_y = float(_geometric_offset(local_y, vh, ch)) if need_y else 0.0
                 matched_x = not need_x
                 matched_y = not need_y
         else:
             # 模板不可用或分数太低：按文档 §8 用黄点位置兜底
-            offset_x = _geometric_offset(local_x, vw, cw) if need_x else 0
-            offset_y = _geometric_offset(local_y, vh, ch) if need_y else 0
+            offset_x = float(_geometric_offset(local_x, vw, cw)) if need_x else 0.0
+            offset_y = float(_geometric_offset(local_y, vh, ch)) if need_y else 0.0
             if found is not None:
                 score = found[2]
             matched_x = not need_x
@@ -368,12 +364,13 @@ def local_to_world(meta: MinimapMeta | None,
     canvas_y = offset_y + local_y
     scale_x = meta.width / float(cw)
     scale_y = meta.height / float(ch)
-    world_x = int(round(canvas_x * scale_x - meta.center_x))
-    world_y = int(round(canvas_y * scale_y - meta.center_y))
+    # P2-H2: 0 基像素中心 +0.5 格补偿 + round_half_up，消除 -8 世界px 系统左偏与奇偶舍入偏
+    world_x = round_half_up((canvas_x + 0.5) * scale_x - meta.center_x)
+    world_y = round_half_up((canvas_y + 0.5) * scale_y - meta.center_y)
 
     out.update(ok=True, world_x=world_x, world_y=world_y,
                canvas_x=canvas_x, canvas_y=canvas_y,
-               offset_x=int(offset_x), offset_y=int(offset_y),
+               offset_x=round_half_up(offset_x), offset_y=round_half_up(offset_y),
                matched_x=bool(matched_x), matched_y=bool(matched_y),
                score=round(float(score), 4), reason=reason)
     return out
@@ -382,35 +379,27 @@ def local_to_world(meta: MinimapMeta | None,
 def world_to_local(meta: MinimapMeta, world_x: float, world_y: float,
                    visible_wh: tuple[float, float],
                    offset_xy: tuple[int, int]) -> tuple[float, float]:
-    """反向换算（供测试与画面对齐用）：世界坐标 → 可视窗口局部坐标。
-
-    只在已知卷轴偏移时成立；用于验证 local_to_world 的可逆性。
-    """
+    """反向换算（供测试与画面对齐用）：世界坐标 → 可视窗口局部坐标（与 +0.5 补偿严格可逆）。"""
     cw, ch = meta.canvas_size
     scale_x = meta.width / float(cw)
     scale_y = meta.height / float(ch)
-    canvas_x = (float(world_x) + meta.center_x) / scale_x
-    canvas_y = (float(world_y) + meta.center_y) / scale_y
+    canvas_x = (float(world_x) + meta.center_x) / scale_x - 0.5
+    canvas_y = (float(world_y) + meta.center_y) / scale_y - 0.5
     return (canvas_x - float(offset_xy[0]), canvas_y - float(offset_xy[1]))
 
 
 def camera_offset(meta: MinimapMeta, world_x: float, world_y: float,
                   visible_wh: tuple[float, float]) -> tuple[int, int]:
-    """按「相机居中 + 边界钳制」规则推算小地图应有的卷轴偏移。
-
-    游戏里小地图跟随角色平移，靠近地图边缘时被钳住不再卷动，
-    所以 offset = clamp(角色canvas坐标 - 窗口一半, 0, canvas - 窗口)。
-    这是测试用来生成真实窗口的模拟器，也方便实机复盘时做交叉验证。
-    """
+    """按「相机居中 + 边界钳制」规则推算小地图应有的卷轴偏移。"""
     cw, ch = meta.canvas_size
     vw = max(1.0, min(float(visible_wh[0]), float(cw)))
     vh = max(1.0, min(float(visible_wh[1]), float(ch)))
     scale_x = meta.width / float(cw)
     scale_y = meta.height / float(ch)
-    cx = (float(world_x) + meta.center_x) / scale_x
-    cy = (float(world_y) + meta.center_y) / scale_y
-    ox = int(round(min(max(cx - vw / 2.0, 0.0), max(0.0, cw - vw))))
-    oy = int(round(min(max(cy - vh / 2.0, 0.0), max(0.0, ch - vh))))
+    cx = (float(world_x) + meta.center_x) / scale_x - 0.5
+    cy = (float(world_y) + meta.center_y) / scale_y - 0.5
+    ox = round_half_up(min(max(cx - vw / 2.0, 0.0), max(0.0, cw - vw)))
+    oy = round_half_up(min(max(cy - vh / 2.0, 0.0), max(0.0, ch - vh)))
     return ox, oy
 
 

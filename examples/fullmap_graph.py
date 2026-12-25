@@ -548,13 +548,15 @@ class PlatformGraphBuilder:
                  max_jump_dx: float = MAX_RUN_JUMP_DX,
                  max_jump_up: float = MAX_JUMP_UP_DY,
                  enable_teleport: bool = True,
-                 teleport_distance_px: float = TELEPORT_DISTANCE_PX):
+                 teleport_distance_px: float = TELEPORT_DISTANCE_PX,
+                 merge_short_platforms: bool = False):
         self.merge_dy = merge_dy
         self.merge_gap = merge_gap
         self.max_jump_dx = max_jump_dx
         self.max_jump_up = max_jump_up
         self.enable_teleport = bool(enable_teleport)
         self.teleport_distance_px = max(0.0, float(teleport_distance_px))
+        self.merge_short_platforms = bool(merge_short_platforms)
 
     # ---------- 对外入口 ----------
     def build(self, map_data: dict) -> PlatformGraph:
@@ -562,6 +564,8 @@ class PlatformGraphBuilder:
         raw = map_data.get("footholds") or []
         chains = self._chain_footholds(raw)
         nodes = self._merge_chains(chains)
+        if self.merge_short_platforms:
+            nodes = self._merge_short_platforms(nodes)
         nodes = self._merge_platform_pairs(nodes, map_id)
         self._assign_layers(nodes)
         ladders = self._build_ladders(map_data.get("ladders") or [], nodes)
@@ -571,6 +575,45 @@ class PlatformGraphBuilder:
             edges.extend(self._portal_edges(map_id, nodes, portals))
         return PlatformGraph(map_id, {n.id: n for n in nodes}, ladders, edges,
                              portals=portals)
+
+    def _merge_short_platforms(self, nodes: List[PlatformNode],
+                               short_width: float = 60.0) -> List[PlatformNode]:
+        """P2-S2: 将碎短平台合并到同层紧邻平台，减少拓扑碎片与无意义微跳。"""
+        if len(nodes) <= 1:
+            return nodes
+        dy_lim = max(12.0, float(self.merge_dy) * 1.5)
+        gap_lim = max(24.0, float(self.merge_gap) * 2.5)
+        work = list(nodes)
+        merged_any = True
+        while merged_any:
+            merged_any = False
+            for idx, nd in enumerate(work):
+                if (nd.x_max - nd.x_min) >= short_width:
+                    continue
+                best_j = None
+                best_gap = None
+                for j, other in enumerate(work):
+                    if j == idx:
+                        continue
+                    if abs(float(other.y) - float(nd.y)) > dy_lim:
+                        continue
+                    gap = max(0.0, max(nd.x_min - other.x_max, other.x_min - nd.x_max))
+                    if gap <= gap_lim and (best_gap is None or gap < best_gap):
+                        best_gap = gap
+                        best_j = j
+                if best_j is not None:
+                    host = work[best_j]
+                    host.x_min = min(host.x_min, nd.x_min)
+                    host.x_max = max(host.x_max, nd.x_max)
+                    host.length = host.x_max - host.x_min
+                    host.foothold_ids = list(host.foothold_ids) + list(nd.foothold_ids)
+                    host.raw_lines = list(host.raw_lines) + list(nd.raw_lines)
+                    work.pop(idx)
+                    merged_any = True
+                    break
+        for new_id, nd in enumerate(work):
+            nd.id = new_id
+        return work
 
     # ---------- 1. foothold 预处理 ----------
     def _chain_footholds(self, raw: List[dict]) -> List[List[dict]]:
@@ -1475,12 +1518,16 @@ class WorldRoutePlanner:
 _TOPOLOGY_MEMORY = {}
 
 
+def _reject_json_constant(const: str):
+    raise ValueError(f"非法 JSON 浮点常量: {const}")
+
+
 def _read_json_file(path):
     if not path:
         return None
     try:
         with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
+            return json.load(fh, parse_constant=_reject_json_constant)
     except (OSError, TypeError, ValueError):
         return None
 
@@ -1529,7 +1576,10 @@ def atomic_write_json(path, payload) -> None:
                                dir=os.path.dirname(os.path.abspath(path)))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
+            json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"),
+                      allow_nan=False)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
@@ -1591,7 +1641,8 @@ def load_or_build_topology(map_id, map_path, cache_dir,
         data.setdefault("map_id", mid)
         graph = PlatformGraphBuilder(
             enable_teleport=enable_teleport,
-            teleport_distance_px=teleport_distance_px).build(data)
+            teleport_distance_px=teleport_distance_px,
+            merge_short_platforms=bool(merge_short_platforms)).build(data)
         calibrations = _read_json_file(calibration_path) if calibration_path else None
         graph_dict = graph.to_cache_dict(
             data, merge_short_platforms, enable_teleport, signature, calibrations,

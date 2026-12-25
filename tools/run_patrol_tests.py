@@ -38,6 +38,9 @@ if EX_DIR not in sys.path:
 def _step_py_compile() -> None:
     files = [
         "app/key_config.py",
+        "app/coords.py",
+        "app/minimap.py",
+        "app/window_capture.py",
         "app/main_window.py",
         "app/main_window_patrol.py",
         "app/vitals.py",
@@ -46,6 +49,8 @@ def _step_py_compile() -> None:
         "app/live_results.py",
         "app/fullmap_canvas_panel.py",
         "app/serial_input.py",
+        "examples/fullmap_scroll.py",
+        "examples/build_minimap_reference.py",
         "examples/fullmap_graph.py",
         "examples/fullmap_locator.py",
         "examples/fullmap_motion.py",
@@ -865,6 +870,362 @@ def _test_security_boundary_fixes() -> None:
                 ctypes.wintypes = orig_attr_wintypes
 
 
+def _test_part2_audit_fixes() -> None:
+    """第二部分审核报告（P2-B1/B2/H1~H10/S1/S2）离线回归测试。"""
+    import math
+    import time
+    import threading
+    import tempfile
+    import types
+    import fullmap_motion as fm
+    import fullmap_graph as fg
+    import fullmap_scroll as fs
+    import fullmap_p9 as fp9
+    import fullmap_combat as fc
+    import fullmap_locator as fl
+    import app.key_config as kc
+    import app.coords as coords_mod
+    import app.window_capture as wc_mod
+
+    # --- P2-B1: AsyncMotionRunner 取消竞态、jump_key 释放与孤儿线程隔离 ---
+    drv_b1 = fm.MockDriver()
+    mc_b1 = fm.MotionController(
+        drv_b1, lambda: (100.0, 200.0),
+        sleep=time.sleep,
+        clock=time.monotonic,
+    )
+    runner_b1 = fm.AsyncMotionRunner()
+    started_ev = threading.Event()
+
+    def _slow_climb():
+        mc_b1.clear_cancel()
+        drv_b1.key_down(fm.KEY_UP)
+        drv_b1.key_down(mc_b1.jump_key)
+        started_ev.set()
+        mc_b1._sleep(0.8)
+        return True
+
+    assert runner_b1.start(_slow_climb) is True
+    assert started_ev.wait(timeout=0.5)
+    t_c0 = time.monotonic()
+    stopped_clean = runner_b1.cancel(motion=mc_b1, timeout_s=0.20)
+    dt_cancel = time.monotonic() - t_c0
+    assert stopped_clean is True, "cooperative motion should exit cleanly on cancel()"
+    assert dt_cancel < 0.15, f"cancel took too long: {dt_cancel:.3f}s"
+    assert not drv_b1.pressed, f"stop() must release all keys including jump_key: {drv_b1.pressed}"
+    assert runner_b1.is_running() is False
+
+    # 不配合的阻塞线程超时场景：拒绝重入且旧线程结束不得覆盖新状态
+    unblock_ev = threading.Event()
+    entered_ev = threading.Event()
+
+    def _stuck_worker():
+        entered_ev.set()
+        unblock_ev.wait(timeout=2.0)
+        return True
+
+    assert runner_b1.start(_stuck_worker) is True
+    assert entered_ev.wait(timeout=0.5)
+    still_ok = runner_b1.cancel(motion=None, timeout_s=0.03)
+    assert still_ok is False, "cancel must return False when thread is still alive"
+    assert runner_b1.is_running() is True, "runner must remain running while orphan thread lives"
+    assert runner_b1.start(lambda: True) is False, "runner must refuse concurrent start while old thread lives"
+    unblock_ev.set()
+    for _ in range(50):
+        if not runner_b1.is_running():
+            break
+        time.sleep(0.01)
+    assert runner_b1.is_running() is False
+    fin_stale, ok_stale, _ = runner_b1.poll()
+    assert not fin_stale and not ok_stale, "cancelled orphan thread must not pollute poll() result"
+
+    # --- P2-B2: P9 协调器单调时钟、LootPlanner TTL 过期与屏幕坐标对齐 ---
+    coord_p9 = fp9.P9Coordinator(pickup_radius_px=40.0)
+    fake_det = types.SimpleNamespace(name="drop", cx=685.0, cy=400.0, conf=0.92,
+                                     x1=675, y1=390, x2=695, y2=410)
+    t_mono_before = time.monotonic()
+    drops_p9 = coord_p9.extract_drops([fake_det])
+    t_mono_after = time.monotonic()
+    assert len(drops_p9) == 1
+    assert t_mono_before - 0.1 <= drops_p9[0]["ts"] <= t_mono_after + 0.1, (
+        f"extract_drops must use time.monotonic(), got ts={drops_p9[0]['ts']}"
+    )
+    # 角色 world_x=3500、屏幕 realme_cx=680、drop_cx=685 -> 打怪后同用屏幕 X 应触发 LOOTING+pickup
+    from fullmap_state import BotState
+    coord_p9.arbitrate(now=t_mono_after, patrol_enabled=True)
+    coord_p9.arbitrate(now=t_mono_after + 0.005, fresh_in_box=True)
+    res_p9 = coord_p9.arbitrate(
+        now=t_mono_after + 0.01,
+        player_x=680.0,
+        drops=drops_p9,
+        loot_enabled=True,
+    )
+    assert res_p9["state"] == BotState.LOOTING and res_p9["loot_plan"]["action"] == "pickup", (
+        f"expected LOOTING+pickup on aligned screen X, got {res_p9}"
+    )
+    # LootPlanner 超过 max_attempts 后临时跳过，超过 drop_ttl_s 后自动重置
+    lp = fc.LootPlanner(pickup_radius_px=40.0, max_attempts=2, drop_ttl_s=1.0)
+    lp.note_attempt("drop@688", now=10.0)
+    lp.note_attempt("drop@688", now=10.2)
+    t_blk = lp.next_target([{"id": "drop@688", "x": 685.0, "ts": 10.3}], (680.0, 0.0), now=10.4)
+    assert t_blk is None, f"bucket should be skipped at max_attempts: {t_blk}"
+    t_exp = lp.next_target([{"id": "drop@688", "x": 685.0, "ts": 11.5}], (680.0, 0.0), now=11.6)
+    assert t_exp is not None and lp.plan(t_exp, (680.0, 0.0))["action"] == "pickup", (
+        f"bucket attempts should expire after ttl: {t_exp}"
+    )
+
+    # --- P2-H1 & P2-H2: canvas_size 2**mag、round_half_up、+0.5 中心补偿、亚像素 scroll、每线程 DPI ---
+    meta_h1 = fs.MinimapMeta(width=3200, height=1600, center_x=0, center_y=0, magnification=4.0)
+    assert meta_h1.canvas_size == (200, 100), f"canvas_size must use 2**mag: {meta_h1.canvas_size}"
+    assert fs.round_half_up(0.5) == 1 and fs.round_half_up(1.5) == 2 and fs.round_half_up(2.5) == 3
+    assert coords_mod.round_half_up(0.5) == 1 and coords_mod.round_half_up(2.5) == 3
+
+    # +0.5 像素中心补偿消除 -8px 左偏，且 world_to_local 精确可逆
+    res_w0 = fs.local_to_world(meta_h1, 0.0, 0.0, (200, 100))
+    wx0, wy0 = res_w0["world_x"], res_w0["world_y"]
+    assert (wx0, wy0) == (8, 8), f"expected +0.5 cell center (8, 8), got {(wx0, wy0)}"
+    lx0, ly0 = fs.world_to_local(meta_h1, wx0, wy0, (200, 100), (0, 0))
+    assert abs(lx0 - 0.0) < 1e-6 and abs(ly0 - 0.0) < 1e-6, f"world_to_local not inverse: {(lx0, ly0)}"
+
+    # 亚像素 stitched_off 不被提前 int(round()) 截断
+    res_s0 = fs.local_to_world(meta_h1, 10.0, 10.0, (100, 100), stitched_off=(10.0, 0.0))
+    res_s5 = fs.local_to_world(meta_h1, 10.0, 10.0, (100, 100), stitched_off=(10.5, 0.0))
+    assert res_s5["world_x"] - res_s0["world_x"] == 8, (
+        f"0.5 canvas px subpixel scroll should shift world_x by 8, got {res_s5['world_x'] - res_s0['world_x']}"
+    )
+
+    # 每线程 DPI 上下文互相独立（threading.local）
+    assert hasattr(wc_mod, "_dpi_local") and isinstance(wc_mod._dpi_local, threading.local)
+    dpi_calls = []
+    orig_user32 = wc_mod.user32
+    try:
+        wc_mod.user32 = types.SimpleNamespace(
+            SetThreadDpiAwarenessContext=lambda ctx: dpi_calls.append(threading.get_ident())
+        )
+        bar = threading.Barrier(2)
+        def _dpi_worker():
+            wc_mod._ensure_thread_dpi()
+            wc_mod._ensure_thread_dpi()  # 同线程第二次应跳过
+            bar.wait(timeout=2.0)
+        t1 = threading.Thread(target=_dpi_worker)
+        t2 = threading.Thread(target=_dpi_worker)
+        t1.start(); t2.start(); t1.join(); t2.join()
+        assert len(dpi_calls) == 2 and len(set(dpi_calls)) == 2, (
+            f"each thread must init DPI exactly once, got {dpi_calls}"
+        )
+    finally:
+        wc_mod.user32 = orig_user32
+
+    # --- P2-H3: 双层平台 feet_offset (+45.0) 吸附与 _climb_to_y 统一口径 ---
+    fhs_h3 = [
+        {"id": 1, "x1": 0, "y1": 100, "x2": 400, "y2": 100},
+        {"id": 2, "x1": 0, "y1": 160, "x2": 400, "y2": 160},
+    ]
+    # 角色站在下层 y=160，黄点 world_y = 115；传入脚底口径 115+45=160 应精确吸附到 y=160（index=1）
+    snap_h3 = fs.snap_to_foothold(fhs_h3, 200, 115 + 45.0)
+    assert snap_h3 is not None and snap_h3["index"] == 1 and snap_h3["y"] == 160.0, (
+        f"double-layer snap with +45 feet_offset failed: {snap_h3}"
+    )
+    # _climb_to_y(KEY_UP, target_y=100.0) 按 pos[1]+45 判高：pos[1]=100(脚145)不应早停，pos[1]=55(脚100)才停
+    y_seq = iter([115.0, 100.0, 80.0, 55.0, 55.0])
+    cur_y = [115.0]
+    def _pos_climb():
+        try:
+            cur_y[0] = next(y_seq)
+        except StopIteration:
+            pass
+        return (200.0, cur_y[0])
+    drv_h3 = fm.MockDriver()
+    mc_h3 = fm.MotionController(drv_h3, _pos_climb, sleep=lambda _s: None)
+    assert mc_h3._climb_to_y(fm.KEY_UP, 100.0, max_sec=5.0) is True
+    assert cur_y[0] == 55.0, f"_climb_to_y stopped early at pos_y={cur_y[0]} instead of 55.0"
+
+    # --- P2-H4: 卷轴触边时局部连续性优先于 center_hint，不被中央黄灯泡抢锁 ---
+    _stubbed_np = False
+    if "numpy" not in sys.modules:
+        try:
+            import numpy as _np_check  # noqa: F401
+        except ImportError:
+            _np_stub = types.ModuleType("numpy")
+            _np_stub.ndarray = object
+            _np_stub.uint8 = int
+            _np_stub.array = lambda v, dtype=None: v
+            sys.modules["numpy"] = _np_stub
+            _stubbed_np = True
+    import app.minimap as mm_mod
+    orig_detect = mm_mod.detect
+    orig_cv2 = mm_mod.cv2
+    orig_tpl_enable = mm_mod.ME_TPL_ENABLE
+    try:
+        frame_cands = []
+        mm_mod.cv2 = object()  # 非 None 即可进入跟踪分支
+        mm_mod.ME_TPL_ENABLE = False  # 离线无 cv2/numpy，关闭模板采样
+        mm_mod.detect = lambda _f, _z: {"markers": list(frame_cands), "errors": []}
+
+        class _DummyFrame:
+            shape = (200, 300, 3)
+            size = 200 * 300 * 3
+
+        tracker = mm_mod.MinimapTracker()
+        zone = (0, 0, 128, 80)
+        hint = (64.0, 40.0)
+        # 模拟角色已在 cx=50 向左走，每帧 -6px 一直走到左边缘 cx=18，同时中央 cx=64 恒有静止黄灯泡
+        tracker._zone = zone
+        tracker._prev = (50.0, 40.0)
+        tracker._vel = (-6.0, 0.0)
+        for real_x in (44.0, 38.0, 32.0, 26.0, 18.0):
+            frame_cands[:] = [
+                {"kind": "me", "cx": 64.0, "cy": 40.0, "w": 6, "h": 6, "conf": 0.99},
+                {"kind": "me", "cx": real_x, "cy": 40.0, "w": 6, "h": 6, "conf": 0.90},
+            ]
+            out = tracker.detect(_DummyFrame(), zone, center_hint=hint)
+            me_list = [m for m in out["markers"] if m.get("kind") == "me"]
+            assert len(me_list) == 1 and abs(me_list[0]["cx"] - real_x) < 1.0, (
+                f"P2-H4 edge tracking hijacked by center decoy at real_x={real_x}: {me_list}"
+            )
+    finally:
+        mm_mod.detect = orig_detect
+        mm_mod.cv2 = orig_cv2
+        mm_mod.ME_TPL_ENABLE = orig_tpl_enable
+        if _stubbed_np:
+            sys.modules.pop("numpy", None)
+            sys.modules.pop("app.minimap", None)
+
+    # --- P2-H5 & P2-H6: CLIMB_DOWN 量化 dy=16 入梯成功 & _wait_for_landing 起跳盲区保护 ---
+    drv_h5 = fm.MockDriver()
+    cd_t = [0.0]
+    cd_y = [200.0]
+    cd_down_t = [None]
+    def _cd_clk():
+        return cd_t[0]
+    def _cd_slp(dt):
+        cd_t[0] += float(dt)
+        if fm.KEY_DOWN in drv_h5.pressed:
+            if cd_down_t[0] is None:
+                cd_down_t[0] = cd_t[0]
+            # 模拟 mag=4 量化下按 Down 0.35s 时只跳变 1 格（dy=16px < 25px），之后继续下滑到底
+            el = cd_t[0] - cd_down_t[0]
+            if el >= 0.80:
+                cd_y[0] = 280.0
+            elif el >= 0.25:
+                cd_y[0] = 216.0
+    mc_h5 = fm.MotionController(
+        drv_h5, lambda: (300.0, cd_y[0]),
+        sleep=_cd_slp,
+        clock=_cd_clk,
+        get_quantum=lambda: 16.0,
+    )
+    ok_cd = mc_h5.climb_ladder(300.0, up=False, timeout_sec=3.0)
+    assert ok_cd is True and cd_y[0] == 280.0, (
+        f"P2-H5 CLIMB_DOWN should succeed under 16px quantization (ok={ok_cd}, y={cd_y[0]})"
+    )
+
+    # _wait_for_landing 在 min_air_s 之前且位移未离开起跳点时不误判落地
+    fake_t = [0.0]
+    def _clk():
+        return fake_t[0]
+    def _slp(dt):
+        fake_t[0] += dt
+    drv_h6 = fm.MockDriver()
+    mc_h6 = fm.MotionController(
+        drv_h6,
+        lambda: (500.0, 155.0),  # 脚底 155+45=200，正好与 landing_y=200 重合
+        sleep=_slp,
+        clock=_clk,
+    )
+    edge_h6 = fg.PlatformEdge(
+        1, 2, fg.ACT_JUMP_RIGHT, cost=1.0,
+        takeoff_x=500.0, target_y=200.0, landing_x_range=(450.0, 550.0),
+    )
+    mc_h6._wait_for_landing(
+        edge_h6, timeout_sec=0.30,
+        to_bounds=(450.0, 550.0),
+        min_air_s=0.12,
+    )
+    assert fake_t[0] >= 0.12 - 1e-6, f"P2-H6 false 0ms landing fired at t={fake_t[0]:.3f}s"
+
+    # --- P2-H8: AttackCadence 硬直门控 ---
+    cad = fc.AttackCadence(attack_delay_sec=0.42, speed_tier=1.0)
+    cad.mark(100.0)
+    assert cad.ready(100.05) is False, "AttackCadence must gate inside cast lock window"
+    assert cad.ready(100.0 + cad.cooldown() + 0.01) is True
+
+    # --- P2-H9: 同平台多绳梯独立惩罚 key ---
+    n1 = fg.PlatformNode(1, 0, 800, 300, layer=0, raw_lines=[])
+    n2 = fg.PlatformNode(2, 0, 800, 150, layer=1, raw_lines=[])
+    e_l1 = fg.PlatformEdge(1, 2, fg.ACT_CLIMB_UP, cost=2.0, ladder_id=1, trigger_x=200.0, target_y=150.0)
+    e_l2 = fg.PlatformEdge(1, 2, fg.ACT_CLIMB_UP, cost=2.5, ladder_id=2, trigger_x=600.0, target_y=150.0)
+    g_h9 = fg.PlatformGraph("test_h9", {1: n1, 2: n2}, [], [e_l1, e_l2])
+    fsm_h9 = fm.PlatformPatrolFSM(g_h9, fm.MotionController(fm.MockDriver(), lambda: (200.0, 255.0)))
+    k1, k2 = fsm_h9._key(e_l1), fsm_h9._key(e_l2)
+    assert k1 != k2, f"sibling ladders must have distinct keys: {k1} vs {k2}"
+    fsm_h9.edge_block_until[k1] = fsm_h9._clock() + 60.0
+    path_h9 = g_h9.find_path(1, 2, edge_penalty_fn=fsm_h9._penalty)
+    assert path_h9 is not None and len(path_h9) == 1 and path_h9[0].ladder_id == 2, (
+        f"blocking L1 must reroute to L2, got {path_h9}"
+    )
+
+    # --- P2-H10: NaN/Infinity 拦截与原子落盘 ---
+    coerced_nan = kc._coerce({
+        "timed_keys": [{"key": "a", "interval": float("nan"), "hold": float("inf"), "enabled": True}],
+        "realme_facing_ttl_s": float("nan"),
+        "human_rhythm_tau_s": float("-inf"),
+    })
+    assert math.isfinite(coerced_nan["timed_keys"][0]["hold"]) and coerced_nan["timed_keys"][0]["hold"] <= 60.0
+    assert math.isfinite(coerced_nan["timed_keys"][0]["interval"])
+    assert math.isfinite(coerced_nan["realme_facing_ttl_s"])
+    assert math.isfinite(coerced_nan["human_rhythm_tau_s"])
+
+    with tempfile.TemporaryDirectory() as td:
+        p_bad = os.path.join(td, "bad.json")
+        # atomic_write_json 必须拒绝 NaN / Infinity
+        raised_aw = False
+        try:
+            fg.atomic_write_json(p_bad, {"x": float("nan")})
+        except ValueError:
+            raised_aw = True
+        assert raised_aw, "atomic_write_json must reject NaN"
+        # _read_json_file 必须拒绝含 NaN 的文件
+        with open(p_bad, "w", encoding="utf-8") as fh:
+            fh.write('{"x": NaN}')
+        assert fg._read_json_file(p_bad) is None, "_read_json_file must reject NaN literal"
+        # load_key_config 遇到含 NaN 的文件拒绝并回退默认有限值，save_key_config 原子写且不含 NaN
+        p_kc = os.path.join(td, "kc.json")
+        with open(p_kc, "w", encoding="utf-8") as fh:
+            fh.write('{"realme_facing_ttl_s": NaN}')
+        orig_kc_path_fn = kc.key_config_path
+        try:
+            kc.key_config_path = lambda: p_kc
+            loaded_kc = kc.load_key_config()
+            assert math.isfinite(loaded_kc["realme_facing_ttl_s"])
+            kc.save_key_config({"timed_keys": [{"key": "a", "interval": 10.0, "hold": float("inf"), "enabled": True}]})
+            reloaded_kc = kc.load_key_config()
+            assert math.isfinite(reloaded_kc["timed_keys"][0]["hold"])
+        finally:
+            kc.key_config_path = orig_kc_path_fn
+
+    # --- P2-S1 & P2-S2: direction_from_state 支持 set + merge_short_platforms 生效 ---
+    assert fl.direction_from_state({"dl_dirs": {"left"}}) == -1
+    assert fl.direction_from_state({"dl_dirs": {"right"}}) == 1
+    assert fl.direction_from_state({"dl_dirs": {"left", "right"}}) == 0
+
+    frag_map = {
+        "map_id": "frag_test",
+        "footholds": [
+            {"id": 1, "x1": 0, "y1": 200, "x2": 300, "y2": 200},
+            {"id": 2, "x1": 338, "y1": 202, "x2": 368, "y2": 202},  # 宽度 30px < 60px，间隔 38px (> MERGE_GAP=20)
+        ],
+        "ladders": [],
+    }
+    g_nomerge = fg.PlatformGraphBuilder(merge_short_platforms=False).build(frag_map)
+    g_merge = fg.PlatformGraphBuilder(merge_short_platforms=True).build(frag_map)
+    assert len(g_nomerge.nodes) == 2 and len(g_merge.nodes) == 1, (
+        f"merge_short_platforms failed: nomerge={len(g_nomerge.nodes)}, merge={len(g_merge.nodes)}"
+    )
+
+    print("[PASS] regression: Part 2 audit fixes (P2-B1/B2/H1~H10/S1/S2)")
+
+
 def main() -> int:
     _step_py_compile()
     _step_builtin_selftests()
@@ -878,9 +1239,11 @@ def main() -> int:
     _test_p9_coordinator()
     _test_non_blocking_fsm()
     _test_security_boundary_fixes()
+    _test_part2_audit_fixes()
     print("ALL PATROL REGRESSION TESTS PASSED.")
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

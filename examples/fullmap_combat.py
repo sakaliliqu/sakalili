@@ -488,21 +488,39 @@ class LootPlanner:
         self.max_attempts = max(1, int(max_attempts))
         # 有新鲜怪物贴脸时先打怪再捡物（不影响攻击优先级）
         self.attack_priority_px = max(0.0, float(attack_priority_px))
+        # P2-B2: _attempts 存 (count, last_ts)，超过 drop_ttl_s 自动失效重置，
+        # 避免按 16px 分桶的屏幕 X 位置整局被永久禁捡。
         self._attempts = {}
+
+    def _attempt_count(self, key: str, now: float) -> int:
+        rec = self._attempts.get(key)
+        if rec is None:
+            return 0
+        if isinstance(rec, tuple):
+            cnt, ts = rec
+            if ts is not None and (float(now) - float(ts)) > self.drop_ttl_s:
+                self._attempts.pop(key, None)
+                return 0
+            return int(cnt)
+        return int(rec)
 
     def candidates(self, drops, player, now: float):
         px = float(player[0])
+        now_f = float(now)
+        # 顺手清理已过期的尝试记录
+        for k in list(self._attempts.keys()):
+            self._attempt_count(k, now_f)
         out = []
         for drop in drops or []:
             try:
                 x = float(drop.get("x"))
-                born = float(drop.get("ts", now))
+                born = float(drop.get("ts", now_f))
             except (TypeError, ValueError):
                 continue
-            if now - born > self.drop_ttl_s:
+            if now_f - born > self.drop_ttl_s:
                 continue
             key = str(drop.get("id", "%d" % round(x)))
-            if self._attempts.get(key, 0) >= self.max_attempts:
+            if self._attempt_count(key, now_f) >= self.max_attempts:
                 continue
             out.append({"id": key, "x": x, "dist": abs(x - px),
                         "drop": drop})
@@ -528,11 +546,20 @@ class LootPlanner:
                     "hold": 0.0}
         return {"action": "walk", "walk_to": float(target["x"]), "press": None}
 
-    def note_attempt(self, target_id: str) -> bool:
-        """记一次拾取尝试；返回 False 表示该目标放弃。"""
+    def note_attempt(self, target_id: str, now: float | None = None) -> bool:
+        """记一次拾取尝试；返回 False 表示该目标暂放弃（过 drop_ttl_s 后自动重置）。"""
         key = str(target_id)
-        self._attempts[key] = self._attempts.get(key, 0) + 1
-        return self._attempts[key] < self.max_attempts
+        ts = float(now) if now is not None else None
+        prev = self._attempts.get(key)
+        if isinstance(prev, tuple):
+            cnt, old_ts = prev
+            if ts is not None and old_ts is not None and (ts - old_ts) > self.drop_ttl_s:
+                cnt = 0
+        else:
+            cnt = int(prev or 0)
+        cnt += 1
+        self._attempts[key] = (cnt, ts)
+        return cnt < self.max_attempts
 
     def confirm(self, target_id: str, drops) -> bool:
         """目标从掉落列表消失即认为拾取成功。"""

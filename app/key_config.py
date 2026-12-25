@@ -9,11 +9,33 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 
 from .paths import app_dir
 
 KEY_CONFIG_NAME = "key_config.json"
+
+
+def _reject_json_constant(const: str):
+    """P2-H10: 拒绝 JSON 中非标准 NaN / Infinity / -Infinity 常量。"""
+    raise ValueError(f"非法 JSON 浮点常量: {const}")
+
+
+def _finite_float(val, default: float, lo: float | None = None,
+                  hi: float | None = None) -> float:
+    """将 val 转为有限浮点并夹取到 [lo, hi]；NaN / Inf / 非法类型回退 default。"""
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(v):
+        return float(default)
+    if lo is not None:
+        v = max(float(lo), v)
+    if hi is not None:
+        v = min(float(hi), v)
+    return v
 
 DEFAULT_KEY_CONFIG = {
     "attack_key": "z",
@@ -343,7 +365,15 @@ def _coerce(data) -> dict:
         _v = data[_name]
         if isinstance(_def, list):
             if isinstance(_v, (list, tuple)):
-                out[_name] = list(_v)
+                _clean_list = []
+                _bad = False
+                for _item in _v:
+                    if isinstance(_item, float) and not math.isfinite(_item):
+                        _bad = True
+                        break
+                    _clean_list.append(_item)
+                if not _bad:
+                    out[_name] = _clean_list
         elif isinstance(_def, bool):
             if isinstance(_v, str):
                 out[_name] = _v.strip().lower() in ("1", "true", "yes", "on")
@@ -351,7 +381,10 @@ def _coerce(data) -> dict:
                 out[_name] = bool(_v)
         else:
             try:
-                out[_name] = type(_def)(_v)
+                _cv = type(_def)(_v)
+                if isinstance(_cv, float) and not math.isfinite(_cv):
+                    continue
+                out[_name] = _cv
             except (TypeError, ValueError):
                 pass
     out["fullmap_map_id"] = str(data.get("fullmap_map_id") or "").strip()[:32]
@@ -685,6 +718,8 @@ def _coerce(data) -> dict:
             a, b = float(raw[0]), float(raw[1])
         except (TypeError, ValueError):
             return
+        if not (math.isfinite(a) and math.isfinite(b)):
+            return
         a = max(lo, min(hi, a))
         b = max(lo, min(hi, b))
         if b < a:
@@ -698,11 +733,8 @@ def _coerce(data) -> dict:
         _pair(_field, 0.0, 2000.0)
     for _field, _hi in (("human_turn_overshoot_tap_ms", 200.0),
                         ("realme_facing_ttl_s", 10.0)):
-        try:
-            out[_field] = max(
-                0.0, min(_hi, float(data.get(_field, out[_field]))))
-        except (TypeError, ValueError):
-            pass
+        out[_field] = _finite_float(
+            data.get(_field, out[_field]), out[_field], 0.0, _hi)
     rng = data.get("attack_range")
     if isinstance(rng, dict):
         # 旧版兼容：如果有 left/right 但没有 forward，取 max(left,right) 作为 forward
@@ -733,14 +765,10 @@ def _coerce(data) -> dict:
             raw = slots[i] if i < len(slots) and isinstance(slots[i], dict) else {}
             base["enabled"] = bool(raw.get("enabled", base["enabled"]))
             base["key"] = str(raw.get("key", base["key"]) or base["key"]).strip().lower()
-            try:
-                base["hold"] = max(0.0, float(raw.get("hold", base["hold"])))
-            except (TypeError, ValueError):
-                pass
-            try:
-                base["interval"] = max(0.01, float(raw.get("interval", base["interval"])))
-            except (TypeError, ValueError):
-                pass
+            # P2-H10: 严禁 hold=inf/NaN 永久按死按键（上限 60s）
+            base["hold"] = _finite_float(raw.get("hold", base["hold"]), base["hold"], 0.0, 60.0)
+            base["interval"] = _finite_float(
+                raw.get("interval", base["interval"]), base["interval"], 0.01, 86400.0)
             merged.append(base)
         out["timed_keys"] = merged
     # 双层挂机：绳子列表（新格式，支持多根）；旧版单根 rope_line 自动迁移
@@ -754,9 +782,12 @@ def _coerce(data) -> dict:
                 p1, p2 = r.get("p1"), r.get("p2")
                 if not p1 or not p2:
                     continue
+                vals = (float(p1[0]), float(p1[1]), float(p2[0]), float(p2[1]))
+                if not all(math.isfinite(v) for v in vals):
+                    continue
                 ropes_out.append({
-                    "p1": [float(p1[0]), float(p1[1])],
-                    "p2": [float(p2[0]), float(p2[1])],
+                    "p1": [vals[0], vals[1]],
+                    "p2": [vals[2], vals[3]],
                     "zone_w": int(r.get("zone_w") or 0),
                     "zone_h": int(r.get("zone_h") or 0),
                 })
@@ -765,12 +796,15 @@ def _coerce(data) -> dict:
     rope = data.get("rope_line") if isinstance(data, dict) else None
     if not ropes_out and isinstance(rope, dict) and rope.get("p1") and rope.get("p2"):
         try:
-            ropes_out.append({
-                "p1": [float(rope["p1"][0]), float(rope["p1"][1])],
-                "p2": [float(rope["p2"][0]), float(rope["p2"][1])],
-                "zone_w": int(rope.get("zone_w") or 0),
-                "zone_h": int(rope.get("zone_h") or 0),
-            })
+            vals = (float(rope["p1"][0]), float(rope["p1"][1]),
+                    float(rope["p2"][0]), float(rope["p2"][1]))
+            if all(math.isfinite(v) for v in vals):
+                ropes_out.append({
+                    "p1": [vals[0], vals[1]],
+                    "p2": [vals[2], vals[3]],
+                    "zone_w": int(rope.get("zone_w") or 0),
+                    "zone_h": int(rope.get("zone_h") or 0),
+                })
         except (TypeError, ValueError, IndexError):
             pass
     if ropes_out:
@@ -784,9 +818,11 @@ def _coerce(data) -> dict:
             if not isinstance(t, dict):
                 continue
             try:
+                tx_v, ty_v = float(t.get("x") or 0), float(t.get("y") or 0)
+                if not (math.isfinite(tx_v) and math.isfinite(ty_v)):
+                    continue
                 tps_out.append({
-                    "x": float(t.get("x") or 0),
-                    "y": float(t.get("y") or 0),
+                    "x": tx_v, "y": ty_v,
                     "zone_w": int(t.get("zone_w") or 0),
                     "zone_h": int(t.get("zone_h") or 0),
                 })
@@ -802,9 +838,11 @@ def _coerce(data) -> dict:
             if not isinstance(t, dict):
                 continue
             try:
+                dx_v, dy_v = float(t.get("x") or 0), float(t.get("y") or 0)
+                if not (math.isfinite(dx_v) and math.isfinite(dy_v)):
+                    continue
                 dps_out.append({
-                    "x": float(t.get("x") or 0),
-                    "y": float(t.get("y") or 0),
+                    "x": dx_v, "y": dy_v,
                     "zone_w": int(t.get("zone_w") or 0),
                     "zone_h": int(t.get("zone_h") or 0),
                 })
@@ -820,11 +858,12 @@ def _coerce(data) -> dict:
             if not isinstance(z, dict):
                 continue
             try:
+                zv = (float(z.get("x") or 0), float(z.get("y") or 0),
+                      float(z.get("w") or 0), float(z.get("h") or 0))
+                if not all(math.isfinite(v) for v in zv):
+                    continue
                 zones_out.append({
-                    "x": float(z.get("x") or 0),
-                    "y": float(z.get("y") or 0),
-                    "w": float(z.get("w") or 0),
-                    "h": float(z.get("h") or 0),
+                    "x": zv[0], "y": zv[1], "w": zv[2], "h": zv[3],
                     "zone_w": int(z.get("zone_w") or 0),
                     "zone_h": int(z.get("zone_h") or 0),
                 })
@@ -836,24 +875,26 @@ def _coerce(data) -> dict:
     fence = data.get("combat_fence") if isinstance(data, dict) else None
     if isinstance(fence, dict):
         try:
+            fx = float(fence.get("x") or 0)
+            fy = float(fence.get("y") or 0)
             fw, fh = float(fence.get("w") or 0), float(fence.get("h") or 0)
-            if fw >= 2 and fh >= 2:
+            if (all(math.isfinite(v) for v in (fx, fy, fw, fh))
+                    and fw >= 2 and fh >= 2):
                 out["combat_fence"] = {
-                    "x": float(fence.get("x") or 0),
-                    "y": float(fence.get("y") or 0),
-                    "w": fw, "h": fh,
+                    "x": fx, "y": fy, "w": fw, "h": fh,
                     "zone_w": int(fence.get("zone_w") or 0),
                     "zone_h": int(fence.get("zone_h") or 0),
                     "map_id": str(fence.get("map_id") or "")[:32],
                 }
                 if all(fence.get(k) is not None for k in
                        ("world_x", "world_y", "world_w", "world_h")):
-                    out["combat_fence"].update(
-                        world_x=float(fence["world_x"]),
-                        world_y=float(fence["world_y"]),
-                        world_w=float(fence["world_w"]),
-                        world_h=float(fence["world_h"]),
-                        world_map_id=str(fence.get("world_map_id") or "")[:32])
+                    wv = (float(fence["world_x"]), float(fence["world_y"]),
+                          float(fence["world_w"]), float(fence["world_h"]))
+                    if all(math.isfinite(v) for v in wv):
+                        out["combat_fence"].update(
+                            world_x=wv[0], world_y=wv[1],
+                            world_w=wv[2], world_h=wv[3],
+                            world_map_id=str(fence.get("world_map_id") or "")[:32])
         except (TypeError, ValueError):
             out["combat_fence"] = None
     _vmode = str(data.get("vital_mode") or out.get("vital_mode", "color")).strip().lower()
@@ -869,21 +910,21 @@ def _coerce(data) -> dict:
 
 
 def load_key_config() -> dict:
-    """读取配置；文件不存在 / 损坏时返回默认值。"""
+    """读取配置；文件不存在 / 损坏 / 含 NaN/Infinity 时返回默认值。"""
     try:
         with open(key_config_path(), "r", encoding="utf-8") as fh:
-            return _coerce(json.load(fh))
+            return _coerce(json.load(fh, parse_constant=_reject_json_constant))
     except (OSError, ValueError):
         return _coerce(None)
 
 
 def save_key_config(data: dict) -> None:
-    """原子写入配置；失败只抛 OSError，由调用方记日志。"""
+    """原子写入配置（禁止 NaN/Infinity）；失败只抛 OSError/ValueError，由调用方记日志。"""
     payload = _coerce(data)
     path = key_config_path()
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
+        json.dump(payload, fh, ensure_ascii=False, indent=2, allow_nan=False)
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)

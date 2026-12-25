@@ -29,6 +29,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import threading
 import time
 from ctypes import wintypes
 
@@ -147,7 +148,7 @@ class BITMAPINFO(ctypes.Structure):
                 ("bmiColors", wintypes.DWORD * 3)]
 
 
-_dpi_done = False
+_dpi_local = threading.local()
 
 
 def enable_dpi_awareness() -> None:
@@ -162,11 +163,10 @@ def enable_dpi_awareness() -> None:
 
 
 def _ensure_thread_dpi() -> None:
-    """当前线程切到 PER_MONITOR_AWARE_V2，保证 GetClientRect/ClientToScreen 是物理像素。"""
-    global _dpi_done
-    if _dpi_done:
+    """P2-H2: 每条线程独立切到 PER_MONITOR_AWARE_V2，保证子线程抓屏也是物理像素。"""
+    if getattr(_dpi_local, "done", False):
         return
-    _dpi_done = True
+    _dpi_local.done = True
     try:
         user32.SetThreadDpiAwarenessContext(
             ctypes.c_void_p(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))

@@ -353,15 +353,19 @@ class ShadowLocator:
 
 
 def direction_from_state(state: dict) -> int:
-    """从脚本状态推断当前水平方向输入（-1/0/+1）。"""
+    """从脚本状态推断当前水平方向输入（-1/0/+1），兼容 dict 与 set/list/tuple（P2-S1）。"""
+    left = False
+    right = False
     for key in ("dl_dirs", "dir_keys", "held_dirs"):
         val = state.get(key)
         if isinstance(val, dict):
-            left = bool(val.get("left") or val.get("-1"))
-            right = bool(val.get("right") or val.get("1"))
-            if left and not right:
-                return -1
-            if right and not left:
-                return 1
-            return 0
+            left = left or bool(val.get("left") or val.get("-1"))
+            right = right or bool(val.get("right") or val.get("1"))
+        elif isinstance(val, (set, frozenset, list, tuple)):
+            left = left or ("left" in val or "-1" in val or -1 in val)
+            right = right or ("right" in val or "1" in val or 1 in val)
+    if left and not right:
+        return -1
+    if right and not left:
+        return 1
     return 0

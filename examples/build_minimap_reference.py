@@ -398,8 +398,12 @@ def build(map_id: str, prefix: str = "", seq_dirs=None, width=1200, origin=300,
     if not ok:
         raise SystemExit("参考图编码失败")
     buf.tofile(png)
-    with open(js, "w", encoding="utf-8") as fp:
-        json.dump(meta, fp, ensure_ascii=False, indent=2)
+    tmp_js = js + ".tmp"
+    with open(tmp_js, "w", encoding="utf-8") as fp:
+        json.dump(meta, fp, ensure_ascii=False, indent=2, allow_nan=False)
+        fp.flush()
+        os.fsync(fp.fileno())
+    os.replace(tmp_js, js)
     print(f"[参考图] 输出 {png}（{width_px}×{ref.shape[0]} 面板px）")
     print(f"[参考图] 元数据 {js}")
     return meta

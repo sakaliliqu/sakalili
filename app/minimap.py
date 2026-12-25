@@ -745,6 +745,7 @@ class MinimapTracker:
         self._last_me: dict | None = None
         self._misses = 0
         self._tpl: dict | None = None
+        self._static_decoy_hits: dict[tuple[int, int], int] = {}
 
     def reset(self) -> None:
         self._zone = None
@@ -753,12 +754,14 @@ class MinimapTracker:
         self._last_me = None
         self._misses = 0
         self._tpl = None
+        self._static_decoy_hits = {}
 
-    def detect(self, frame: np.ndarray, zone, center_hint=None) -> dict:
-        """center_hint=(cx,cy)：卷轴小地图里「自己」永远画在视窗中心附近。
+    def detect(self, frame: np.ndarray, zone, center_hint=None,
+               bg_yellow_mask=None) -> dict:
+        """center_hint=(cx,cy)：卷轴小地图里「自己」在非触边时画在视窗中心附近。
 
-        宿主管线在「地图比窗口大、小地图会滚动」时传入面板中心；
-        静止标记/其他玩家分布在四周，靠它把「自己」和诱饵区分开。
+        宿主管线在「地图比窗口大、小地图会滚动且未触边」时传入面板中心；
+        静止标记/其他玩家分布在四周，靠它与静态诱饵抑制区分开。
         """
         z = tuple(int(v) for v in zone) if zone is not None else None
         if z != self._zone:
@@ -767,6 +770,7 @@ class MinimapTracker:
             self._last_me = None
             self._misses = 0
             self._tpl = None
+            self._static_decoy_hits = {}
         self._center_hint = (tuple(float(v) for v in center_hint)
                              if center_hint else None)
 
@@ -785,25 +789,39 @@ class MinimapTracker:
         fh, fw = frame.shape[:2]
         zx, zy, zw, zh = z
         zw, zh = min(zw, fw - max(0, zx)), min(zh, fh - max(0, zy))
+        # P2-H4: 若提供底图静态黄色掩膜（来自 MinimapReference / canvas 对齐窗口），
+        # 先滤除落在静态黄色地形/装饰上的假黄点候选（若全被滤掉则保留原列表作兜底）。
+        if bg_yellow_mask is not None and me_candidates:
+            try:
+                mh, mw = bg_yellow_mask.shape[:2]
+                filtered = []
+                for m in me_candidates:
+                    lx = int(round(float(m.get("cx", 0.0))))
+                    ly = int(round(float(m.get("cy", 0.0))))
+                    if 0 <= lx < mw and 0 <= ly < mh and bool(bg_yellow_mask[ly, lx]):
+                        continue
+                    filtered.append(m)
+                if filtered:
+                    me_candidates = filtered
+            except Exception:
+                pass
         area_min = max(8, int(round(zw * zh * 0.00045)))
         area_max = max(60, int(round(zw * zh * 0.004)))
         me = None
-        # 中心先验（#51）：卷轴小地图里「自己」固定画在视窗中心附近，
-        # 其他玩家/静态标记散布四周。中心附近有合格黄菱形时优先取它，
-        # 比帧间连续性更可靠（两个黄点贴到一起时连续性会被带偏）。
-        if self._center_hint is not None and me_candidates:
-            _near = min(me_candidates, key=lambda m: (
-                (float(m.get("cx", 0)) - self._center_hint[0]) ** 2
-                + (float(m.get("cy", 0)) - self._center_hint[1]) ** 2))
-            _d = ((float(_near.get("cx", 0)) - self._center_hint[0]) ** 2
-                  + (float(_near.get("cy", 0)) - self._center_hint[1]) ** 2) ** 0.5
-            # 冷启动（还没有跟踪历史）直接取离中心最近的候选，不受容差限制；
-            # 已有历史时只接受中心附近的（±ME_CENTER_TOL），否则交给连续性兜底。
-            if _d <= (ME_CENTER_TOL if self._prev is not None else 1e9):
-                me = _near
+        # P2-H4: 若上一帧已稳定跟踪到面板边缘 25% 区域（卷轴触边时真黄点自然离开面板中心），
+        # 禁用中心先验与中心纠偏，防止把边缘真黄点强行拉回中央的静止黄灯泡/黄砖。
+        _prev_near_edge = False
+        if self._prev is not None and zw > 0 and zh > 0:
+            _px0 = float(self._prev[0])
+            _py0 = float(self._prev[1])
+            _prev_near_edge = (
+                _px0 <= zw * 0.25 or _px0 >= zw * 0.75
+                or _py0 <= zh * 0.25 or _py0 >= zh * 0.75
+            )
+        _eff_center_hint = None if _prev_near_edge else self._center_hint
         # 位置预测（#50）：用上一帧速度外推，再按收紧后的窗口门控。
-        # 小地图上常有多个黄点（其他玩家/任务标记），之前以 ±24px 方窗找最近者，
-        # 相邻目标相距 10~20px 时就会被顺走，黄点跳到别人身上、world 偏几千像素。
+        # P2-H4: 已建立连续跟踪时优先匹配 local（局部连续性），避免卷轴触边、真黄点
+        # 刚离开中心区时被中心静止黄灯泡抢锁；仅在冷启动或局部丢锁时才使用 center_hint。
         pred = None
         if self._prev is not None:
             pred = (float(self._prev[0]) + float(self._vel[0]),
@@ -813,12 +831,30 @@ class MinimapTracker:
             local = [m for m in me_candidates
                      if abs(float(m.get("cx", 0)) - pred[0]) <= ME_LOCAL_WINDOW_PX
                      and abs(float(m.get("cy", 0)) - pred[1]) <= ME_LOCAL_WINDOW_PX]
-        if me is None and local:
+        if local:
             me = min(local, key=lambda m: (
                 ((float(m["cx"]) - pred[0]) ** 2
                  + (float(m["cy"]) - pred[1]) ** 2) ** 0.5,
                 -float(m.get("conf", 0.0))))
-        elif me is None and pred is not None:
+        elif _eff_center_hint is not None and me_candidates:
+            # 过滤长期静止在原地的已知诱饵（出现 ≥90 帧且非本帧唯一候选）
+            _non_decoy = [
+                m for m in me_candidates
+                if self._static_decoy_hits.get(
+                    (int(round(float(m.get("cx", 0)))),
+                     int(round(float(m.get("cy", 0))))), 0) < 90
+            ] or me_candidates
+            _near = min(_non_decoy, key=lambda m: (
+                (float(m.get("cx", 0)) - _eff_center_hint[0]) ** 2
+                + (float(m.get("cy", 0)) - _eff_center_hint[1]) ** 2))
+            _d = ((float(_near.get("cx", 0)) - _eff_center_hint[0]) ** 2
+                  + (float(_near.get("cy", 0)) - _eff_center_hint[1]) ** 2) ** 0.5
+            # 冷启动（还没有跟踪历史）直接取离中心最近的候选，不受容差限制；
+            # 已有历史时只接受中心附近的（±ME_CENTER_TOL），否则交给模板/放宽补搜。
+            if _d <= (ME_CENTER_TOL if self._prev is not None else 1e9):
+                me = _near
+
+        if me is None and pred is not None:
             # 掩膜模板动态追踪：预测位置附近匹配，≥0.92 才锁定。
             # 形变/半遮挡帧由它接住，颜色判据继续作为下一层兜底。
             me = None
@@ -834,41 +870,69 @@ class MinimapTracker:
                                               area_min, area_max)
             if me is None and self._misses >= ME_MAX_MISSES:
                 # 已确认丢失（上帧位置不可靠）：整块小地图放宽条件重捕获。
-                # 之前这里只在上帧 ±24px 内找，菱形跑出窗口后就再也接不回来，
-                # 只能等它自己重新满足正常判据——表现为「隔几秒丢一次又恢复」。
                 me = _detect_me_global_relaxed(frame, z, area_min, area_max,
                                                prefer=pred)
             if me is None and me_candidates:
-                me = max(me_candidates, key=lambda m: float(m.get("conf", 0.0)))
-        elif me_candidates:
-            if self._center_hint is not None:
-                me = min(me_candidates, key=lambda m: (
-                    (float(m.get("cx", 0)) - self._center_hint[0]) ** 2
-                    + (float(m.get("cy", 0)) - self._center_hint[1]) ** 2))
+                _non_decoy = [
+                    m for m in me_candidates
+                    if self._static_decoy_hits.get(
+                        (int(round(float(m.get("cx", 0)))),
+                         int(round(float(m.get("cy", 0))))), 0) < 90
+                ] or me_candidates
+                me = max(_non_decoy, key=lambda m: float(m.get("conf", 0.0)))
+        elif me is None and me_candidates:
+            _non_decoy = [
+                m for m in me_candidates
+                if self._static_decoy_hits.get(
+                    (int(round(float(m.get("cx", 0)))),
+                     int(round(float(m.get("cy", 0))))), 0) < 90
+            ] or me_candidates
+            if _eff_center_hint is not None:
+                me = min(_non_decoy, key=lambda m: (
+                    (float(m.get("cx", 0)) - _eff_center_hint[0]) ** 2
+                    + (float(m.get("cy", 0)) - _eff_center_hint[1]) ** 2))
             else:
-                me = max(me_candidates, key=lambda m: float(m.get("conf", 0.0)))
+                me = max(_non_decoy, key=lambda m: float(m.get("conf", 0.0)))
 
         if me is None and self._prev is None:
             # 冷启动补搜：还没有任何历史位置时，正常判据失败（菱形刚移动/被
             # 抗锯齿改写）就整块小地图放宽找一次；命中后写入 _prev/_last_me，
             # 后续帧自动回到局部优先跟踪。卷轴图优先取离视窗中心最近的候选。
             me = _detect_me_global_relaxed(frame, z, area_min, area_max,
-                                           prefer=self._center_hint)
+                                           prefer=_eff_center_hint)
 
-        # 中心纠偏（#51）：连续跟踪也有被诱饵带偏的时候（两个黄点靠得很近）。
-        # 卷轴图里「自己」必在视窗中心附近，若当前结果已偏离中心，就整块重找
-        # 离中心最近的合格菱形；只有它确实落在中心容差内才替换。
-        if self._center_hint is not None and me is not None:
-            _cx = float(me.get("cx", 0.0)) - self._center_hint[0]
-            _cy = float(me.get("cy", 0.0)) - self._center_hint[1]
+        # 中心纠偏（#51）：仅在非触边且当前结果未处于连续局部跟踪时生效（P2-H4）。
+        if _eff_center_hint is not None and me is not None and not local:
+            _cx = float(me.get("cx", 0.0)) - _eff_center_hint[0]
+            _cy = float(me.get("cy", 0.0)) - _eff_center_hint[1]
             if (_cx * _cx + _cy * _cy) ** 0.5 > ME_CENTER_TOL:
                 _cand = _detect_me_global_relaxed(frame, z, area_min, area_max,
-                                                  prefer=self._center_hint)
+                                                  prefer=_eff_center_hint)
                 if _cand is not None:
-                    _dx = float(_cand.get("cx", 0.0)) - self._center_hint[0]
-                    _dy = float(_cand.get("cy", 0.0)) - self._center_hint[1]
+                    _dx = float(_cand.get("cx", 0.0)) - _eff_center_hint[0]
+                    _dy = float(_cand.get("cy", 0.0)) - _eff_center_hint[1]
                     if (_dx * _dx + _dy * _dy) ** 0.5 <= ME_CENTER_TOL:
                         me = _cand
+
+        # P2-H4: 更新静止诱饵计数器（仅统计与当前选中的 me 明显分离的静止黄点）
+        if me is not None and len(me_candidates) > 1:
+            _sel_x, _sel_y = float(me.get("cx", 0.0)), float(me.get("cy", 0.0))
+            _seen_decoys = set()
+            for _m in me_candidates:
+                _mx, _my = float(_m.get("cx", 0.0)), float(_m.get("cy", 0.0))
+                if abs(_mx - _sel_x) <= 4.0 and abs(_my - _sel_y) <= 4.0:
+                    continue
+                _k = (int(round(_mx)), int(round(_my)))
+                _seen_decoys.add(_k)
+                self._static_decoy_hits[_k] = min(
+                    600, self._static_decoy_hits.get(_k, 0) + 1)
+            for _k in list(self._static_decoy_hits.keys()):
+                if _k not in _seen_decoys:
+                    _nv = self._static_decoy_hits[_k] - 2
+                    if _nv <= 0:
+                        self._static_decoy_hits.pop(_k, None)
+                    else:
+                        self._static_decoy_hits[_k] = _nv
 
         # 粘连保护（#51）：两个黄点被 3×3 闭运算粘成一团时，质心会被拉向另一个点，
         # 表现为黄点「慢慢飘到别人身上」。和模板尺寸差太多时宁可沿用上帧位置。
