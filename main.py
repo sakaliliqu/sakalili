@@ -152,6 +152,26 @@ def main() -> int:
             pass
 
     _register_console_ctrl_handler(_on_console_close)
+    try:
+        import signal as _sig
+
+        def _on_main_signal(_signum, _frame):
+            _on_console_close()
+            try:
+                app.quit()
+            except Exception:
+                pass
+            raise SystemExit(0)
+
+        for _sname in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            _s = getattr(_sig, _sname, None)
+            if _s is not None:
+                try:
+                    _sig.signal(_s, _on_main_signal)
+                except (OSError, ValueError, RuntimeError):
+                    pass
+    except Exception:
+        pass
     window.showMaximized()
     return app.exec()
 

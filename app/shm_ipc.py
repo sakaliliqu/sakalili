@@ -134,7 +134,8 @@ class ShmChannelWriter:
             return False
         try:
             raw = json.dumps(
-                payload, ensure_ascii=False, separators=(",", ":")
+                payload, ensure_ascii=False, separators=(",", ":"),
+                allow_nan=False,
             ).encode("utf-8")
         except (TypeError, ValueError):
             with self._lock:
@@ -250,7 +251,11 @@ class ShmChannelReader:
                         continue
                     if (zlib.crc32(raw) & 0xFFFFFFFF) != crc:
                         continue
-                    data = json.loads(raw.decode("utf-8"))
+                    data = json.loads(
+                        raw.decode("utf-8"),
+                        parse_constant=lambda c: (_ for _ in ()).throw(
+                            ValueError(f"非法浮点常量: {c}")),
+                    )
                     if isinstance(data, dict):
                         return seq1, data
                     return None

@@ -394,7 +394,7 @@ def _coerce(data) -> dict:
         _whitelist = data.get(_wl_key)
         if isinstance(_whitelist, dict):
             clean = {}
-            for _mid, _raw_ids in list(_whitelist.items())[:16]:
+            for _mid, _raw_ids in list(_whitelist.items())[:512]:
                 _mid_s = str(_mid or "").strip()[:32]
                 if not _mid_s or not isinstance(_raw_ids, (list, tuple, set)):
                     continue
@@ -411,7 +411,7 @@ def _coerce(data) -> dict:
     _blacklist = data.get("fullmap_platform_blacklist")
     if isinstance(_blacklist, dict):
         clean = {}
-        for _mid, _ent in list(_blacklist.items())[:16]:
+        for _mid, _ent in list(_blacklist.items())[:512]:
             _mid_s = str(_mid or "").strip()[:32]
             if not _mid_s or not isinstance(_ent, dict):
                 continue

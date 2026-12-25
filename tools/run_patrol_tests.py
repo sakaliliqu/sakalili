@@ -37,10 +37,13 @@ if EX_DIR not in sys.path:
 
 def _step_py_compile() -> None:
     files = [
+        "main.py",
         "app/key_config.py",
         "app/coords.py",
         "app/minimap.py",
+        "app/minimap_reference.py",
         "app/window_capture.py",
+        "app/script_host.py",
         "app/main_window.py",
         "app/main_window_patrol.py",
         "app/vitals.py",
@@ -49,6 +52,7 @@ def _step_py_compile() -> None:
         "app/live_results.py",
         "app/fullmap_canvas_panel.py",
         "app/serial_input.py",
+        "examples/demo_auto_flow.py",
         "examples/fullmap_scroll.py",
         "examples/build_minimap_reference.py",
         "examples/fullmap_graph.py",
@@ -1509,6 +1513,113 @@ def _test_part2_audit_fixes() -> None:
     assert _eval_center_hint(300, 200, 128, 80, 1.0, (0.0, 40.0)) is None
     # 横卷 + 纵微卷（仅多 6px < 15% 面板高=12px）：横向居中 (ox=60)，纵向顶边 (oy=0) -> 保留 center_hint
     assert _eval_center_hint(300, 86, 128, 80, 1.0, (60.0, 0.0)) == (64.0, 40.0)
+
+    # --- 二审新增 1: shm_ipc 拒绝 NaN / Infinity ---
+    import app.shm_ipc as shm_mod
+    _shm_name = f"patrol_nan_test_{os.getpid()}"
+    _sw = shm_mod.ShmChannelWriter(_shm_name, size=4096)
+    try:
+        assert _sw.write_json({"ok": 1.0}) is True
+        assert _sw.write_json({"bad": float("nan")}) is False
+        assert _sw.write_json({"bad": float("inf")}) is False
+    finally:
+        _sw.close()
+
+    # --- 二审新增 2: key_config 超过 16 张图的拉黑/白名单不截断 ---
+    _bl25 = {f"map_{i}": {"platforms": [1, 2], "ladders": [3]} for i in range(25)}
+    _wl25 = {f"map_{i}": [1, 2, 3] for i in range(25)}
+    _c25 = kc._coerce({
+        "fullmap_platform_blacklist": _bl25,
+        "fullmap_platform_whitelist": _wl25,
+    })
+    assert len(_c25["fullmap_platform_blacklist"]) == 25, (
+        f"blacklist truncated below 25 maps: {len(_c25['fullmap_platform_blacklist'])}"
+    )
+    assert len(_c25["fullmap_platform_whitelist"]) == 25, (
+        f"whitelist truncated below 25 maps: {len(_c25['fullmap_platform_whitelist'])}"
+    )
+
+    # --- 二审新增 3: MinimapReference.locate 容忍 ±2px 自动框选抖动并校正裁切偏移 ---
+    _stubbed_np4 = False
+    _stubbed_cv4 = False
+    if "numpy" not in sys.modules:
+        try:
+            import numpy as _np_check4  # noqa: F401
+        except ImportError:
+            _np_stub4 = types.ModuleType("numpy")
+            _np_stub4.ndarray = object
+            _np_stub4.float32 = float
+            _np_stub4.nan_to_num = lambda a, **_kw: a
+            sys.modules["numpy"] = _np_stub4
+            _stubbed_np4 = True
+    if "cv2" not in sys.modules:
+        try:
+            import cv2 as _cv_check4  # noqa: F401
+        except ImportError:
+            sys.modules["cv2"] = types.ModuleType("cv2")
+            _stubbed_cv4 = True
+    import app.minimap_reference as mr_mod
+    _orig_tp4, _orig_cv4 = mr_mod._terrain_pair, mr_mod.cv2
+    _orig_sub4, _orig_suby4 = mr_mod._sub, mr_mod._sub_y
+    try:
+        class _FakeArr:
+            def __init__(self, h, w, val=1.0):
+                self.shape = (h, w)
+                self.size = h * w
+                self._val = val
+            def __getitem__(self, sl):
+                if isinstance(sl, tuple) and len(sl) == 2:
+                    r0 = sl[0].start or 0
+                    r1 = sl[0].stop if sl[0].stop is not None else self.shape[0]
+                    c0 = sl[1].start or 0
+                    c1 = sl[1].stop if sl[1].stop is not None else self.shape[1]
+                    return _FakeArr(max(0, r1 - r0), max(0, c1 - c0), self._val)
+                return self
+            def __setitem__(self, _k, _v):
+                pass
+            def __gt__(self, _other):
+                return self
+            def astype(self, _t):
+                return self
+            def sum(self):
+                return float(self.size)
+            def copy(self):
+                return _FakeArr(self.shape[0], self.shape[1], 0.1)
+            def max(self):
+                return 0.1
+
+        mr_mod.cv2 = types.SimpleNamespace(
+            TM_CCORR_NORMED=1,
+            matchTemplate=lambda _img, _tpl, _m, mask=None: _FakeArr(20, 20),
+            minMaxLoc=lambda _res: (0.0, 0.96, (0, 0), (10, 5)),
+        )
+        mr_mod._terrain_pair = lambda rgb: (_FakeArr(rgb.shape[0], rgb.shape[1]),
+                                            _FakeArr(rgb.shape[0], rgb.shape[1]))
+        mr_mod._sub = lambda *_a: 0.0
+        mr_mod._sub_y = lambda *_a: 0.0
+
+        _ref = object.__new__(mr_mod.MinimapReference)
+        _ref.gray = _FakeArr(80, 120)
+        _ref.box_w = 40
+        _ref.box_h = 30
+        # +2px / +1px 抖动 -> dx_crop=(42-40)//2=1, dy_crop=(31-30)//2=0 -> 返回 (10-1, 5-0)
+        _got_jitter = _ref.locate(_FakeArr(31, 42))
+        assert _got_jitter is not None and _got_jitter["x"] == 9.0 and _got_jitter["y"] == 5.0, (
+            f"MinimapReference +-2px jitter failed: {_got_jitter}"
+        )
+        # +3px 超出容差 -> 必须返回 None
+        assert _ref.locate(_FakeArr(30, 43)) is None, "MinimapReference must reject >2px diff"
+    finally:
+        mr_mod._terrain_pair = _orig_tp4
+        mr_mod.cv2 = _orig_cv4
+        mr_mod._sub = _orig_sub4
+        mr_mod._sub_y = _orig_suby4
+        if _stubbed_np4:
+            sys.modules.pop("numpy", None)
+        if _stubbed_cv4:
+            sys.modules.pop("cv2", None)
+        if _stubbed_np4 or _stubbed_cv4:
+            sys.modules.pop("app.minimap_reference", None)
 
     print("[PASS] regression: Part 2 audit fixes (P2-B1/B2/H1~H10/S1/S2 + review hardening)")
 

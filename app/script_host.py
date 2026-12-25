@@ -515,6 +515,24 @@ def main(argv: list[str]) -> int:
     monitor.on_panic(_on_panic_stop)
     monitor.on_pause(_on_pause_toggle)
     _register_console_ctrl_handler(_on_panic_stop)
+    # P1-H2: 注册 SIGINT/SIGTERM（及 Windows SIGBREAK）信号处理，确保进程被终止时
+    # 立刻释放全部键鼠并走主循环 finally 关口，而不是直接硬退漏松键。
+    try:
+        import signal as _sig
+
+        def _on_term_signal(_signum, _frame):
+            _on_panic_stop()
+            raise SystemExit(0)
+
+        for _sname in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            _s = getattr(_sig, _sname, None)
+            if _s is not None:
+                try:
+                    _sig.signal(_s, _on_term_signal)
+                except (OSError, ValueError, RuntimeError):
+                    pass
+    except Exception:
+        pass
 
     # H1/H7: 监听父进程 stdin 控制管道（点 GUI「停止」按钮时立即生效，不依赖 pynput）
     threading.Thread(

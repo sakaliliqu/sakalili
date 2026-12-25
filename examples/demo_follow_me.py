@@ -5929,7 +5929,7 @@ def _tap_hesitation(label="") -> float:
     return delay
 
 
-def _z_release(state, reason=""):
+def _z_release(state, reason="", immediate=False):
     """松开当前按住的攻击键，并释放当前锁定的 monster（目标消失/切换/攻击结束）。"""
     state.pop("z_release_due", None)
     state.pop("z_release_reason", None)
@@ -5943,9 +5943,10 @@ def _z_release(state, reason=""):
         state["atk_key_held"] = None
         return
     key = str(state.get("atk_key_held") or ATTACK_KEY).strip().lower() or ATTACK_KEY
-    _rj = _human_release_jitter_s()
-    if _rj > 0.0:
-        sleep(_rj)
+    if not immediate:
+        _rj = _human_release_jitter_s()
+        if _rj > 0.0:
+            sleep(_rj)
     try:
         kb.up(key)
         _diag(f"已松开 {key.upper()}（{reason}）" if reason else f"已松开 {key.upper()}")
@@ -6065,7 +6066,7 @@ def _press_dir(state, key, reason=""):
         log(f"按住方向键 {key} 失败（忽略）：{exc}")
 
 
-def _release_dir(state, reason=""):
+def _release_dir(state, reason="", immediate=False):
     """松开当前按住的方向键（连续按住版）；重复调用安全。"""
     key = state.get("dir_held") or state.get("plat_dir")
     state["plat_dir"] = None
@@ -6076,9 +6077,10 @@ def _release_dir(state, reason=""):
     # 刚松开同方向时不再补一次 100~200ms 的方向点按。
     state["last_dir_released"] = key
     state["last_dir_released_at"] = time.monotonic()
-    _rj = _human_release_jitter_s()
-    if _rj > 0.0:
-        sleep(_rj)
+    if not immediate:
+        _rj = _human_release_jitter_s()
+        if _rj > 0.0:
+            sleep(_rj)
     try:
         kb.up(key)
         _diag(f"已松开方向键 {key}" + (f"（{reason}）" if reason else ""))
@@ -6108,7 +6110,7 @@ def _release_teleport_key(state, reason=""):
 
 
 def _release_inputs(state, reason=""):
-    """停机兜底：先取消非阻塞后台巡路动作线程，再释放攻击键、方向键、跳跃键、瞬移键、定时键与吃药键。"""
+    """停机/接管兜底（T7 零拟人延迟）：先取消非阻塞后台巡路线程，再立即释放全图驱动键、攻击/方向/跳跃/瞬移/定时/吃药键。"""
     _fsm = state.get("fullmap_fsm") if isinstance(state, dict) else None
     if _fsm is not None and hasattr(_fsm, "cancel_async"):
         try:
@@ -6121,12 +6123,45 @@ def _release_inputs(state, reason=""):
         except Exception:
             pass
     state["timed_held"] = {}
-    _z_release(state, reason)
+    _z_release(state, reason, immediate=True)
     _dl_release_dirs(state)
-    _release_dir(state, reason)
+    _release_dir(state, reason, immediate=True)
     _release_rest_jump(state, reason)
     _release_teleport_key(state, reason)
     _release_potion(state, reason)
+    # P1-B3: 同步释放全图 MotionDriver 持键及跳跃键，防止全图巡路期间被接管/退出漏松键
+    _motion = globals().get("_FULLMAP_MOTION")
+    _driver = getattr(_motion, "driver", None)
+    if _driver is not None and hasattr(_driver, "release_held"):
+        try:
+            _driver.release_held()
+        except Exception:
+            pass
+    _jkey = str(getattr(_motion, "jump_key", None)
+                or CONFIG.get("jump_key") or "alt").strip().lower()
+    if _jkey:
+        try:
+            kb.up(_jkey)
+        except Exception:
+            pass
+
+
+def _reset_transient_combat_and_motion_state(state) -> None:
+    """P1-H5: 暂停/重连接管时清空追怪锁、瞬移待判、旧速度估计与追踪缓存，防止恢复首帧被旧状态拉扯。"""
+    if not isinstance(state, dict):
+        return
+    for _k in ("patrol_lock", "patrol_new", "patrol_tp_pending",
+               "speed_est", "plat_seq", "plat_me"):
+        state[_k] = None
+    _hist = state.get("dl_cx_hist")
+    if isinstance(_hist, list):
+        _hist.clear()
+    elif hasattr(_hist, "clear"):
+        try:
+            _hist.clear()
+        except Exception:
+            pass
+    _reset_after_teleport(state)
 
 
 def _hard_release_move_keys(state, reason=""):
@@ -6138,7 +6173,7 @@ def _hard_release_move_keys(state, reason=""):
     现在全图 MotionDriver 自己追踪物理按住的键（held_keys/release_held），
     只对真实按住的键补发 up；不再每帧无条件对四个方向键发空 up（25Hz×4 条输入帧）。
     """
-    _z_release(state, reason)
+    _z_release(state, reason, immediate=True)
     try:
         _release_rest_jump(state, reason)
     except Exception:
@@ -15169,7 +15204,8 @@ def main():
             reconnect = ReconnectController(
                 CONFIG, kb, ms, grabber or (lambda: None),
                 _reconnect_release, log,
-                map_ready=_reconnect_map_ready, frame_origin=_reconnect_frame_origin)
+                map_ready=_reconnect_map_ready, frame_origin=_reconnect_frame_origin,
+                sleep_fn=sleep)
         except Exception as exc:
             log(f"[重连] 初始化失败，本次不自动重连：{type(exc).__name__}: {exc}")
     try:
@@ -15186,6 +15222,7 @@ def main():
                 timed.release_due(state, force=True)
                 _release_inputs(state, "F10 人工抢权暂停")
                 _hard_release_move_keys(state, "F10 人工抢权暂停")
+                _reset_transient_combat_and_motion_state(state)
                 if "_patrol_clear_lock" in globals():
                     try:
                         _patrol_clear_lock(state)
@@ -15256,6 +15293,7 @@ def main():
                 timed.release_due(state, force=True)
                 _release_inputs(state, "断线重连接管：停止战斗/巡路")
                 _reset_jump_state(state, "断线重连接管")
+                _reset_transient_combat_and_motion_state(state)
                 state["away_since"] = None
                 state["away_alerted"] = False
                 state["away_inside_since"] = None
@@ -15265,14 +15303,24 @@ def main():
             _jz_alert_scan(snap, state)
 
             # normal_enable=False 时只保留上面的 jc / 提醒 / 录像：
-            # 不判定攻击、不移动、不巡路、不注入任何按键。
+            # 首次切到关闭时立即释放全部按键并清空瞬态，避免热重载关闭后卡键。
             if not CONFIG["normal_enable"]:
+                if not state.get("_normal_disabled_released"):
+                    state["_normal_disabled_released"] = True
+                    timed.release_due(state, force=True)
+                    _release_inputs(state, "挂机总开关关闭")
+                    _reset_transient_combat_and_motion_state(state)
+                    try:
+                        kb.release_all_keys()
+                    except Exception:
+                        pass
                 # 挂机整体关闭时不累计离区时长
                 state["away_since"] = None
                 state["away_alerted"] = False
                 state["away_inside_since"] = None
                 _poll_sleep()
                 continue
+            state["_normal_disabled_released"] = False
 
             # 自动吃药：按宿主 OCR 发布的最新血条/蓝条百分比，低于阈值按加血/加蓝键
             _potion_tick(state)

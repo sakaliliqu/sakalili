@@ -171,10 +171,22 @@ class MinimapReference:
         if not self.available() or crop_rgb is None:
             return None
         h, w = crop_rgb.shape[:2]
-        if (w, h) != (self.box_w, self.box_h):
+        # P2-H2: 允许自动框选 ±2px 边界抖动（与 UI 画布面板 _ref_ok 容差对齐），
+        # 超出参考框尺寸时取中心交集裁切，返回坐标再减回裁切偏移，避免 1px 抖动导致参考图失效。
+        if abs(w - self.box_w) > 2 or abs(h - self.box_h) > 2:
             return None
+        dx_crop = 0
+        dy_crop = 0
+        sub_rgb = crop_rgb
+        if w > self.box_w or h > self.box_h:
+            tw = min(w, self.box_w)
+            th = min(h, self.box_h)
+            dx_crop = (w - tw) // 2
+            dy_crop = (h - th) // 2
+            sub_rgb = crop_rgb[dy_crop:dy_crop + th, dx_crop:dx_crop + tw]
+            h, w = th, tw
         try:
-            gray, mask = _terrain_pair(crop_rgb)
+            gray, mask = _terrain_pair(sub_rgb)
         except Exception:
             return None
         if gray is None or mask is None:
@@ -187,14 +199,14 @@ class MinimapReference:
             return None
         sx0, sx1 = 0, W
         if pred_x is not None:
-            p = int(round(float(pred_x)))
+            p = int(round(float(pred_x))) + dx_crop
             sx0 = max(0, p - int(search))
             sx1 = min(W, p + w + int(search))
             if sx1 - sx0 < w:
                 sx0, sx1 = 0, W
         sy0, sy1 = 0, H
         if pred_y is not None:
-            p = int(round(float(pred_y)))
+            p = int(round(float(pred_y))) + dy_crop
             a0 = max(0, p - int(search))
             a1 = min(H, p + h + int(search))
             if a1 - a0 >= h:
@@ -216,8 +228,8 @@ class MinimapReference:
         probe[r0:r1, c0:c1] = -1.0
         second = float(probe.max()) if probe.size else -1.0
         return {"score": score,
-                "x": float(sx0 + loc[0]) + _sub(res, loc[0], loc[1]),
-                "y": float(sy0 + loc[1]) + _sub_y(res, loc[0], loc[1]),
+                "x": float(sx0 + loc[0] - dx_crop) + _sub(res, loc[0], loc[1]),
+                "y": float(sy0 + loc[1] - dy_crop) + _sub_y(res, loc[0], loc[1]),
                 "margin": score - second}
 
 
