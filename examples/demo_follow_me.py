@@ -281,7 +281,7 @@ CONFIG = {
     "attack_rear_box_enabled": True,    # 后盒内目标允许转身后攻击，优先级低于正前目标
     # 攻击命中面积门槛：怪框与攻击盒相交面积 ≥ 怪框面积的该比例才算命中；
     # 0=旧行为（边界擦碰即命中）。默认 0.10 只滤掉贴边擦碰，减少空挥。
-    "attack_hit_min_overlap": 0.10,
+    "attack_hit_min_overlap": 0.0,
     "attack_skirmish_enabled": False,   # 仅远程职业开启；近战默认禁退，待职业配置
     "attack_skirmish_distance_px": 60,
     "attack_facing_lock_s": 0.45,       # 02 §5 攻击动作保护锁
@@ -322,7 +322,7 @@ CONFIG = {
     # 审计 C1（2026-12-19）：实测检出率 45%、conf min 0.27、最大连续丢帧 27，
     # 低置信框是攻击盒边缘抖动/接管切换的主因之一；0.30→0.35 配合 zoom 放大区
     # （其框置信度更高）只滤噪声、不误伤主角。
-    "realme_attack_min_conf": 0.35,
+    "realme_attack_min_conf": 0.25,
     # realme 丢失兜底：平台中心锚点 + 最后一次检出位置记忆
     "realme_fallback_enabled": True,
     # 记忆有效期（秒）。菱形反推开启后记忆会被黄点位移驱动平移，
@@ -334,13 +334,13 @@ CONFIG = {
     # 滞回：避免 realme 框在阈值边缘抖动时相邻帧反复切换「真值 ↔ 兜底」。
     # 进入兜底要连续 N 个识别帧都没有合格框；恢复真值要连续 N 个识别帧都检出。
     "realme_switch_enter_frames": 3,
-    "realme_switch_exit_frames": 2,
+    "realme_switch_exit_frames": 1,
     # 跨帧续接：真值状态下的短暂空档继续沿用上一次真值框，不切来源、不打日志；
     # 上限 5 个识别帧（5FPS≈1s），且黄菱形位移必须 ≤ realme_memory_max_me_px(8px)，
     # 超过才真正切锚点/记忆兜底；enter=3 仍是没有续接条件时的最终切换边界。
     "realme_hold_frames": 5,
-    # 第二层：由黄菱形位移反推 realme 屏幕位置（默认开启）
-    "realme_diamond_infer": True,
+    # 第二层：由黄菱形位移反推 realme 屏幕位置（相机跟随模式下关闭，防把锚点/兜底推飞）
+    "realme_diamond_infer": False,
     # 菱形 1px 位移对应多少屏幕像素：0 = 用真值帧在线标定（推荐）；
     # >0 = 固定死。在线标定完成前用 realme_diamond_scale_fallback。
     "realme_diamond_scale": 0.0,
@@ -2890,7 +2890,7 @@ def _attack_mouse_stat(state, dist: float, steps: int,
     if now - float(st.get("at") or now) < period:
         return
     n = max(1, int(st.get("n") or 0))
-    log("[攻击鼠标] %.0fs：n=%d 均距=%.1fpx 最大=%.1fpx 均步数=%.1f "
+    _diag("[攻击鼠标] %.0fs：n=%d 均距=%.1fpx 最大=%.1fpx 均步数=%.1f "
         "均耗时=%.0fms 未到位=%d" % (
             period, n, float(st.get("dist") or 0.0) / n,
             float(st.get("max_dist") or 0.0),
@@ -4071,13 +4071,13 @@ _RP_REANCHOR_MATCH_PX = 40.0    # 远处候选的基础跨帧匹配距离
 _RP_REANCHOR_SPEED_PX_S = 260.0 # 连续轨迹按角色移动速度额外允许的位移
 _RP_REANCHOR_MATCH_MAX_PX = 140.0 # 间歇漏帧时的最大匹配距离，防止无限放宽
 _RP_REANCHOR_FAST_FRAMES = 5    # 单候选高置信且形成移动轨迹时的重锚帧数
-_RP_REANCHOR_CONF = 0.40        # 重锚候选的最低置信度
+_RP_REANCHOR_CONF = 0.25        # 重锚候选的最低置信度
 _RP_ANCHOR_SMOOTH = 0.25        # 锚点平滑系数
 _RP_SIZE_MIN = 18.0
 _RP_SIZE_MAX = 240.0
 _RP_ASPECT_MIN = 0.35
 _RP_ASPECT_MAX = 2.8
-_RP_SIZE_RATIO_MAX = 1.9
+_RP_SIZE_RATIO_MAX = 2.8
 
 # 头顶五角星辅助信号：只加分、不扣分（fail-open），用于多个候选分不开时决胜
 _RP_STAR_ENABLED = bool(CONFIG.get("realme_star_enabled", True))
@@ -4178,7 +4178,7 @@ def _realme_prior_bootstrap(state, valid, cur_me, now):
                       mcx + mw / 2.0, mcy + mh / 2.0),
               "me": cur_me, "ts": now, "conf": conf}
     state["rp_boot"] = []
-    log(f"[realme先验] 建立锚点：中心=({mcx:.0f},{mcy:.0f}) "
+    _diag(f"[realme先验] 建立锚点：中心=({mcx:.0f},{mcy:.0f}) "
         f"尺寸={mw:.0f}x{mh:.0f}")
     return None, anchor
 
@@ -4509,15 +4509,8 @@ def _realme_prior_filter(state, snap, candidates, mm):
     if cur_me is not None and ame is not None:
         mm_move = math.hypot(cur_me[0] - float(ame[0]),
                              cur_me[1] - float(ame[1]))
-    if (CONFIG.get("realme_diamond_infer", False)
-            and cur_me is not None and ame is not None):
-        scale, _scale_src = _realme_diamond_scale_now(state)
-        acx += (cur_me[0] - float(ame[0])) * scale
-        acy += (cur_me[1] - float(ame[1])) * scale
-        anchor["me"] = cur_me
-        anchor["cx"], anchor["cy"] = acx, acy
-        anchor["box"] = (acx - aw / 2.0, acy - ah / 2.0,
-                         acx + aw / 2.0, acy + ah / 2.0)
+    # 注：横版相机跟随时角色屏幕位置近似固定，不再用黄点位移平移 acx/acy，
+    # 仅保留上方的 mm_move 用来放宽 gate_x / gate_y，避免锚点被推飞到屏幕外。
 
     age = max(0.0, now - float(anchor.get("ts", 0.0)))
     extra = min(_RP_MM_MOVE_GAIN * mm_move + _RP_AGE_GAIN * age,
@@ -4604,12 +4597,12 @@ def _realme_prior_filter(state, snap, candidates, mm):
         state["rp_result"] = [best[2]]
         return [best[2]]
 
-    # 全图跳抓/下跳/爬绳产生大位移时，如果画面中仅存在 1 个高置信度 realme（>=0.65），
-    # 直接快速重锚放行，不再被旧门控误杀导致 1~2s 失明。
+    # 画面中仅存在 1 个合理 realme 框且 conf >= 0.25 时直接快速重锚放行，
+    # 不再被旧门控误杀或苦等 10 帧重锚。
     if len(valid) == 1:
         _vdet, _vbox, _vcx, _vcy, _vw, _vh = valid[0]
         _vconf = float(getattr(_vdet, "conf", 0.0))
-        if _vconf >= 0.65:
+        if _vconf >= 0.25:
             anchor["cx"], anchor["cy"] = float(_vcx), float(_vcy)
             anchor["w"], anchor["h"] = float(_vw), float(_vh)
             anchor["box"] = tuple(float(v) for v in _vbox)
@@ -4625,7 +4618,7 @@ def _realme_prior_filter(state, snap, candidates, mm):
     if valid and now - float(state.get("rp_drop_log_at") or 0.0) >= 2.0:
         state["rp_drop_log_at"] = now
         _top = max(valid, key=lambda t: float(getattr(t[0], "conf", 0.0)))
-        log("[realme先验] 过滤真值×%d（最高conf=%.2f 距锚点 dx=%.0f dy=%.0f > 门控 %.0f×%.0f）" % (
+        _diag("[realme先验] 过滤真值×%d（最高conf=%.2f 距锚点 dx=%.0f dy=%.0f > 门控 %.0f×%.0f）" % (
             len(valid), float(getattr(_top[0], "conf", 0.0)),
             abs(float(_top[2]) - acx), abs(float(_top[3]) - acy),
             gate_x, gate_y))
@@ -4706,20 +4699,22 @@ def _realme_prior_filter(state, snap, candidates, mm):
     # 非切层阶段只在 conf 足够高时接受，避免误检混入。
     if valid:
         best_fb = max(valid, key=lambda v: float(getattr(v[0], "conf", 0.0)))
-        _in_switch = state.get("dl_phase") in ("JUMP_SWITCH_DOWN",
-                                               "DROP_DOWN", "ALIGN")
+        _in_switch = (
+            state.get("dl_phase") in ("JUMP_SWITCH_DOWN", "DROP_DOWN", "ALIGN")
+            or state.get("fullmap_phase") in ("EXECUTE", "VERIFY", "RECOVER")
+        )
         if (_in_switch
-                or float(getattr(best_fb[0], "conf", 0.0)) >= 0.55):
-            # 方案 1：切层期直接用最高分框重锚，跳过 5~10 帧重锚等待。
-            # 否则爬绳/切层上来后，真实主角色要等几百毫秒才被重新采纳。
-            if _in_switch:
-                state["rp_anchor"] = {
-                    "cx": best_fb[2], "cy": best_fb[3],
-                    "w": best_fb[4], "h": best_fb[5], "box": best_fb[1],
-                    "me": cur_me, "ts": now,
-                    "conf": float(getattr(best_fb[0], "conf", 0.0)),
-                }
-                state["rp_far"] = None
+                or float(getattr(best_fb[0], "conf", 0.0)) >= 0.35):
+            # 门控兜底放行时同步重锚 rp_anchor（含全图巡路与非切层高分框），
+            # 防止旧锚点滞留在远处导致下一帧 conf 略降就再次失明。
+            state["rp_anchor"] = {
+                "cx": best_fb[2], "cy": best_fb[3],
+                "w": best_fb[4], "h": best_fb[5], "box": best_fb[1],
+                "me": cur_me, "ts": now,
+                "conf": float(getattr(best_fb[0], "conf", 0.0)),
+            }
+            state["rp_pick_box"] = tuple(float(v) for v in best_fb[1])
+            state["rp_far"] = None
             _diag(f"[realme先验] 门内无候选，接受最高分候选 "
                   f"conf={float(getattr(best_fb[0], 'conf', 0.0)):.2f}（门控兜底）")
             state["rp_stamp"] = stamp
@@ -5154,7 +5149,7 @@ def _attack_probe(snap, state, mm=None, at_center: bool = False,
             # 才算命中（0=旧行为：边界擦碰即命中）。默认 0.10 只滤掉“贴边擦一下”
             # 的极端情况，减少空挥。
             _min_ov = max(0.0, min(1.0, float(
-                CONFIG.get("attack_hit_min_overlap", 0.10) or 0.0)))
+                CONFIG.get("attack_hit_min_overlap", 0.0) or 0.0)))
             _front_hit = (_box_intersects(mbox, front)
                           and _box_overlap_ratio(front, mbox) >= _min_ov)
             _rear_hit = (rear is not None and _box_intersects(mbox, rear)
@@ -5559,7 +5554,7 @@ def _human_stats_tick(now=None) -> None:
         n = cn.get(k, 0)
         if n:
             parts.append("%s×%d(均%.0fms)" % (name, n, ms.get(k, 0.0) / n))
-    log("[拟人化] 30s：" + (" ".join(parts) if parts else "无动作"))
+    _diag("[拟人化] 30s：" + (" ".join(parts) if parts else "无动作"))
     _HST["cnt"] = {}
     _HST["ms"] = {}
 
@@ -8278,7 +8273,7 @@ def _patrol_target(snap, state, mm, settings):
     # 诊断（节流 2s，仅在没选中目标时）：区分「YOLO 没检出怪物」还是
     # 「检出了但被寻怪矩形过滤」，便于定位“有怪却切层/不打怪”。
     if not cands and time.monotonic() - float(state.get("dl_patrol_diag_at") or 0.0) >= 2.0:
-        log(f"[双层挂机] 寻怪诊断：检出怪物={len(raw_monsters)} 进入范围={len(cands)} "
+        _diag(f"[双层挂机] 寻怪诊断：检出怪物={len(raw_monsters)} 进入范围={len(cands)} "
             f"超范围={out_of_range} realme中心=({rx:.0f},{ry:.0f}) "
             f"范围±{half_w:.0f}×{half_h:.0f}px 来源={source} truth={meta.get('truth')}"
             + (f"｜超范围里最近偏移 dx={nearest_dx:.0f} dy={nearest_dy:.0f}"
@@ -10612,7 +10607,7 @@ def _patrol_tick(state, snap, mm, settings) -> None:
             # 连续丢失且框/原因无变化时不重复刷日志
             if key != _FULLMAP_LAST_LOG_KEY:
                 _FULLMAP_LAST_LOG_KEY = key
-                log("[全图·影子] panel=%s canvas=%s reason=%s | 黄菱形丢失（连续%d帧）" % (
+                _diag("[全图·影子] panel=%s canvas=%s reason=%s | 黄菱形丢失（连续%d帧）" % (
                     loc.get("auto") or "None", loc.get("canvas") or "None",
                     str(loc.get("reason") or "-"), misses))
         return
@@ -10714,7 +10709,7 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                 str(loc.get("edge") or "-"), _dot_key, int(res["dir"]), _rope)
         if _key != _FULLMAP_LAST_LOG_KEY:
             _FULLMAP_LAST_LOG_KEY = _key
-            log("[全图·影子] panel=%s d=%s | canvas=%s d=%s | map=%s world=%s %s "
+            _diag("[全图·影子] panel=%s d=%s | canvas=%s d=%s | map=%s world=%s %s "
                 "off=%s match=%d/%d score=%.3f | plat=%s | sat=%d(%s) rope=%d | "
                 "dot=(%.1f,%.1f) filt_x=%.1f vx=%+.1f %s dir=%+d" % (
                     loc.get("auto") or "None",
@@ -10740,7 +10735,7 @@ def _patrol_tick(state, snap, mm, settings) -> None:
     elif now - _FULLMAP_STAT_AT >= stat_s:
         _FULLMAP_STAT_AT = now
         st = _FULLMAP_LOCATOR.stats()
-        log("[全图·对照] %d 帧 / %.0fs / %.1fHz | |filt-raw| p50=%.2f p90=%.2f "
+        _diag("[全图·对照] %d 帧 / %.0fs / %.1fHz | |filt-raw| p50=%.2f p90=%.2f "
             "p99=%.2f max=%.2f | clamp=%d in_interval=%d reanchor=%d sat=%d | "
             "松键过冲=%.2fpx" % (
                 st["n"], st["dur"], st["hz"], st["p50"], st["p90"], st["p99"],
@@ -10783,6 +10778,21 @@ def _patrol_tick(state, snap, mm, settings) -> None:
             state["combat_interrupt_ok"] = False
             try:
                 if _rope_or_grabbing:
+                    # 绳上/跳抓期间不攻击，但仍持续追踪并回显主角色框，避免锚点过期或预览框消失
+                    if snap is not None:
+                        try:
+                            _rthr = float(CONFIG.get("realme_attack_min_conf", 0.25))
+                            _rtruth = _outer_class_dets(snap, REALME, _rthr)
+                            _rtruth = _realme_prior_filter(state, snap, _rtruth, mm)
+                            _update_facing_arbiter(state, _rtruth, getattr(snap, "seq", None))
+                            _rsrc, _rbox, _rwhy, _rused = _realme_resolve(
+                                state, snap, _rtruth, _rthr, mm, False)
+                            if _rused and _rtruth:
+                                _rbest = max(_rtruth, key=lambda d: float(getattr(d, "conf", 0.0)))
+                                _remember_realme(state, _rbest, mm, False)
+                                state["realme_last_truth_at"] = float(now)
+                        except Exception:
+                            pass
                     _z_release(state, "绳上/跳抓关键期不攻击")
                     if state.get("fullmap_combat_yield"):
                         log("[全图·五步] 在绳上/跳抓中：不攻击，交还巡路")
@@ -10823,7 +10833,7 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                         state["fullmap_no_atk_log_at"] = float(now)
                         _why_na = ("realme记忆框过期(>0.8s)" if _stale_realme_blocked
                                    else (str(why or "无怪进攻击范围")))
-                        log("[全图·未攻] 检出怪=%d 但未攻击（%s｜truth=%s）" % (
+                        _diag("[全图·未攻] 检出怪=%d 但未攻击（%s｜truth=%s）" % (
                             _raw_m, _why_na, _meta_dec.get("truth")))
                 if has:
                     if state.get("combat_has_since") is None:
@@ -10887,7 +10897,7 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                     mc = _fullmap_get_motion(mm, state)
                     mc.stop()
                     if not state.get("fullmap_combat_yield"):
-                        log("[全图·五步] 特殊接管：攻击优先，暂停巡路")
+                        _diag("[全图·五步] 特殊接管：攻击优先，暂停巡路")
                         state["combat_yield_since"] = float(now)
                         try:
                             _fsm = state.get("fullmap_fsm")
@@ -10923,7 +10933,7 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                             _combat_takeover = bool(state.get("fullmap_combat_yield"))
                         else:
                             if state.get("fullmap_combat_yield"):
-                                log("[全图·五步] 攻击/聚怪接管结束：按最新黄点重算")
+                                _diag("[全图·五步] 攻击/聚怪接管结束：按最新黄点重算")
                                 try:
                                     _fsm = state.get("fullmap_fsm")
                                     if _fsm is not None:
@@ -10941,7 +10951,7 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                         _combat_takeover = bool(state.get("fullmap_combat_yield"))
                     else:
                         if state.get("fullmap_combat_yield"):
-                            log("[全图·五步] 攻击/聚怪接管结束：按最新黄点重算")
+                            _diag("[全图·五步] 攻击/聚怪接管结束：按最新黄点重算")
                             try:
                                 _fsm = state.get("fullmap_fsm")
                                 if _fsm is not None:

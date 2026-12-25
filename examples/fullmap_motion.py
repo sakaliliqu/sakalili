@@ -34,7 +34,7 @@ WALK_TOL = 18            # 走位到位容差（px）
 WALK_TIMEOUT = 3.5       # 走位超时（s）
 WALK_SPEED_EST = 120.0   # 走位速度估计（px/s），超时按距离自适应用
 WALK_POS_LOST_STOP_S = 0.4  # 走位中位置读数连续丢失超过该时长：立即松键退出（不盲按方向键）
-EDGE_BLOCK_S = 60.0      # 反复失败的边拉黑时长（s）
+EDGE_BLOCK_S = 0.0       # 0 = 关闭边拉黑（自订路线不拉黑，失败直接重试）
 SAFE_MARGIN = 25         # 防跌落安全裕量（离平台边缘）
 SAFE_MARGIN_MAX = 35     # 05 §9.2：140% 移速对应的上限
 
@@ -179,6 +179,12 @@ CLIMB_TOP_JUMP_S = 0.06  # 梯顶翻越：轻点跳跃键时长（s）
 # 6 次后平台被标动态/不可信移出目标池 → 只剩 1 个目标 → DWELLING 驻留停摆。
 ROPE_CRITICAL_ACTIONS = ("JUMP_GRAB", "CLIMB_UP", "CLIMB_DOWN",
                          "JUMP_ROPE_LEFT", "JUMP_ROPE_RIGHT")
+DANGER_MOTION_ACTIONS = (
+    "JUMP_GRAB", "CLIMB_UP", "CLIMB_DOWN", "JUMP_ROPE_LEFT", "JUMP_ROPE_RIGHT",
+    "JUMP_LEFT", "JUMP_RIGHT", "JUMP_UP", "JUMP_LEFT_LONG_DROP", "JUMP_RIGHT_LONG_DROP",
+    "DOWN_JUMP", "WALK_LEFT_DROP", "WALK_RIGHT_DROP", "PORTAL",
+)
+LAND_PROTECT_S = 0.35    # 落地/到台保护期（s），期间屏蔽打怪中断
 # 2026-12-17 29a：V5「意外平台」稳定 + 贴面门槛（防下落途中被 y 容差带误归）
 V5_FIT_Y_TOL = 30.0      # 黄点 y 与被归属平台面（面 y−45）最大差：≤30 才算真的站/落在该台上
 V5_STABLE_S = 0.12       # 同一意外 pid 连续这么久才判掉层（飞过/下落擦过不算）
@@ -275,6 +281,7 @@ class MotionController:
         # 2026-12-21：抓绳/爬绳（ROPE_CRITICAL_ACTIONS）执行中为 True；
         # 外层 _fullmap_priority_interrupt 据此对「攻击让行」返回 False（jc/人工仍放行）。
         self.rope_critical = False
+        self.land_protect_until = 0.0
         self.last_walk_priority_interrupted = False
         # early_takeoff 命中时 walk_to_x 会保持方向键交给跑跳，调用方需要知道
         # 残留的是哪个方向（与跳跃方向相反时必须先松键，否则双方向同按）。
@@ -370,10 +377,18 @@ class MotionController:
         self._sleep(duration)
         return duration
 
+    def is_combat_blocked(self) -> bool:
+        """危险位移期（跳跃/爬绳/下跳/传送）或落地保护期内，严格屏蔽打怪中断。"""
+        if self.rope_critical:
+            return True
+        return self._clock() < float(getattr(self, "land_protect_until", 0.0))
+
     def _walk_interrupted(self) -> bool:
         if self._cancel_requested:
             self.stop()
             return True
+        if self.is_combat_blocked():
+            return False
         if not (self.priority_interrupt_checker and self.priority_interrupt_checker()):
             return False
         self.stop()
@@ -2269,7 +2284,7 @@ class MotionController:
         self._active_edge = edge
         # 2026-12-21：抓绳/爬绳关键阶段（起跳→吸附→到顶）置保护标志，
         # 外层攻击优先中断检查见 rope_critical 不再打断。
-        self.rope_critical = str(getattr(edge, "action", "")) in ROPE_CRITICAL_ACTIONS
+        self.rope_critical = str(getattr(edge, "action", "")) in DANGER_MOTION_ACTIONS
         self.last_execution = {
             "action": edge.action, "from_id": edge.from_id, "to_id": edge.to_id,
             "start_pos": start, "end_pos": None, "ok": False,
@@ -2285,6 +2300,8 @@ class MotionController:
             raise
         finally:
             self.rope_critical = False
+            if self.last_execution.get("ok"):
+                self.land_protect_until = self._clock() + LAND_PROTECT_S
             end = self._pos()
             self.last_execution["end_pos"] = end
             if start is not None and end is not None:
@@ -2585,7 +2602,7 @@ class PlatformPatrolFSM:
                  verify_window: float = 0.30, verify_y_tol: float = 60.0,
                  dwell_sampler=None, get_explicit_target=None,
                  get_target_pids=None, get_blocked_pids=None,
-                 dynamic_threshold: int = 6,
+                 dynamic_threshold: int = 0,
                  dynamic_retry_s: float = 600.0,
                  dwell_point_mode: str = DWELL_POINT_MODE_CENTER,
                  dwell_bias_forward=DWELL_BIAS_FORWARD_PX,
@@ -2603,7 +2620,7 @@ class PlatformPatrolFSM:
         self._async_edge_ctx = None
         # 动态/不可信平台：移动平台在拓扑里是静态节点，反复失败后暂时移出
         # 目标池，到期自动重试（拓扑本身不变，只是巡路目标回避）。
-        self.dynamic_threshold = max(1, int(dynamic_threshold))
+        self.dynamic_threshold = max(0, int(dynamic_threshold))
         self.dynamic_retry_s = max(0.0, float(dynamic_retry_s))
         self.node_failures: dict = {}
         self.dynamic_nodes: set = set()
@@ -3249,7 +3266,7 @@ class PlatformPatrolFSM:
                 # 审计 A3（2026-12-19）：同一边连续失败 ≥2 次立即拉黑 EDGE_BLOCK_S，
                 # 不再等三级恢复才拉黑——跳抓类动作单次失败阻塞 10s+（实测 VERIFY
                 # 失败 136 次 ≈ 22 分钟空转），早拉黑早绕行。
-                if int(self.failures[key]) >= 2:
+                if EDGE_BLOCK_S > 0 and int(self.failures[key]) >= 2:
                     self.edge_block_until[key] = self._clock() + EDGE_BLOCK_S
                     reason += " · 边拉黑%.0fs" % float(EDGE_BLOCK_S)
             # 节点级失败计数：同一平台累计失败达阈值 → 标记动态/不可信，
@@ -3260,7 +3277,8 @@ class PlatformPatrolFSM:
                 _to = -1
             if _to >= 0:
                 self.node_failures[_to] = int(self.node_failures.get(_to, 0)) + 1
-                if (int(self.node_failures[_to]) >= self.dynamic_threshold
+                if (self.dynamic_threshold > 0
+                        and int(self.node_failures[_to]) >= self.dynamic_threshold
                         and _to not in self.dynamic_nodes):
                     self.dynamic_nodes.add(_to)
                     self._dynamic_retry_at = self._clock() + self.dynamic_retry_s
@@ -3424,10 +3442,11 @@ class PlatformPatrolFSM:
             # 同一跳边可以无限重试（实测 46 次三级恢复全卡在 P46→P50）。
             # 改为保留失败计数，并把反复失败的边拉黑 EDGE_BLOCK_S 秒，让寻路先换路。
             _blocked = 0
-            for _k, _cnt in list(self.failures.items()):
-                if int(_cnt) >= 2:
-                    self.edge_block_until[_k] = self._clock() + EDGE_BLOCK_S
-                    _blocked += 1
+            if EDGE_BLOCK_S > 0:
+                for _k, _cnt in list(self.failures.items()):
+                    if int(_cnt) >= 2:
+                        self.edge_block_until[_k] = self._clock() + EDGE_BLOCK_S
+                        _blocked += 1
             if _blocked:
                 # 日志去重：同一条数 5s 内（或恢复级别没变）只打一次，
                 # 之前每次恢复都刷一条（实测连续 36 秒每秒一条）。
@@ -3632,6 +3651,10 @@ class PlatformPatrolFSM:
         人打完一波怪会先停一下再继续走，而不是立刻折返。
         2026-12-20：观察停顿配置为 (0,0) 时不等，直接立即重算（不打“观察”日志）。
         """
+        try:
+            self.motion.stop()
+        except Exception:
+            pass
         self._resume_verify_after_combat()
         now = self._clock()
         _wait = self._interrupt_observe_sampled()
