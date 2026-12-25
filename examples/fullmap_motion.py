@@ -770,8 +770,12 @@ class MotionController:
                     walk_sign = 1 if target_x > x else -1
                 _now_c = self._clock()
                 if (early_takeoff_x is not None and press_dir is not None
-                        and ((press_dir == KEY_RIGHT and x >= early_takeoff_x)
-                             or (press_dir == KEY_LEFT and x <= early_takeoff_x))):
+                        and ((press_dir == KEY_RIGHT
+                              and float(early_takeoff_x) <= float(target_x) + 1e-6
+                              and x >= early_takeoff_x)
+                             or (press_dir == KEY_LEFT
+                                 and float(early_takeoff_x) >= float(target_x) - 1e-6
+                                 and x <= early_takeoff_x))):
                     self.last_walk_dir = press_dir    # 连续模式下同样保持方向键接力跑跳
                     return True
                 if (x - target_x) * walk_sign >= 0:
@@ -1250,10 +1254,14 @@ class MotionController:
         self.driver.key_up(key)
 
     def _wait_x_update(self, base_x: float, timeout_sec: float = 0.15) -> None:
-        """短脉冲后等位置读数更新：20ms 轮询，读数变化或超时即返回（替代固定 0.15s）。(#12)"""
+        """短脉冲后等位置读数更新：20ms 轮询，读数变化、取消或超时即返回（替代固定 0.15s）。(#12)"""
         t0 = self._clock()
         while self._clock() - t0 < timeout_sec:
+            if self._cancel_requested:
+                return
             self._sleep(0.02)
+            if self._cancel_requested:
+                return
             p = self._pos()
             if p is not None and abs(float(p[0]) - float(base_x)) >= 1.0:
                 return
@@ -1331,11 +1339,15 @@ class MotionController:
         原来 _top_exit/_finish_attached_rope 收尾固定 sleep 0.20/0.25s，
         实际翻越瞬间就被读成脱离也要干等；改成轮询后脱离即返回。
         """
+        if self._cancel_requested:
+            return False
         if self.get_is_climbing is None:
             self._sleep(timeout_sec)
-            return True
+            return not self._cancel_requested
         t0 = self._clock()
         while self._clock() - t0 < timeout_sec:
+            if self._cancel_requested:
+                return False
             try:
                 if not self.get_is_climbing():
                     return True

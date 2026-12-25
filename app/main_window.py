@@ -4564,10 +4564,11 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
                         _k = self._panel_to_canvas_scale(_mm)
                         _cw, _ch = _mm.canvas_size
                         _need_sx = _k > 0.0 and _cw > float(zw) * _k + 2.0
-                        _need_sy = _k > 0.0 and _ch > float(zh) * _k + 2.0
+                        # 仅明显纵向卷轴（超过 max(8px, 15% 面板高)）才计为纵卷，避免纵微卷图误禁用横向中心先验
+                        _sy_margin = max(8.0, float(zh) * 0.15) * _k
+                        _need_sy = _k > 0.0 and _ch > float(zh) * _k + _sy_margin
                         if _need_sx or _need_sy:
-                            # P2-H4: 卷轴已触及画布最左/最右（或最上/最下）边界时，角色真黄点
-                            # 会自然离开面板中心走向边缘，此时禁用 center_hint 防假黄点劫持。
+                            # P2-H4: 任一真卷轴方向触及边界时，二维点中心先验即失效，禁用 center_hint 防假黄点劫持。
                             _soff = getattr(self, "_last_scroll_off", None)
                             _clamped_x = False
                             _clamped_y = False
@@ -4580,11 +4581,11 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
                                 if _need_sy:
                                     _oy = float(_soff[1])
                                     _clamped_y = (_oy <= 2.0 or _oy >= _ch_panel - float(zh) - 2.0)
-                            _all_clamped = (
-                                (not _need_sx or _clamped_x)
-                                and (not _need_sy or _clamped_y)
+                            _any_clamped = (
+                                (_need_sx and _clamped_x)
+                                or (_need_sy and _clamped_y)
                             )
-                            if not _all_clamped:
+                            if not _any_clamped:
                                 center_hint = (float(zw) / 2.0, float(zh) / 2.0)
             except Exception:
                 center_hint = None

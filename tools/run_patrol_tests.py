@@ -1391,7 +1391,126 @@ def _test_part2_audit_fixes() -> None:
     # --- 复核补强 5: P9 extract_drops 记录 cy 供跨层过滤 ---
     assert drops_p9[0].get("cy") == 400.0, f"extract_drops must preserve cy: {drops_p9[0]}"
 
-    print("[PASS] regression: Part 2 audit fixes (P2-B1/B2/H1~H10/S1/S2 + 5 review hardening fixes)")
+    # --- 二轮微补 1: 连续卡尔曼分支 early_takeoff_x 同向校验（反向左走不误触发右跳）---
+    _drv_ck = fm.MockDriver()
+    _st_ck = {"t": 0.0, "x": 195.0}
+    def _ck_slp(dt):
+        _st_ck["t"] += float(dt)
+        if fm.KEY_LEFT in _drv_ck.pressed:
+            _st_ck["x"] -= 125.0 * float(dt)
+        elif fm.KEY_RIGHT in _drv_ck.pressed:
+            _st_ck["x"] += 125.0 * float(dt)
+    _mc_ck = fm.MotionController(
+        _drv_ck, lambda: (_st_ck["x"], 155.0),
+        sleep=_ck_slp, clock=lambda: _st_ck["t"],
+        get_fine_x=lambda: _st_ck["x"],
+    )
+    _mc_ck._fine_is_continuous = True
+    # 目标 185，early_takeoff_x=171（原意图给 KEY_RIGHT 用），当前在 195 需按 KEY_LEFT 退回
+    assert _mc_ck.walk_to_x(185.0, tolerance=2.0, early_takeoff_x=171.0) is True
+    assert not _drv_ck.pressed, f"continuous reverse walk must stop cleanly without holding KEY_LEFT: {_drv_ck.pressed}"
+    assert abs(_st_ck["x"] - 185.0) <= 4.0, f"continuous reverse walk overshot target: x={_st_ck['x']:.1f}"
+
+    # --- 二轮微补 2: _wait_x_update 与 _wait_rope_release 取消即时退出，零忙等 ---
+    _pos_cnt = [0]
+    _clm_cnt = [0]
+    _mc_wc = fm.MotionController(
+        fm.MockDriver(),
+        lambda: (_pos_cnt.__setitem__(0, _pos_cnt[0] + 1) or (100.0, 200.0)),
+        sleep=time.sleep, clock=time.monotonic,
+        get_is_climbing=lambda: (_clm_cnt.__setitem__(0, _clm_cnt[0] + 1) or True),
+    )
+    _mc_wc.request_cancel()
+    _tw0 = time.monotonic()
+    _mc_wc._wait_x_update(100.0, timeout_sec=0.5)
+    _r_rel = _mc_wc._wait_rope_release(0.5)
+    _dt_wc = time.monotonic() - _tw0
+    assert _r_rel is False and _dt_wc < 0.05 and _pos_cnt[0] == 0 and _clm_cnt[0] == 0, (
+        f"wait loops busy-spun after cancel: dt={_dt_wc:.3f}s, pos={_pos_cnt[0]}, clm={_clm_cnt[0]}"
+    )
+
+    # --- 二轮微补 3: 静止诱饵单帧丢锁跳变误选不洗白（仅 -30 衰减而非清零）---
+    _stubbed_np3 = False
+    if "numpy" not in sys.modules:
+        try:
+            import numpy as _np_check3  # noqa: F401
+        except ImportError:
+            _np_stub3 = types.ModuleType("numpy")
+            _np_stub3.ndarray = object
+            _np_stub3.uint8 = int
+            _np_stub3.array = lambda v, dtype=None: v
+            sys.modules["numpy"] = _np_stub3
+            _stubbed_np3 = True
+    import app.minimap as mm_mod3
+    _orig_det3, _orig_cv2_3, _orig_tpl3 = mm_mod3.detect, mm_mod3.cv2, mm_mod3.ME_TPL_ENABLE
+    _orig_rx3 = mm_mod3._detect_me_relaxed
+    _orig_crx3 = mm_mod3._detect_me_color_relaxed
+    _orig_grx3 = mm_mod3._detect_me_global_relaxed
+    try:
+        _cands3 = []
+        mm_mod3.cv2 = object()
+        mm_mod3.ME_TPL_ENABLE = False
+        mm_mod3.detect = lambda _f, _z: {"markers": list(_cands3), "errors": []}
+        mm_mod3._detect_me_relaxed = lambda *_a, **_kw: None
+        mm_mod3._detect_me_color_relaxed = lambda *_a, **_kw: None
+        mm_mod3._detect_me_global_relaxed = lambda *_a, **_kw: None
+
+        class _DummyFrame3:
+            shape = (200, 300, 3)
+            size = 200 * 300 * 3
+
+        _tr3 = mm_mod3.MinimapTracker()
+        _z3 = (0, 0, 128, 80)
+        _tr3._zone = _z3
+        _tr3._prev = (16.0, 40.0)
+        _tr3._vel = (0.0, 0.0)
+        for _ in range(120):
+            _cands3[:] = [
+                {"kind": "me", "cx": 64.0, "cy": 40.0, "w": 6, "h": 6, "conf": 0.99},
+                {"kind": "me", "cx": 16.0, "cy": 40.0, "w": 6, "h": 6, "conf": 0.90},
+            ]
+            _tr3.detect(_DummyFrame3(), _z3, center_hint=None)
+        _before_hits = _tr3._static_decoy_hits.get((64, 40), 0)
+        assert _before_hits >= 120
+        # 模拟单帧真黄点被遮挡，仅剩中央诱饵 (64,40) 被兜底误选（跳变 48px > 12px）
+        _cands3[:] = [{"kind": "me", "cx": 64.0, "cy": 40.0, "w": 6, "h": 6, "conf": 0.99}]
+        _tr3.detect(_DummyFrame3(), _z3, center_hint=None)
+        _after_hits = _tr3._static_decoy_hits.get((64, 40), 0)
+        assert _after_hits == _before_hits - 30 and _after_hits >= 90, (
+            f"1-frame mis-selection whitewashed decoy: before={_before_hits}, after={_after_hits}"
+        )
+    finally:
+        mm_mod3.detect, mm_mod3.cv2, mm_mod3.ME_TPL_ENABLE = _orig_det3, _orig_cv2_3, _orig_tpl3
+        mm_mod3._detect_me_relaxed = _orig_rx3
+        mm_mod3._detect_me_color_relaxed = _orig_crx3
+        mm_mod3._detect_me_global_relaxed = _orig_grx3
+        if _stubbed_np3:
+            sys.modules.pop("numpy", None)
+            sys.modules.pop("app.minimap", None)
+
+    # --- 二轮微补 4: 二维卷轴单轴触边即禁 center_hint，纵微卷图不误触发 ---
+    def _eval_center_hint(cw, ch, zw, zh, k, soff):
+        need_sx = k > 0.0 and cw > float(zw) * k + 2.0
+        sy_margin = max(8.0, float(zh) * 0.15) * k
+        need_sy = k > 0.0 and ch > float(zh) * k + sy_margin
+        if not (need_sx or need_sy):
+            return None
+        cx_c = cy_c = False
+        if soff is not None and k > 0.0:
+            if need_sx:
+                ox = float(soff[0])
+                cx_c = (ox <= 2.0 or ox >= float(cw) / k - float(zw) - 2.0)
+            if need_sy:
+                oy = float(soff[1])
+                cy_c = (oy <= 2.0 or oy >= float(ch) / k - float(zh) - 2.0)
+        return None if ((need_sx and cx_c) or (need_sy and cy_c)) else (zw / 2.0, zh / 2.0)
+
+    # 二维大图：横向触左边界 (ox=0)，纵向居中 (oy=40) -> 必须禁用 center_hint
+    assert _eval_center_hint(300, 200, 128, 80, 1.0, (0.0, 40.0)) is None
+    # 横卷 + 纵微卷（仅多 6px < 15% 面板高=12px）：横向居中 (ox=60)，纵向顶边 (oy=0) -> 保留 center_hint
+    assert _eval_center_hint(300, 86, 128, 80, 1.0, (60.0, 0.0)) == (64.0, 40.0)
+
+    print("[PASS] regression: Part 2 audit fixes (P2-B1/B2/H1~H10/S1/S2 + review hardening)")
 
 
 def main() -> int:

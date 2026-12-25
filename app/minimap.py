@@ -920,9 +920,25 @@ class MinimapTracker:
         _seen_decoys = set()
         if me is not None:
             _sel_x, _sel_y = float(me.get("cx", 0.0)), float(me.get("cy", 0.0))
+            # 仅当局部连续跟踪命中且相对上帧位移 <=12px（真实平滑走回）时才直接清零诱饵；
+            # 若是 1 帧丢锁跳变误选到静止黄灯泡，只做加速衰减(-30)防止单帧洗白。
+            _smooth_local = (
+                bool(local)
+                and self._prev is not None
+                and ((_sel_x - float(self._prev[0])) ** 2
+                     + (_sel_y - float(self._prev[1])) ** 2) ** 0.5 <= 12.0
+            )
             for _k in list(self._static_decoy_hits.keys()):
                 if abs(_k[0] - _sel_x) <= 4.0 and abs(_k[1] - _sel_y) <= 4.0:
-                    self._static_decoy_hits.pop(_k, None)
+                    if _smooth_local:
+                        self._static_decoy_hits.pop(_k, None)
+                    else:
+                        _nv_hit = self._static_decoy_hits[_k] - 30
+                        if _nv_hit <= 0:
+                            self._static_decoy_hits.pop(_k, None)
+                        else:
+                            self._static_decoy_hits[_k] = _nv_hit
+                        _seen_decoys.add(_k)  # 已做 -30 衰减，本帧不再重复 -2
             if len(me_candidates) > 1:
                 for _m in me_candidates:
                     _mx, _my = float(_m.get("cx", 0.0)), float(_m.get("cy", 0.0))
