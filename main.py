@@ -152,16 +152,22 @@ def main() -> int:
             pass
 
     _register_console_ctrl_handler(_on_console_close)
+    _sig_timer = None
     try:
         import signal as _sig
+        from PySide6.QtCore import QTimer
 
         def _on_main_signal(_signum, _frame):
+            # P1-H2: 严禁在 Qt 事件循环 C++ slot 边界抛 SystemExit，避免触发 qFatal/abort 跳过 closeEvent
             _on_console_close()
+            try:
+                window.close()
+            except Exception:
+                pass
             try:
                 app.quit()
             except Exception:
                 pass
-            raise SystemExit(0)
 
         for _sname in ("SIGINT", "SIGTERM", "SIGBREAK"):
             _s = getattr(_sig, _sname, None)
@@ -170,6 +176,11 @@ def main() -> int:
                     _sig.signal(_s, _on_main_signal)
                 except (OSError, ValueError, RuntimeError):
                     pass
+        # 定期唤醒 Python 解释器处理待决信号（Qt 事件循环纯 C++ 阻塞时不会主动轮询信号）
+        _sig_timer = QTimer()
+        _sig_timer.setInterval(500)
+        _sig_timer.timeout.connect(lambda: None)
+        _sig_timer.start()
     except Exception:
         pass
     window.showMaximized()

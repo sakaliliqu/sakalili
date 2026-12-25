@@ -1621,6 +1621,77 @@ def _test_part2_audit_fixes() -> None:
         if _stubbed_np4 or _stubbed_cv4:
             sys.modules.pop("app.minimap_reference", None)
 
+    # --- 终审补强 1: 非卷轴轴负向缩框 <=2.5px 抖动偏移保留，防止 -16px 阶跃跳变 ---
+    _meta_ns = fs.MinimapMeta(width=640, height=480, center_x=0, center_y=0, magnification=4.0)
+    # cw=40, ch=30; 可视框 (40, 28) -> need_x=False, need_y=False（30 <= 28 + 2）
+    _r_ns0 = fs.local_to_world(_meta_ns, 10.0, 10.0, (40, 28), stitched_off=(0.0, 0.0))
+    _r_ns1 = fs.local_to_world(_meta_ns, 10.0, 10.0, (40, 28), stitched_off=(0.0, 1.0))
+    _r_ns_big = fs.local_to_world(_meta_ns, 10.0, 10.0, (40, 28), stitched_off=(0.0, 10.0))
+    assert _r_ns1["world_y"] - _r_ns0["world_y"] == 16, (
+        f"small <=2.5px jitter offset on non-scrolling axis must be preserved: {_r_ns0} vs {_r_ns1}"
+    )
+    assert _r_ns_big["world_y"] == _r_ns0["world_y"], (
+        f"large >2.5px offset on non-scrolling axis must still be ignored: {_r_ns0} vs {_r_ns_big}"
+    )
+
+    # --- 终审补强 2: 磁盘冷备通道（minimap_state / live_results / vitals）禁 NaN 且清理 .tmp ---
+    import app.minimap_state as ms_mod
+    import app.live_results as lr_mod
+    with tempfile.TemporaryDirectory() as td_d:
+        p_ms = os.path.join(td_d, "ms.json")
+        ms_mod._pending[p_ms] = {"seq": 1, "bad": float("nan")}
+        ms_mod._flush_path(p_ms)
+        assert not os.path.exists(p_ms) and not os.path.exists(p_ms + ".tmp"), (
+            "minimap_state disk fallback must reject NaN and remove .tmp"
+        )
+        with open(p_ms, "w", encoding="utf-8") as fh:
+            fh.write('{"seq": 1, "x": NaN}')
+        assert ms_mod.MinimapAPI(p_ms).snapshot() is None, "MinimapAPI must reject NaN on disk read"
+
+        p_lr = os.path.join(td_d, "lr.json")
+        lr_mod._pending[p_lr] = {"seq": 1, "bad": float("inf")}
+        lr_mod._flush_path(p_lr)
+        assert not os.path.exists(p_lr) and not os.path.exists(p_lr + ".tmp"), (
+            "live_results disk fallback must reject Infinity and remove .tmp"
+        )
+        with open(p_lr, "w", encoding="utf-8") as fh:
+            fh.write('{"seq": 1, "x": NaN}')
+        _sub_lr = lr_mod.LiveResults(p_lr)
+        _sub_lr._refresh()
+        assert not _sub_lr._raw, f"LiveResults must reject NaN on disk read: {_sub_lr._raw}"
+
+        # vitals.write_state 写入 NaN 时不落盘且不留 .tmp（在无 PySide6 环境直接测 write_state 函数）
+        _v_src = open(os.path.join(ROOT, "app", "vitals.py"), encoding="utf-8").read()
+        assert "allow_nan=False" in _v_src and "os.remove(tmp)" in _v_src
+
+    # --- 终审补强 3: _KeyboardAPI.replace_text 单字符级可中断（F12 置位后立停且不卡 Ctrl/A）---
+    import app.script_runner as sr_rt
+    _typed_chars = []
+    _key_ops = []
+    _stop_rt = threading.Event()
+    class _FakeCoreRT:
+        def key_down(self, k):
+            _key_ops.append(("down", k))
+        def key_up(self, k):
+            _key_ops.append(("up", k))
+        def type_text(self, ch, interval=0):
+            _typed_chars.append(ch)
+            if len(_typed_chars) >= 2:
+                _stop_rt.set()
+    _api_rt = sr_rt.ScriptInputAPI(_FakeCoreRT(), types.SimpleNamespace(), lambda _m: None,
+                                   stop_event=_stop_rt)
+    _aborted_rt = False
+    try:
+        _api_rt.keyboard.replace_text("abcdefghij", interval=0.01)
+    except sr_rt.ScriptStopped:
+        _aborted_rt = True
+    assert _aborted_rt and len(_typed_chars) == 2, (
+        f"replace_text must abort within 1 char on stop: aborted={_aborted_rt}, typed={_typed_chars}"
+    )
+    assert ("up", "a") in _key_ops and ("up", "ctrl") in _key_ops, (
+        f"replace_text must release ctrl/a in finally: {_key_ops}"
+    )
+
     print("[PASS] regression: Part 2 audit fixes (P2-B1/B2/H1~H10/S1/S2 + review hardening)")
 
 

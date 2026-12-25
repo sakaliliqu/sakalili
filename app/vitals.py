@@ -143,11 +143,18 @@ def write_state(payload: dict, path: str | None = None) -> None:
     if shm_ok and (now - _VITAL_LAST_DISK_AT.get(target, 0.0)) < _VITAL_JSON_BACKUP_S:
         return
     tmp = target + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False)
-        fh.flush()
-    os.replace(tmp, target)
-    _VITAL_LAST_DISK_AT[target] = now
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, allow_nan=False)
+            fh.flush()
+        os.replace(tmp, target)
+        _VITAL_LAST_DISK_AT[target] = now
+    except (OSError, TypeError, ValueError):
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
 
 
 class VitalWorker(QObject):

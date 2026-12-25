@@ -336,10 +336,13 @@ def local_to_world(meta: MinimapMeta | None,
             score = found[2]
             reason = REASON_TEMPLATE
         elif stitched_off is not None:
-            # P2-H2: 保留亚像素浮点卷轴偏移，避免先取整再乘 16 产生 ±8 世界px 台阶跳变
+            # P2-H2: 保留亚像素浮点卷轴偏移，避免先取整再乘 16 产生 ±8 世界px 台阶跳变；
+            # 非卷轴轴若带 <=2.5px 的参考图框选抖动校正量也一并保留，防止负向缩框引发 ±16px 跳变。
             try:
-                offset_x = float(stitched_off[0]) if need_x else 0.0
-                offset_y = float(stitched_off[1]) if need_y else 0.0
+                _sox = float(stitched_off[0])
+                _soy = float(stitched_off[1])
+                offset_x = _sox if (need_x or abs(_sox) <= 2.5) else 0.0
+                offset_y = _soy if (need_y or abs(_soy) <= 2.5) else 0.0
                 reason = REASON_STITCH
                 matched_x = matched_y = True
             except (TypeError, ValueError, IndexError):
@@ -359,6 +362,17 @@ def local_to_world(meta: MinimapMeta | None,
                 reason = REASON_NO_CV
         if reason == REASON_TEMPLATE:
             matched_x = matched_y = True
+    elif stitched_off is not None:
+        # 非卷轴小地图出现 ±1~2px 自动框缩边抖动时，保留 <=2.5px 的参考图校正偏移
+        try:
+            _sox = float(stitched_off[0])
+            _soy = float(stitched_off[1])
+            if abs(_sox) <= 2.5:
+                offset_x = _sox
+            if abs(_soy) <= 2.5:
+                offset_y = _soy
+        except (TypeError, ValueError, IndexError):
+            pass
 
     canvas_x = offset_x + local_x
     canvas_y = offset_y + local_y

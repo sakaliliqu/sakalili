@@ -5416,15 +5416,15 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
             crop = frame[y:y + h, x:x + w]
             if crop.size == 0:
                 return None
-            if (w, h) != (int(ref.box_w), int(ref.box_h)):
-                # 画布框与参考图尺寸不符（自动框锁错/换分辨率）：locate() 会静默
+            if abs(w - int(ref.box_w)) > 2 or abs(h - int(ref.box_h)) > 2:
+                # 画布框与参考图尺寸差超过 ±2px 容差（自动框锁错/换分辨率）：locate() 会静默
                 # 返回 None，这里补一条变化门控日志，便于一眼看出参考图定位被跳过。
                 key = (w, h)
                 if key != getattr(self, "_ref_size_warn_key", None):
                     self._ref_size_warn_key = key
                     self._log_script(
                         f"[全图·参考] 画布框 {w}×{h} 与参考图 "
-                        f"{int(ref.box_w)}×{int(ref.box_h)} 尺寸不符，"
+                        f"{int(ref.box_w)}×{int(ref.box_h)} 尺寸差 >2px，"
                         "跳过参考图定位")
                 return None
             self._ref_size_warn_key = None

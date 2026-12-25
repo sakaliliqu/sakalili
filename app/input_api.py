@@ -1706,12 +1706,11 @@ class InputCore:
     def release_all(self) -> None:
         """补发所有未释放的键与鼠标按钮。停止脚本/退出程序时必调。"""
         with self._serial_io_lock:
-            ser = self._serial
-        if ser is not None:
-            try:
-                ser.release_all()
-            except Exception:
-                pass
+            if self._serial is not None:
+                try:
+                    self._serial.release_all()
+                except Exception:
+                    pass
         # 两个后台后端各自保存按下集合；释放失败只记日志，继续清其它通道。
         self._release_background()
         if self._ml is not None:

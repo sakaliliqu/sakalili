@@ -220,7 +220,35 @@ class _KeyboardAPI:
         self._api._core_or_stop().type_text(text, interval)
 
     def replace_text(self, text: str, interval: float = 0.045) -> None:
-        self._api._core_or_stop().replace_text(text, interval)
+        """全选并逐字替换文本；每字符前检查停止信号并使用可中断 sleep，F12 可在单字符内中止。"""
+        core = self._api._core_or_stop()
+        ctrl_down = False
+        a_down = False
+        try:
+            ctrl_down = True
+            core.key_down("ctrl")
+            self._api.sleep(0.025)
+            a_down = True
+            self._api._core_or_stop().key_down("a")
+            self._api.sleep(0.055)
+        finally:
+            if a_down:
+                try:
+                    self._api._core.key_up("a")
+                except Exception:
+                    pass
+            if ctrl_down:
+                try:
+                    self._api._core.key_up("ctrl")
+                except Exception:
+                    pass
+        self._api.sleep(0.045)
+        iv = max(0.0, float(interval))
+        for ch in str(text):
+            self._api.check_stop()
+            self._api._core_or_stop().type_text(ch, interval=0)
+            if iv > 0.0:
+                self._api.sleep(iv)
 
     def release_all_keys(self) -> None:
         # H2: 停止后兜底全释放始终放行

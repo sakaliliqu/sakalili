@@ -515,14 +515,18 @@ def main(argv: list[str]) -> int:
     monitor.on_panic(_on_panic_stop)
     monitor.on_pause(_on_pause_toggle)
     _register_console_ctrl_handler(_on_panic_stop)
+    _in_finally = [False]
+    _term_raised = [False]
     # P1-H2: 注册 SIGINT/SIGTERM（及 Windows SIGBREAK）信号处理，确保进程被终止时
-    # 立刻释放全部键鼠并走主循环 finally 关口，而不是直接硬退漏松键。
+    # 立刻释放全部键鼠并走主循环 finally 关口；已进入 finally 时不再二次抛 SystemExit 腰斩收尾。
     try:
         import signal as _sig
 
         def _on_term_signal(_signum, _frame):
             _on_panic_stop()
-            raise SystemExit(0)
+            if not _in_finally[0] and not _term_raised[0]:
+                _term_raised[0] = True
+                raise SystemExit(0)
 
         for _sname in ("SIGINT", "SIGTERM", "SIGBREAK"):
             _s = getattr(_sig, _sname, None)
@@ -568,6 +572,7 @@ def main(argv: list[str]) -> int:
         _out("[host] 脚本抛出异常:\n" + traceback.format_exc().rstrip())
         code = 1
     finally:
+        _in_finally[0] = True
         try:
             core.release_all()
         except Exception:

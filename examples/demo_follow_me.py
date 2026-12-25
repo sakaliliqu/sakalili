@@ -6142,12 +6142,16 @@ def _release_inputs(state, reason=""):
 
 
 def _reset_transient_combat_and_motion_state(state) -> None:
-    """P1-H5: 暂停/重连接管时清空追怪锁、瞬移待判、旧速度估计与追踪缓存，防止恢复首帧被旧状态拉扯。"""
+    """P1-H5: 暂停/重连接管时清空追怪锁、战斗锁/让行态、瞬移待判、旧速度估计与追踪缓存，防止恢复首帧被旧状态拉扯。"""
     if not isinstance(state, dict):
         return
     for _k in ("patrol_lock", "patrol_new", "patrol_tp_pending",
-               "speed_est", "plat_seq", "plat_me"):
+               "speed_est", "plat_seq", "plat_me",
+               "attack_lock", "z_release_due", "z_release_reason",
+               "combat_yield_since"):
         state[_k] = None
+    state["atk_vertical_active"] = False
+    state["fullmap_combat_yield"] = False
     _hist = state.get("dl_cx_hist")
     if isinstance(_hist, list):
         _hist.clear()
@@ -6160,7 +6164,7 @@ def _reset_transient_combat_and_motion_state(state) -> None:
 
 
 def _hard_release_move_keys(state, reason=""):
-    """安全区返回/巡路动作收尾专用：物理松开全部仍按着的方向键并清空跟踪状态。
+    """安全区返回/巡路动作收尾专用：先停后台运动线程，再物理松开全部仍按着的键并清空跟踪状态。
 
     _tap_dir_once / 瞬移等路径直接 kb.down 后若 up 失败，按键会卡在游戏里、
     且不在 dir_held/dl_dirs 里，普通 _release_inputs 松不掉 → 残留的 right
@@ -6168,7 +6172,21 @@ def _hard_release_move_keys(state, reason=""):
     现在全图 MotionDriver 自己追踪物理按住的键（held_keys/release_held），
     只对真实按住的键补发 up；不再每帧无条件对四个方向键发空 up（25Hz×4 条输入帧）。
     """
+    _fsm = state.get("fullmap_fsm") if isinstance(state, dict) else None
+    if _fsm is not None and hasattr(_fsm, "cancel_async"):
+        try:
+            _fsm.cancel_async()
+        except Exception:
+            pass
     _z_release(state, reason, immediate=True)
+    _motion_hr = globals().get("_FULLMAP_MOTION")
+    _jkey_hr = str(getattr(_motion_hr, "jump_key", None)
+                   or CONFIG.get("jump_key") or "alt").strip().lower()
+    if _jkey_hr:
+        try:
+            kb.up(_jkey_hr)
+        except Exception:
+            pass
     try:
         _release_rest_jump(state, reason)
     except Exception:

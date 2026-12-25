@@ -41,6 +41,10 @@ def demand_path() -> str:
     return os.path.join(app_dir(), DEMAND_NAME)
 
 
+def _reject_json_constant(const: str):
+    raise ValueError(f"非法 JSON 浮点常量: {const}")
+
+
 def _read_demand_raw(default_hz: float = 25.0) -> dict:
     """读需求文件原始 dict（0.2s 缓存）；缺失/损坏返回空 dict。"""
     now = time.monotonic()
@@ -50,7 +54,7 @@ def _read_demand_raw(default_hz: float = 25.0) -> dict:
     raw: dict = {}
     try:
         with open(demand_path(), "r", encoding="utf-8") as fh:
-            got = json.load(fh)
+            got = json.load(fh, parse_constant=_reject_json_constant)
         if isinstance(got, dict):
             raw = got
     except (OSError, ValueError, TypeError):
@@ -90,17 +94,20 @@ def read_realme_gate():
 
 
 def _atomic_write(payload: dict, path: str) -> None:
-    """先写 .tmp 再 os.replace，保证脚本永远读不到半截 JSON。
-
-    去掉 fsync：脚本侧只需要读到"最新值"，200ms 滞后完全可接受，
-    fsync 的 syscall 级阻塞（机械盘 1-5ms/次，SSD 也有 ~0.1ms 固定开销）
-    是 60fps 模式下主线程 CPU 热点之一。flush 保留只是让 OS 尽快拿到 buffer。
-    """
+    """先写 .tmp 再 os.replace，保证脚本永远读不到半截 JSON（并禁止 NaN/Infinity）。"""
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False)
-        fh.flush()
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, allow_nan=False)
+            fh.flush()
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _flush_path(path: str) -> None:
@@ -110,7 +117,7 @@ def _flush_path(path: str) -> None:
         return
     try:
         _atomic_write(payload, path)
-    except OSError:
+    except (OSError, TypeError, ValueError):
         pass
     _last_flush_at[path] = time.monotonic()
 
@@ -248,7 +255,7 @@ class MinimapAPI:
                 return MinimapSnapshot(data)
         try:
             with open(path, "r", encoding="utf-8") as fh:
-                raw = json.load(fh)
+                raw = json.load(fh, parse_constant=_reject_json_constant)
         except (OSError, ValueError):
             return None
         return MinimapSnapshot(raw) if isinstance(raw, dict) else None

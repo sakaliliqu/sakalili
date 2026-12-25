@@ -39,17 +39,26 @@ def result_path() -> str:
     return os.environ.get(RESULT_ENV) or DEFAULT_PATH
 
 
-def _atomic_write(payload: dict, path: str) -> None:
-    """先写 .tmp 再 os.replace，保证脚本永远读不到半截 JSON（原子替换）。
+def _reject_json_constant(const: str):
+    raise ValueError(f"非法 JSON 浮点常量: {const}")
 
-    这里只保留 flush（Python buffer → OS buffer），去掉 fsync 避免阻塞主线程。
-    降频策略让真正写盘 ≤ 5Hz，脚本侧 10ms 轮询 + mtime 校验天然容忍 200ms 滞后。
-    """
+
+def _atomic_write(payload: dict, path: str) -> None:
+    """先写 .tmp 再 os.replace，保证脚本永远读不到半截 JSON（并禁止 NaN/Infinity）。"""
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
-        fh.flush()
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"),
+                      allow_nan=False)
+            fh.flush()
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _flush_path(path: str) -> None:
@@ -58,7 +67,7 @@ def _flush_path(path: str) -> None:
         return
     try:
         _atomic_write(payload, path)
-    except OSError:
+    except (OSError, TypeError, ValueError):
         pass
     _last_flush_at[path] = time.monotonic()
 
@@ -307,9 +316,9 @@ class LiveResults:
             return
         try:
             with open(self.path, "r", encoding="utf-8") as fh:
-                raw = json.load(fh)
+                raw = json.load(fh, parse_constant=_reject_json_constant)
         except (OSError, ValueError):
-            return  # 正在替换的瞬间读失败，下次轮询再来
+            return  # 正在替换的瞬间读失败或含非法浮点常量，下次轮询再来
         with self._lock:
             self._raw = raw
             self._mtime = st.st_mtime_ns
