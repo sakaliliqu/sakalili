@@ -6799,15 +6799,25 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
             new = cur.get(key) if isinstance(cur.get(key), dict) else {}
             old = prev.get(key) if isinstance(prev.get(key), dict) else {}
             if new.get("ok"):
-                if (old.get("ok") and old.get("cur") == new.get("cur")
-                        and old.get("max") == new.get("max")):
-                    continue
+                new_cur, new_max = new.get("cur"), new.get("max")
+                new_pct = float(new.get("pct") or 0.0)
+                if new_cur is not None and new_max is not None:
+                    if (old.get("ok") and old.get("cur") == new_cur
+                            and old.get("max") == new_max):
+                        continue
+                else:
+                    old_pct = float(old.get("pct") or 0.0) if old.get("ok") else -1.0
+                    if old.get("ok") and abs(new_pct - old_pct) < 2.0:
+                        continue
                 if now - float(stamps.get(key, 0.0)) < 2.0:
                     continue
                 stamps[key] = now
-                self._log_script(
-                    f"[吃药] {title} OCR：{new.get('cur')}/{new.get('max')} → "
-                    f"{float(new.get('pct') or 0.0):.0f}%（原文「{new.get('text')}」）")
+                if new_cur is not None and new_max is not None:
+                    self._log_script(
+                        f"[吃药] {title} OCR：{new_cur}/{new_max} → "
+                        f"{new_pct:.0f}%（原文「{new.get('text')}」）")
+                else:
+                    self._log_script(f"[吃药] {title} 色条：{new_pct:.0f}%")
             elif new.get("text") and new.get("text") != old.get("text"):
                 if now - float(stamps.get(key + "_fail", 0.0)) < 5.0:
                     continue
@@ -6840,7 +6850,7 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
         if label is None:
             return
         if not self._potion_enabled():
-            label.setText("未启用（勾选「启用自动吃药」后开始实时 OCR）")
+            label.setText("未启用（勾选「启用自动吃药」后开始实时识别）")
             return
         res = getattr(self, "_vital_result", None) or {}
         parts = []
@@ -6857,9 +6867,11 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
                 else:
                     parts.append(f"{title}：等待识别…")
                 continue
-            parts.append(
-                f"{title}：{val.get('cur')}/{val.get('max')}"
-                f"（{float(val.get('pct') or 0.0):.0f}%）")
+            pct = float(val.get("pct") or 0.0)
+            if val.get("cur") is not None and val.get("max") is not None:
+                parts.append(f"{title}：{val.get('cur')}/{val.get('max')}（{pct:.0f}%）")
+            else:
+                parts.append(f"{title}：{pct:.0f}%（色条）")
         label.setText("｜".join(parts))
 
     def _on_vital_zone_changed(self, name: str) -> None:
