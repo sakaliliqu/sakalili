@@ -1885,6 +1885,8 @@ def _test_part3_audit_fixes() -> None:
     assert 'state["monster_tracker_tracks"] = []' in demo_src
     assert demo_src.count('getattr(_FULLMAP_MOTION, "is_combat_blocked", None)') >= 2, (
         "both _fullmap_priority_interrupt and _patrol_tick must use is_combat_blocked()")
+    assert 'decision.action in ("camp", "return")' in demo_src
+    assert 'state["combat_motion_cooldown_until"]' in demo_src
 
     import fullmap_motion as fm
     _x_box = [100.0]

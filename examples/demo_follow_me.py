@@ -9513,9 +9513,14 @@ def _fullmap_combat_motion(state, snap, mm, settings, decided) -> bool:
     except Exception:
         current_x = float(wp[0])
     tolerance = max(0.0, float(CONFIG.get("combat_arrive_tol_world_px", 18.0)))
-    if abs(target_x - current_x) <= tolerance:
+    edge_margin = float(CONFIG.get("combat_edge_margin_world_px", 25.0))
+    _lo = float(node.x_min) + edge_margin
+    _hi = float(node.x_max) - edge_margin
+    _eff_target = min(max(target_x, _lo), _hi) if _hi > _lo else target_x
+    if abs(_eff_target - current_x) <= tolerance:
         mc.stop()
-        return True
+        state["combat_motion_cooldown_until"] = time.monotonic() + 2.0
+        return False
     if decision.action == "engage":
         try:
             from fullmap_combat import WorldRect, preview_teleport_landing
@@ -9533,7 +9538,7 @@ def _fullmap_combat_motion(state, snap, mm, settings, decided) -> bool:
                 preview = preview_teleport_landing(
                     current_x, target_x, max_distance,
                     (node.x_min, node.x_max), fence=fence,
-                    edge_margin=float(CONFIG.get("combat_edge_margin_world_px", 25.0)),
+                    edge_margin=edge_margin,
                     surface_validator=lambda x: math.isfinite(float(node.surface_y_at(x))))
                 state["combat_last_landing"] = {
                     "ok": preview.ok, "x": preview.x, "reason": preview.reason}
@@ -9552,17 +9557,22 @@ def _fullmap_combat_motion(state, snap, mm, settings, decided) -> bool:
         state.get("jc_suppress") or state.get("combat_external_hold"))
     try:
         ok = mc.walk_to_x(
-            target_x, tolerance=tolerance,
+            _eff_target, tolerance=tolerance,
             timeout_sec=float(CONFIG.get("combat_walk_timeout_s", 3.5)),
             platform_bounds=(node.x_min, node.x_max),
-            safe_margin=float(CONFIG.get("combat_edge_margin_world_px", 25.0)),
+            safe_margin=edge_margin,
             speed_scale=0.5, arrive_jitter_px=3.0)
         state["combat_last_walk_ok"] = bool(ok)
     finally:
         mc.priority_interrupt_checker = old_checker
         _hard_release_move_keys(state, "P8 战斗走位收尾")
-    _diag(f"[P8] {decision.action} target={target_x:.1f} "
+    _diag(f"[P8] {decision.action} target={_eff_target:.1f} "
           f"coverage={decision.current_coverage}/{decision.coverage} {decision.reason}")
+    _end_pos = mc._pos() if hasattr(mc, "_pos") else None
+    _moved_px = abs(float(_end_pos[0]) - current_x) if _end_pos is not None else 0.0
+    if not ok or _moved_px < 4.0:
+        state["combat_motion_cooldown_until"] = time.monotonic() + 2.0
+        return False
     return True
 
 
@@ -10873,14 +10883,15 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                 _clear_since = state.get("combat_clear_since")
                 _clear_for = (float(now) - float(_clear_since)
                               if _clear_since is not None else 0.0)
-                # 无目标时：attack / idle(combat) / 无怪的 camp 都不算战斗接管，直接交还巡路。
+                # 无目标时：attack / idle(combat) / 无怪的 camp、return 都不算战斗接管，直接交还巡路。
                 _no_world_mobs = not bool(state.get("combat_world_monsters"))
                 _idle_no_target = bool(
                     decision is not None and not has
                     and (decision.action == "attack"
                          or (decision.action == "idle"
                              and decision.layer == "combat")
-                         or (decision.action == "camp" and _no_world_mobs)))
+                         or (decision.action in ("camp", "return")
+                             and _no_world_mobs)))
                 if _idle_no_target:
                     _log_once_platform(
                         "fullmap_combat_attack_idle",
@@ -10899,8 +10910,13 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                             _fsm.note_combat_end()
                     except Exception:
                         pass
+                    _brain = state.get("combat_brain")
+                    if _brain is not None:
+                        _brain.return_target = None
+                        _brain.empty_since = None
                     state["fullmap_combat_yield"] = False
                     state["combat_yield_since"] = None
+                    state["combat_motion_cooldown_until"] = float(now) + 4.0
                     state["atk_mouse_seeded"] = False
                     state["atk_mouse_target"] = None
                     state["combat_clear_since"] = float(now)
@@ -10928,11 +10944,12 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                     state["fullmap_combat_yield"] = True
                     _attack_cycle(state, why, snap, mbox, rbox)
                     _combat_takeover = True
-                # 只有真正需要战斗移动（engage/return/camp）时才取消巡路并走 _fullmap_combat_motion；
+                # 只有真正需要战斗移动（engage/return/camp）且未处冷却时才取消巡路并走 _fullmap_combat_motion；
                 # decision.action == "patrol" 绝不可调用 cancel_async() 误杀后台巡路线程！
                 elif (decided and decision is not None
                       and decision.action in ("engage", "return", "camp")
-                      and not _idle_no_target):
+                      and not _idle_no_target
+                      and float(now) >= float(state.get("combat_motion_cooldown_until") or 0.0)):
                     _z_release(state, "战斗走位先松攻击键")
                     _fsm_pre = state.get("fullmap_fsm")
                     if _fsm_pre is not None and hasattr(_fsm_pre, "cancel_async"):
