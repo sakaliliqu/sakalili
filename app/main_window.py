@@ -6759,7 +6759,7 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
         worker.submit({
             "seq": self._vital_seq,
             "mode": mode,
-            "color_order": "RGB",
+            "color_order": "BGR",
             "hp_crop": self._vital_zone_crop(frame, "hp_bar"),
             "mp_crop": self._vital_zone_crop(frame, "mp_bar"),
         })
