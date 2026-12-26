@@ -1924,6 +1924,34 @@ def _test_part3_audit_fixes() -> None:
     assert not _after_crit_calls and all(x < 160.0 for x in _combat_called_at), (
         f"combat interrupt must be blocked after entering 24px window: {_combat_called_at}")
 
+    # --- 孤立/不可达平台防卡死 OBSERVE 回归：P1<->P2 可达，P3 孤立不可达，访问完 P1/P2 后必须开新一圈 ---
+    class _MiniNode:
+        def __init__(self, nid, x0, x1, y):
+            self.id, self.x_min, self.x_max, self.y_center = nid, x0, x1, y
+            self.surface_y_at = lambda _x, _y=y: _y
+
+    class _MiniEdge:
+        def __init__(self, f, t):
+            self.from_id, self.to_id, self.action, self.cost = f, t, "WALK_RIGHT", 1.0
+            self.takeoff_x, self.trigger_x, self.landing_x, self.ladder_id = None, None, None, None
+
+    class _MiniGraph:
+        def __init__(self):
+            self.nodes = {1: _MiniNode(1, 0, 100, 0), 2: _MiniNode(2, 100, 200, 0), 3: _MiniNode(3, 500, 600, -500)}
+        def find_path(self, a, b, edge_penalty_fn=None):
+            if (a, b) == (1, 2):
+                return [_MiniEdge(1, 2)]
+            if (a, b) == (2, 1):
+                return [_MiniEdge(2, 1)]
+            return []
+
+    _fsm_lap = fm.PlatformPatrolFSM(_MiniGraph(), _mc_crit, clock=lambda: 10.0)
+    _fsm_lap.visited = {1, 2}
+    _fsm_lap.current_pid = 2
+    _fsm_lap._plan()
+    assert _fsm_lap.phase == fm.PatrolPhase.PLAN and _fsm_lap.target_pid == 1, (
+        f"expected new lap to P1 when only unreachable P3 remains, got phase={_fsm_lap.phase} target={_fsm_lap.target_pid}")
+
     # --- P3-S1: check_dataset 允许贴边/满宽框、拦截边缘越界、提示方向类 fliplr=0.0 ---
     with tempfile.TemporaryDirectory() as td:
         img_dir = os.path.join(td, "images", "train")

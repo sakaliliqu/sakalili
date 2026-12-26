@@ -3053,6 +3053,17 @@ class PlatformPatrolFSM:
                     self.log("[全图·巡路] %s遍历完成，重新开始"
                              % ("勾选平台" if allowed is not None else "全图"))
                 pick = self._best_target(pid, candidates)
+                if pick is None and len(self.visited) > 1:
+                    # 剩余未访问平台均不可达（例如地图里存在孤立/无入边平台）：
+                    # 说明本圈所有可达平台已遍历完毕，立刻清空 visited 开启新一圈巡路，
+                    # 避免 candidates 非空导致永远进不了重置分支而卡死在 OBSERVE。
+                    unreach = ",".join("P%d" % p for p in sorted(candidates)[:6])
+                    self.visited.clear()
+                    self.visited.add(pid)
+                    candidates = [p for p in pool if p != pid]
+                    self.log("[全图·巡路] 剩余未访问平台不可达（%s），开启新一圈遍历"
+                             % (unreach or "-"))
+                    pick = self._best_target(pid, candidates) if candidates else None
                 if pick is None and allowed is not None:
                     # 勾选平台全部不可达（被墙/断连）：告警一次，临时退回全图巡路
                     signature = tuple(sorted(allowed))
@@ -3065,6 +3076,12 @@ class PlatformPatrolFSM:
                                   and int(p) not in self.dynamic_nodes
                                   and int(p) not in _blocked]
                     pick = self._best_target(pid, candidates) if candidates else None
+                    if pick is None:
+                        candidates = [int(p) for p in self.graph.nodes
+                                      if int(p) != pid
+                                      and int(p) not in self.dynamic_nodes
+                                      and int(p) not in _blocked]
+                        pick = self._best_target(pid, candidates) if candidates else None
                 if pick is None:
                     # 2026-12-21：不再直接进 RECOVER 三级空转。无可达目标时原地退避
                     # NO_REACHABLE_BACKOFF_S 秒再重选并重置恢复等级（退避期内 OBSERVE
