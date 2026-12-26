@@ -952,16 +952,16 @@ class InputCore:
                        gap_ms=(5, 15),
                        turn_follow_px=(3, 10), turn_windup_ms=(20, 60),
                        overshoot_px=(2, 8), overshoot_prob: float = 0.3,
-                       max_steps: int = 10,
+                       max_steps: int = 28,
                        arc_px=(0.02, 0.06), arc_prob: float = 0.6,
                        arc_max_px: float = 24.0, tail_slow: float = 0.55,
-                       min_jerk: bool = False,
+                       min_jerk: bool = True,
                        ballistic: bool = False,
-                       bezier: bool = False,
+                       bezier: bool = True,
                        curvature_slow: bool = False,
-                       ou_noise: bool = False, ou_tau_s: float = 0.08,
+                       ou_noise: bool = True, ou_tau_s: float = 0.08,
                        ou_gain: float = 0.05,
-                       fitts: bool = False, fitts_a: float = 0.10,
+                       fitts: bool = True, fitts_a: float = 0.10,
                        fitts_b: float = 0.06,
                        target_size_px=None,
                        start_xy=None,
@@ -1328,8 +1328,8 @@ class InputCore:
             self._held_buttons.pop(button, None)
 
     def click(self, button: str = "left", count: int = 1,
-              interval: float = 0.05, *,
-              human: bool = False, lognorm: bool = True,
+              interval: float = 0.08, *,
+              human: bool = True, lognorm: bool = True,
               reaction_ms=(60, 180), hold_ms=(50, 120)) -> None:
         """鼠标点击。human=False（默认）保持原即时行为。
 
@@ -1375,8 +1375,9 @@ class InputCore:
                     gap = float(interval)
                 time.sleep(max(0.0, gap))
 
-    def double_click(self, button: str = "left", interval: float = 0.05) -> None:
-        self.click(button, count=2, interval=interval)
+    def double_click(self, button: str = "left", interval: float = 0.08,
+                     *, human: bool = True) -> None:
+        self.click(button, count=2, interval=interval, human=human)
 
     def _human_move_abs(self, x: int, y: int, lognorm: bool = True) -> None:
         """前台/串口的客户区点击兜底：分段移动、换向停顿、右偏时长。"""
@@ -1582,29 +1583,42 @@ class InputCore:
         for k in keys:
             self.key_up(k)
 
-    def tap(self, key: str, times: int = 1, interval: float = 0.05) -> None:
+    def tap(self, key: str, times: int = 1, interval: float = 0.08,
+            *, human: bool = True) -> None:
         for i in range(max(1, int(times))):
             self.key_down(key)
+            if human:
+                time.sleep(_rand_lognorm(0.065, 0.35, 0.038, 0.130))
             self.key_up(key)
             if i < times - 1:
-                time.sleep(max(0.0, interval))
+                if human and interval > 0:
+                    gap = _rand_lognorm(max(0.04, float(interval)), 0.35,
+                                        max(0.03, float(interval) * 0.5),
+                                        max(0.08, float(interval) * 2.0))
+                else:
+                    gap = max(0.0, float(interval))
+                time.sleep(gap)
 
-    def hotkey(self, *keys: str) -> None:
+    def hotkey(self, *keys: str, human: bool = True) -> None:
         """组合键，例如 hotkey('ctrl', 'c')。按顺序按下，逆序释放。"""
         pressed: list[str] = []
         try:
             for k in keys:
                 self.key_down(k)
                 pressed.append(k)
-                time.sleep(0.01)
+                time.sleep(_rand_lognorm(0.032, 0.35, 0.018, 0.070) if human else 0.01)
+            if human and pressed:
+                time.sleep(_rand_lognorm(0.055, 0.35, 0.035, 0.110))
         finally:
-            for k in reversed(pressed):
+            for idx, k in enumerate(reversed(pressed)):
                 try:
                     self.key_up(k)
                 except Exception:
                     pass
+                if human and idx < len(pressed) - 1:
+                    time.sleep(_rand_lognorm(0.025, 0.35, 0.012, 0.055))
 
-    def type_text(self, text: str, interval: float = 0.01) -> None:
+    def type_text(self, text: str, interval: float = 0.085, *, human: bool = True) -> None:
         """以 Unicode 方式输入任意文本 (支持中文/emoji，不受键盘布局影响)。
 
         物理输出（串口）只支持可打印 ASCII，非 ASCII 字符会跳过并提示一次。
@@ -1641,7 +1655,11 @@ class InputCore:
                     else:
                         skipped += 1
                     if interval > 0:
-                        time.sleep(interval)
+                        pause = (_rand_lognorm(float(interval), 0.4,
+                                               float(interval) * 0.5,
+                                               float(interval) * 2.0)
+                                 if human else float(interval))
+                        time.sleep(max(0.0, pause))
                 if skipped and not self._type_text_warned:
                     self._type_text_warned = True
                     self._log(f"[输入] 物理输出只支持 ASCII，已跳过 {skipped} 个非 ASCII 字符")
@@ -1666,7 +1684,11 @@ class InputCore:
             ups = [self._key_input(0, up=True, unicode_scan=u) for u in units]
             self._send(downs + ups)
             if interval > 0:
-                time.sleep(interval)
+                pause = (_rand_lognorm(float(interval), 0.4,
+                                       float(interval) * 0.5,
+                                       float(interval) * 2.0)
+                         if human else float(interval))
+                time.sleep(max(0.0, pause))
 
     def replace_text(self, text: str, interval: float = 0.045) -> None:
         """全选当前字段并替换文本；组合键和逐字间隔均为右偏对数正态。"""
@@ -1706,11 +1728,12 @@ class InputCore:
     def release_all(self) -> None:
         """补发所有未释放的键与鼠标按钮。停止脚本/退出程序时必调。"""
         with self._serial_io_lock:
-            if self._serial is not None:
-                try:
-                    self._serial.release_all()
-                except Exception:
-                    pass
+            ser = self._serial
+        if ser is not None:
+            try:
+                ser.release_all()
+            except Exception:
+                pass
         # 两个后台后端各自保存按下集合；释放失败只记日志，继续清其它通道。
         self._release_background()
         if self._ml is not None:

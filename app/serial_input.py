@@ -310,6 +310,7 @@ class SerialHidBackend:
         self._write(ser, line)
         if wheel:
             self._write(ser, f"W,{wheel}\n")
+        self._drain_rx(ser)
         with self._lock:
             if version > self._written:
                 self._written = version
@@ -364,6 +365,23 @@ class SerialHidBackend:
             n = ser.write(raw)
         if n != len(raw):
             raise SerialHidError(f"写入不完整：{n}/{len(raw)}")
+
+    def _drain_rx(self, ser) -> None:
+        """非阻塞排空固件回传日志，防 RX 缓冲满溢并转发 [WD]/[ERR]/[WARN] 告警。"""
+        try:
+            with self._io_lock:
+                waiting = getattr(ser, "in_waiting", 0)
+                if not waiting:
+                    return
+                raw = ser.read(min(int(waiting), 512))
+            if not raw:
+                return
+            for line in raw.decode("utf-8", errors="ignore").splitlines():
+                text = line.strip()
+                if text and ("[WD]" in text or "[ERR]" in text or "[WARN]" in text):
+                    self._log(f"[ESP32] {text}")
+        except Exception:
+            pass
 
     def send(self, line: str) -> None:
         """原始行下发：仅供离线测量/调试，正常键鼠路径不要用。"""
@@ -542,6 +560,8 @@ class SerialHidBackend:
             return
         with self._lock:
             self._ensure_ok()
+            if b in self._buttons and b not in self._btn_release_at:
+                return
             self._buttons.add(b)
             self._btn_down_at[b] = time.monotonic()
             self._btn_release_at.pop(b, None)
@@ -594,6 +614,8 @@ class SerialHidBackend:
         token, kind, value, shift = unit
         with self._lock:
             self._ensure_ok()
+            if token in self._units and token not in self._release_at:
+                return
             self._units[token] = (kind, value, shift)
             self._down_at[token] = time.monotonic()
             self._release_at.pop(token, None)
