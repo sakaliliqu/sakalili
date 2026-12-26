@@ -150,11 +150,11 @@ class _MouseAPI:
         self._api._core.mouse_up(button)
 
     def click(self, button: str = "left", count: int = 1,
-              interval: float = 0.05, **kwargs) -> None:
+              interval: float = 0.08, **kwargs) -> None:
         self._api._core_or_stop().click(button, count, interval, **kwargs)
 
-    def double_click(self, button: str = "left") -> None:
-        self._api._core_or_stop().double_click(button)
+    def double_click(self, button: str = "left", **kwargs) -> None:
+        self._api._core_or_stop().double_click(button, **kwargs)
 
     def click_client(self, x: int, y: int, button: str = "left", count: int = 1,
                      interval: float = 0.08, **kwargs) -> None:
@@ -208,16 +208,16 @@ class _KeyboardAPI:
         # H2: 同上，释放类操作始终放行
         self._api._core.release(*keys)
 
-    def tap(self, key: str, times: int = 1, interval: float = 0.05) -> None:
-        self._api._core_or_stop().tap(key, times, interval)
+    def tap(self, key: str, times: int = 1, interval: float = 0.08, **kwargs) -> None:
+        self._api._core_or_stop().tap(key, times, interval, **kwargs)
 
-    def hotkey(self, *keys: str) -> None:
+    def hotkey(self, *keys: str, **kwargs) -> None:
         """组合键，例如 hotkey('ctrl', 'c')。"""
-        self._api._core_or_stop().hotkey(*keys)
+        self._api._core_or_stop().hotkey(*keys, **kwargs)
 
-    def type_text(self, text: str, interval: float = 0.01) -> None:
+    def type_text(self, text: str, interval: float = 0.085, **kwargs) -> None:
         """输入文本 (Unicode，支持中文)。"""
-        self._api._core_or_stop().type_text(text, interval)
+        self._api._core_or_stop().type_text(text, interval, **kwargs)
 
     def replace_text(self, text: str, interval: float = 0.045) -> None:
         """全选并逐字替换文本；每字符前检查停止信号并使用可中断 sleep，F12 可在单字符内中止。"""

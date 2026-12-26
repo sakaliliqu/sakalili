@@ -50,16 +50,19 @@ class EdgeTemplateMatcher:
         self.threshold = float(threshold)
         self.scales = tuple(float(s) for s in scales)
         self.templates = []
+        self._compiled = []
         self.error = ""
         self.reload()
 
     def reload(self) -> None:
         self.templates = []
+        self._compiled = []
         self.error = ""
         if not self.folder or not os.path.isdir(self.folder):
             return
         try:
             import cv2
+            import numpy as np
         except Exception as exc:
             self.error = f"cv2 不可用：{exc}"
             return
@@ -73,7 +76,18 @@ class EdgeTemplateMatcher:
             img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
             if img is None or img.size == 0:
                 continue
-            self.templates.append((state.strip().lower(), target.strip().lower(), img))
+            st = state.strip().lower()
+            tg = target.strip().lower()
+            self.templates.append((st, tg, img))
+            scaled_edges = []
+            for scale in self.scales:
+                tw = max(4, int(round(img.shape[1] * scale)))
+                th = max(4, int(round(img.shape[0] * scale)))
+                resized = cv2.resize(img, (tw, th), interpolation=cv2.INTER_AREA)
+                tpl_edges = cv2.Canny(resized, 60, 160)
+                if np.any(tpl_edges):
+                    scaled_edges.append((tw, th, tpl_edges))
+            self._compiled.append((st, tg, scaled_edges))
 
     @staticmethod
     def fingerprint(frame) -> bytes:
@@ -98,16 +112,24 @@ class EdgeTemplateMatcher:
                 cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
         edges = cv2.Canny(gray, 60, 160)
         hits = []
-        for state, target, template in self.templates:
+        compiled = self._compiled
+        if len(compiled) != len(self.templates):
+            compiled = []
+            for state, target, template in self.templates:
+                scaled_edges = []
+                for scale in self.scales:
+                    tw = max(4, int(round(template.shape[1] * scale)))
+                    th = max(4, int(round(template.shape[0] * scale)))
+                    resized = cv2.resize(template, (tw, th), interpolation=cv2.INTER_AREA)
+                    tpl_edges = cv2.Canny(resized, 60, 160)
+                    if np.any(tpl_edges):
+                        scaled_edges.append((tw, th, tpl_edges))
+                compiled.append((state, target, scaled_edges))
+            self._compiled = compiled
+        for state, target, scaled_edges in compiled:
             best = None
-            for scale in self.scales:
-                tw = max(4, int(round(template.shape[1] * scale)))
-                th = max(4, int(round(template.shape[0] * scale)))
+            for tw, th, tpl_edges in scaled_edges:
                 if tw > edges.shape[1] or th > edges.shape[0]:
-                    continue
-                resized = cv2.resize(template, (tw, th), interpolation=cv2.INTER_AREA)
-                tpl_edges = cv2.Canny(resized, 60, 160)
-                if not np.any(tpl_edges):
                     continue
                 result = cv2.matchTemplate(edges, tpl_edges, cv2.TM_CCOEFF_NORMED)
                 _min, score, _loc, loc = cv2.minMaxLoc(result)
@@ -127,6 +149,7 @@ class EdgeTemplateMatcher:
 # --------------------------------------------------------------------------- #
 class ReconnectController:
     POLL_S = 0.25
+    IDLE_READY_POLL_S = 2.0
     CONFIRM_FRAMES = 2
     LOGIN_STATES = {"login_official", "login_classic"}
     ACTIVE_STATES = LOGIN_STATES | {
@@ -304,6 +327,16 @@ class ReconnectController:
         now = time.monotonic() if now is None else float(now)
         if now < self._next_poll:
             return self.active
+        # 正常在图内且未处于重连接管状态时，短路跳过整帧抓图与多尺度 Canny，将轮询间隔放宽到 2.0s
+        if not self.active and self.map_ready is not None:
+            try:
+                if bool(self.map_ready()):
+                    self._candidate = ""
+                    self._candidate_n = 0
+                    self._next_poll = now + self.IDLE_READY_POLL_S
+                    return False
+            except Exception:
+                pass
         self._next_poll = now + self.POLL_S
         try:
             frame = self.frame_provider()

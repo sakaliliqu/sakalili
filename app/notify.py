@@ -78,7 +78,7 @@ _user32.GetForegroundWindow.restype = wintypes.HWND
 _user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
 _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 _user32.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
-_user32.GetWindowTextLengthW.restype = ctypes.c_int
+_user32.GetWindowTextLengthW.restype = wintypes.c_int
 _user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
 _user32.GetWindowTextW.restype = ctypes.c_int
 _user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
@@ -551,6 +551,10 @@ class WeChatNotifier:
             self._send_webhook(hook, text, timeout)
             return {"channel": "webhook", "target": to, "elapsed_ms": int((time.time() - t0) * 1000),
                     "delivered": True}
+        if getattr(self._core, "backend", "foreground") != "foreground":
+            raise NotifyError(
+                "非前台 SendInput 模式下已禁用微信桌面 UI 模拟注入（防串口误发至游戏机）；请配置企业微信 Webhook。"
+            )
         return self._send_ui(text, to, timeout, t0)
 
     send_text = send
