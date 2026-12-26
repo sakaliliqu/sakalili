@@ -1815,17 +1815,112 @@ def _test_part3_audit_fixes() -> None:
     assert not mob.is_fading()
     mob.consecutive_full_scan_misses = 1
     assert mob.is_fresh_for_attack(now=1.10, max_misses=2), "healthy mob tolerates 1 miss"
-    # 置信度骤降至峰值 65% 以下（死亡淡出动画），一旦丢检 1 帧立即不可攻击
-    mob.update((100, 110, 40, 50), score=0.45, name="monster", ts=1.12)
-    assert mob.is_fading(), "score drop >35% must mark mob as fading"
-    mob.consecutive_full_scan_misses = 1
-    assert not mob.is_fresh_for_attack(now=1.15, max_misses=2), (
-        "fading mob must stop attack immediately on first miss")
+    # 单帧受击缩身/偶发降分不应误杀活怪
+    mob.update((100, 105, 40, 56), score=0.45, name="monster", ts=1.12)
+    assert not mob.is_fading(), "single sharp-score frame alone must not false-trigger fading"
+    assert mob.is_fresh_for_attack(now=1.13, max_misses=2)
+    # 连续第 2 帧置信度 <55%（死亡淡出动画），即使仍在检出（misses=0）也立即停攻
+    mob.update((100, 108, 40, 55), score=0.42, name="monster", ts=1.15)
+    assert mob.is_fading(), "2 consecutive sharp-drop frames must mark mob as fading"
+    assert mob.consecutive_full_scan_misses == 0
+    assert not mob.is_fresh_for_attack(now=1.16, max_misses=2), (
+        "fading mob must stop attack immediately even while low-conf box is still detected")
 
-    # --- P3-H3: 窗口最小化暂停 LKVM 读取 & 待机降频 ---
+    # 置信度与高度同时明显下滑也应立即判淡出停攻
+    mob2 = ft.TrackedMob(2, (200, 100, 40, 60), score=0.90, name="monster", ts=1.0)
+    mob2.update((200, 100, 40, 60), score=0.90, name="monster", ts=1.05)
+    mob2.update((200, 130, 40, 30), score=0.55, name="monster", ts=1.10)
+    assert mob2.is_fading() and not mob2.is_fresh_for_attack(now=1.11, max_misses=2)
+
+    # --- P3-H3: 窗口最小化暂停 LKVM 读取 & 待机降频（保留 2Hz 血蓝条预览）---
     assert "self._minimized = minimized" in mw_src
     assert 'getattr(self, "_minimized", False)' in mw_src
     assert "_idle_mm_pub_at" in mw_src
+    assert "_idle_vital_at" in mw_src
+
+    # --- Review Fix 1: 直载 ONNX 解析 metadata names & 拦截动态形状 ---
+    class _FakeMeta:
+        custom_metadata_map = {"names": "{0: 'realme_l', 1: 'monster', 2: 'drop'}"}
+
+    class _FakeIO:
+        def __init__(self, shape):
+            self.shape = shape
+
+    class _FakeSessStatic:
+        def get_modelmeta(self):
+            return _FakeMeta()
+        def get_inputs(self):
+            return [_FakeIO([1, 3, 640, 640])]
+        def get_outputs(self):
+            return [_FakeIO([1, 7, 8400])]
+
+    class _FakeSessDyn(_FakeSessStatic):
+        def get_outputs(self):
+            return [_FakeIO(["batch", 7, "anchors"])]
+
+    parsed_names = det_mod.YoloDetector._parse_ort_names(_FakeSessStatic())
+    assert parsed_names == {0: "realme_l", 1: "monster", 2: "drop"}, f"bad ONNX names: {parsed_names}"
+    det_mod.YoloDetector._validate_ort_static_io(_FakeSessStatic())
+    _dyn_rejected = False
+    try:
+        det_mod.YoloDetector._validate_ort_static_io(_FakeSessDyn())
+    except RuntimeError:
+        _dyn_rejected = True
+    assert _dyn_rejected, "dynamic ONNX output shape must be rejected from static fast path"
+    assert mw_src.index("self._detector.warmup(warm_imgsz)") < mw_src.index("self.loaded.emit(path)"), (
+        "warmup() must run before loaded.emit(path) so ONNX names are ready")
+    assert "_OPTIONAL_CLASS_PATTERNS" in mw_src
+
+    # --- Review Fix 2: hud_mask_* 经 key_config._coerce 保留且默认底部 0px ---
+    import app.key_config as kc_mod
+    kc_def = kc_mod._coerce({})
+    assert kc_def["hud_mask_enabled"] is True and kc_def["hud_mask_bottom_px"] == 0
+    kc_custom = kc_mod._coerce({"hud_mask_enabled": False, "hud_mask_bottom_px": 48})
+    assert kc_custom["hud_mask_enabled"] is False and kc_custom["hud_mask_bottom_px"] == 48
+    assert '"hud_mask_enabled"' in mw_src and '"hud_mask_bottom_px"' in mw_src
+
+    # --- Review Fix 4 & 5: _reset_after_teleport 键名修正 + is_combat_blocked 接线 + 24px 冲刺保护 ---
+    demo_src = open(os.path.join(ROOT, "examples", "demo_follow_me.py"), encoding="utf-8").read()
+    assert 'for _tr_key in ("monster_tracker", "fullmap_tracker"):' in demo_src
+    assert 'state["monster_tracker_tracks"] = []' in demo_src
+    assert demo_src.count('getattr(_FULLMAP_MOTION, "is_combat_blocked", None)') >= 2, (
+        "both _fullmap_priority_interrupt and _patrol_tick must use is_combat_blocked()")
+
+    import fullmap_motion as fm
+    _x_box = [100.0]
+    _t_box = [0.0]
+    _seen_crit = []
+    _combat_called_at = []
+
+    def _step_sleep(dt):
+        _seen_crit.append((_x_box[0], _mc_crit.rope_critical))
+        _t_box[0] += max(0.01, float(dt))
+        _x_box[0] += 15.0
+
+    _mc_crit = fm.MotionController(
+        fm.MockDriver(),
+        get_world_pos=lambda: (_x_box[0], 100.0),
+        clock=lambda: _t_box[0],
+        sleep=_step_sleep,
+    )
+
+    _after_crit_calls = []
+
+    def _probe_crit():
+        _combat_called_at.append(_x_box[0])
+        if _mc_crit.rope_critical:
+            _after_crit_calls.append(_x_box[0])
+        return False
+
+    _mc_crit.priority_interrupt_checker = _probe_crit
+    _mc_crit.rope_critical = True
+    _mc_crit.walk_to_x(180.0, early_takeoff_x=160.0, timeout_sec=2.0)
+    # 离起跳线较远时允许打怪（rope_critical=False），进入最后 24px 冲刺窗（>=136）后恢复 True 并屏蔽打怪探针
+    assert any(x < 130.0 and not c for x, c in _seen_crit), f"far walk must allow combat: {_seen_crit}"
+    assert any(136.0 <= x <= 160.0 and c for x, c in _seen_crit), (
+        f"final 24px sprint window must restore rope_critical=True: {_seen_crit}")
+    assert not _after_crit_calls and all(x < 160.0 for x in _combat_called_at), (
+        f"combat interrupt must be blocked after entering 24px window: {_combat_called_at}")
 
     # --- P3-S1: check_dataset 允许贴边/满宽框、拦截边缘越界、提示方向类 fliplr=0.0 ---
     with tempfile.TemporaryDirectory() as td:
@@ -1866,7 +1961,7 @@ def _test_part3_audit_fixes() -> None:
             f"custom weights must precede generic yolo*: {cands}"
         )
 
-    print("[PASS] regression: Part 3 audit fixes (P3-B1/B2/H1~H3/S1/S2)")
+    print("[PASS] regression: Part 3 audit fixes (P3-B1/B2/H1~H3/S1/S2 + 5 review fixes)")
 
 
 def main() -> int:

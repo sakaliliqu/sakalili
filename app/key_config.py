@@ -124,6 +124,8 @@ DEFAULT_KEY_CONFIG = {
     # 低分辨率整块推理容易漏检/低置信，放大区把有效分辨率提高约 zoom_scale 倍。
     "realme_zoom_enabled": True,
     "realme_zoom_scale": 3.0,          # 放大倍数（>1 才启用；1.0=关闭）
+    "hud_mask_enabled": True,          # 外层送检副本遮挡已框选 HUD（小地图/血蓝条）
+    "hud_mask_bottom_px": 0,           # 额外遮挡底部固定像素条（默认 0，防误遮底层地面/掉落物）
     "realme_facing_l": "left",       # realme_l 朝向：left/right/middle/none
     "realme_facing_m": "right",      # realme_m 朝向
     "realme_facing_r": "middle",     # realme_r 朝向
@@ -900,12 +902,19 @@ def _coerce(data) -> dict:
     _vmode = str(data.get("vital_mode") or out.get("vital_mode", "color")).strip().lower()
     out["vital_mode"] = _vmode if _vmode in ("color", "ocr") else "color"
     for _ef in ("allow_local_fallback",
+                "hud_mask_enabled",
                 "fullmap_enable_jump_grab", "fullmap_enable_rope_jump",
                 "fullmap_enable_long_drop"):
         _ev = data.get(_ef, DEFAULT_KEY_CONFIG[_ef])
         if isinstance(_ev, str):
             _ev = _ev.strip().lower() in ("1", "true", "yes", "on")
         out[_ef] = bool(_ev)
+    try:
+        out["hud_mask_bottom_px"] = max(
+            0, min(240, int(float(data.get(
+                "hud_mask_bottom_px", DEFAULT_KEY_CONFIG["hud_mask_bottom_px"])))))
+    except (TypeError, ValueError):
+        out["hud_mask_bottom_px"] = int(DEFAULT_KEY_CONFIG["hud_mask_bottom_px"])
     return out
 
 

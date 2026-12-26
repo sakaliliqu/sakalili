@@ -409,6 +409,39 @@ class YoloDetector:
                 shutil.rmtree(exp_dir, ignore_errors=True)
         raise last_exc if last_exc is not None else RuntimeError("ONNX 导出失败")
 
+    @staticmethod
+    def _parse_ort_names(sess) -> dict[int, str]:
+        """从 ONNX Session metadata 中解析 ultralytics 写入的类别映射 names。"""
+        import ast
+
+        try:
+            meta = sess.get_modelmeta()
+            raw = (getattr(meta, "custom_metadata_map", None) or {}).get("names")
+            if not raw:
+                return {}
+            parsed = ast.literal_eval(str(raw))
+            if isinstance(parsed, dict):
+                return {int(k): str(v) for k, v in parsed.items()}
+            if isinstance(parsed, (list, tuple)):
+                return {int(i): str(v) for i, v in enumerate(parsed)}
+        except Exception:
+            pass
+        return {}
+
+    @staticmethod
+    def _validate_ort_static_io(sess):
+        """校验 ONNX 模型输入/输出为静态 (1,3,640,640) 形状，含动态轴时抛出以回退 ultralytics。"""
+        inp = sess.get_inputs()[0]
+        out_meta = sess.get_outputs()[0]
+        expected_in = (1, 3, _FAST_IMGSZ, _FAST_IMGSZ)
+        if tuple(inp.shape) != expected_in:
+            raise RuntimeError(
+                f"ONNX 输入形状 {tuple(inp.shape)} 非静态 {expected_in}，跳过快路径")
+        if not all(isinstance(d, int) and d > 0 for d in out_meta.shape):
+            raise RuntimeError(
+                f"ONNX 输出含动态维度 {tuple(out_meta.shape)}，跳过快路径")
+        return inp, out_meta
+
     def _init_ort_dml_path(self, path: str) -> str | None:
         """ONNX Runtime DirectML 路径（AMD/Intel 显卡及无 CUDA PyTorch 回退）；成功返回 None。"""
         try:
@@ -430,7 +463,11 @@ class YoloDetector:
             providers = sess.get_providers()
             if "DmlExecutionProvider" not in providers:
                 raise RuntimeError(f"DmlExecutionProvider 未生效（实际 {providers}）")
-            inp = sess.get_inputs()[0]
+            inp, _ = self._validate_ort_static_io(sess)
+            if not self.names:
+                parsed_names = self._parse_ort_names(sess)
+                if parsed_names:
+                    self.names = parsed_names
             np_dtype = np.float16 if "float16" in inp.type else np.float32
             self._ort = {"sess": sess, "inp_name": inp.name, "np_dtype": np_dtype}
             self._fast_dev = None
@@ -464,8 +501,11 @@ class YoloDetector:
             providers = sess.get_providers()
             if "CUDAExecutionProvider" not in providers:
                 raise RuntimeError(f"CUDAExecutionProvider 未生效（实际 {providers}）")
-            inp = sess.get_inputs()[0]
-            out_meta = sess.get_outputs()[0]
+            inp, out_meta = self._validate_ort_static_io(sess)
+            if not self.names:
+                parsed_names = self._parse_ort_names(sess)
+                if parsed_names:
+                    self.names = parsed_names
             np_dtype = np.float16 if "float16" in inp.type else np.float32
             half = (np_dtype == np.float16)
             torch_dtype = torch.float16 if half else torch.float32
@@ -744,7 +784,11 @@ class YoloDetector:
                 kwargs["device"] = self.device
             if imgsz:
                 kwargs["imgsz"] = int(imgsz)
-            self._model.predict(source=dummy, **kwargs)
+            res = self._model.predict(source=dummy, **kwargs)
+            if not self.names and res:
+                names = getattr(res[0], "names", None) or getattr(self._model, "names", None)
+                if isinstance(names, dict) and names:
+                    self.names = dict(names)
         except Exception:
             if not fast_done:
                 return 0.0

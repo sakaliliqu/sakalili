@@ -8528,18 +8528,25 @@ def _reset_after_teleport(state) -> None:
     """P2-H7: 瞬移后立刻清空旧视口追踪与定位速度外推缓存，避免旧帧反向拉回。"""
     state["realme_last_box"] = None
     state["realme_last_at"] = 0.0
-    _tr = state.get("fullmap_tracker")
-    if _tr is not None and hasattr(_tr, "reset"):
+    state["monster_tracker_tracks"] = []
+    state["monster_tracker_stamp"] = None
+    for _tr_key in ("monster_tracker", "fullmap_tracker"):
+        _tr = state.get(_tr_key)
+        if _tr is None:
+            continue
         try:
-            _tr.reset()
+            if hasattr(_tr, "bump_generation"):
+                _tr.bump_generation()
+            elif hasattr(_tr, "reset"):
+                _tr.reset()
         except Exception:
             pass
-    _loc_obj = state.get("fullmap_locator_obj")
-    if _loc_obj is not None and hasattr(_loc_obj, "reset"):
-        try:
-            _loc_obj.reset()
-        except Exception:
-            pass
+    for _loc_obj in (globals().get("_FULLMAP_LOCATOR"), state.get("fullmap_locator_obj")):
+        if _loc_obj is not None and hasattr(_loc_obj, "reset"):
+            try:
+                _loc_obj.reset()
+            except Exception:
+                pass
     _mc = globals().get("_FULLMAP_MOTION")
     if _mc is not None and hasattr(_mc, "reset_motion_cache"):
         try:
@@ -9596,9 +9603,11 @@ def _fullmap_priority_interrupt(state) -> bool:
         return True
     if not bool(CONFIG.get("fullmap_combat_enabled", False)):
         return False
-    # 2026-12-21：抓绳/爬绳关键阶段（起跳→吸附→到顶）禁止「攻击优先」打断
+    # 2026-12-21：抓绳/爬绳/危险位移关键阶段与落地保护期内禁止「攻击优先」打断
     # （jc 抑制/人工接管已在上方立即放行；这里只挡攻击让行）。
-    if bool(getattr(_FULLMAP_MOTION, "rope_critical", False)):
+    _blocked_fn = getattr(_FULLMAP_MOTION, "is_combat_blocked", None)
+    if (bool(_blocked_fn()) if callable(_blocked_fn)
+            else bool(getattr(_FULLMAP_MOTION, "rope_critical", False))):
         return False
     # 2026-12-21 用户口径：在绳子上不需要攻击（要么爬顶、要么方向键+跳）→ 不让行。
     if state.get("fullmap_on_rope"):
@@ -10778,7 +10787,10 @@ def _patrol_tick(state, snap, mm, settings) -> None:
         # 2026-12-21 用户口径：在绳子上或跳抓/抓绳关键期不需要攻击——
         # 绳上与跳抓期间不接管战斗；正在战斗接管中则立刻松攻击键并交还巡路。
         _rope_now = _fullmap_on_rope_now(state, mm)
-        _rope_critical_now = bool(getattr(_FULLMAP_MOTION, "rope_critical", False))
+        _blocked_fn = getattr(_FULLMAP_MOTION, "is_combat_blocked", None)
+        _rope_critical_now = (
+            bool(_blocked_fn()) if callable(_blocked_fn)
+            else bool(getattr(_FULLMAP_MOTION, "rope_critical", False)))
         _rope_or_grabbing = bool(_rope_now or _rope_critical_now)
         state["fullmap_on_rope"] = bool(_rope_now)
         # 战斗接管默认关闭（fullmap_combat_enabled=False）：只推进拓扑巡路。

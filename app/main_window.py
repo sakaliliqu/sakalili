@@ -431,10 +431,11 @@ class DetectWorker(QObject):
                     self._loaded_path = path
                     self._loaded_device = self._device
                     self._warned.clear()
-                    self.loaded.emit(path)
                     # 预热：把 CUDA/cudnn 首次初始化的数秒耗时挪进“加载模型”阶段，
-                    # 否则第一帧会被统计成 3~5 秒的“推理慢”。
+                    # 否则第一帧会被统计成 3~5 秒的“推理慢”；同时确保直载 .onnx 在
+                    # loaded 信号发出前已回填类别名 self.names。
                     self._detector.warmup(warm_imgsz)
+                    self.loaded.emit(path)
                 elif device_changed:
                     # P3-H1：运行中切换推理设备（如 CPU→GPU/Auto）后同步预热，避免首帧卡顿 3~5s
                     self.busy.emit(True)
@@ -459,12 +460,14 @@ class DetectWorker(QObject):
             self._warned.add(text)
             self.warned.emit(text)
 
+    _OPTIONAL_CLASS_PATTERNS = frozenset({"drop*", "item*", "meso*"})
+
     def _class_ids(self, wanted) -> list[int]:
         """把类名映射成模型里的 id（大小写不敏感）。
 
         支持以 `*` 结尾的前缀写法：`monster*` 会匹配模型里所有以 monster 开头的
         类（monster、monster1、monster2…），模型新增 monster3 时无需改代码。
-        模型没有的类只提示一次。
+        模型没有的类只提示一次（可选掉落物前缀静默跳过）。
         """
         # 用列表保留全部 id：模型里可能存在同名类别（多份 monster / realme），
         # 用字典会互相覆盖，导致只命中最后一个同名类，其余类别全被跳过。
@@ -473,18 +476,20 @@ class DetectWorker(QObject):
         missing = []
         for name in wanted:
             raw = str(name).strip()
+            low_raw = raw.lower()
             if raw.endswith("*"):
-                prefix = raw[:-1].strip().lower()
+                prefix = low_raw[:-1].strip()
                 matched = [cid for lname, cid in items
                            if lname.startswith(prefix)]
                 if matched:
                     ids.extend(matched)
-                else:
+                elif low_raw not in self._OPTIONAL_CLASS_PATTERNS:
                     missing.append(raw)
                 continue
-            matched = [cid for lname, cid in items if lname == raw.lower()]
+            matched = [cid for lname, cid in items if lname == low_raw]
             if not matched:
-                missing.append(raw)
+                if low_raw not in self._OPTIONAL_CLASS_PATTERNS:
+                    missing.append(raw)
             else:
                 ids.extend(matched)
         # 去重但保持顺序（同一类别子集重复传入时不会重复推理）
@@ -5996,6 +6001,8 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
                 bool(self.fullmap_long_drop_check.isChecked())
                 if hasattr(self, "fullmap_long_drop_check")
                 else bool(self.key_config.get("fullmap_enable_long_drop", True))),
+            "hud_mask_enabled": bool(self.key_config.get("hud_mask_enabled", True)),
+            "hud_mask_bottom_px": int(self.key_config.get("hud_mask_bottom_px", 0) or 0),
             "teleport_points": list(self.key_config.get("teleport_points") or []),
             "drop_points": list(self.key_config.get("drop_points") or []),
             "safe_zones": list(self.key_config.get("safe_zones") or []),
@@ -8099,6 +8106,17 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
                 if not getattr(self, "_vital_submit_err_logged", False):
                     self._vital_submit_err_logged = True
                     self._log_script(f"[吃药] OCR 提交异常（忽略）：{exc}")
+        elif self._potion_enabled():
+            # 待机态勾选自动吃药时按 2Hz 低频刷新血蓝条预览，保证开挂前画框校准可见百分比
+            now_v = time.monotonic()
+            if now_v - float(getattr(self, "_idle_vital_at", 0.0)) >= 0.5:
+                self._idle_vital_at = now_v
+                try:
+                    self._maybe_vital_ocr(frame)
+                except Exception as exc:  # noqa: BLE001 - OCR 失败不影响预览/识别
+                    if not getattr(self, "_vital_submit_err_logged", False):
+                        self._vital_submit_err_logged = True
+                        self._log_script(f"[吃药] OCR 提交异常（忽略）：{exc}")
         # 首帧到达前显示组件没有图像尺寸，set_zone 会把矩形夹成空框；
         # 图像尺寸一变就重新推一次，保证两块子区域框始终可见
         size = (frame.shape[1], frame.shape[0])
@@ -9088,9 +9106,9 @@ class MainWindow(FullmapPatrolMixin, QMainWindow):
         fh, fw = self.frame.shape[:2]
         hud_mask_on = bool(self.key_config.get("hud_mask_enabled", True))
         try:
-            hud_bottom_px = int(self.key_config.get("hud_mask_bottom_px", 68) or 0)
+            hud_bottom_px = max(0, int(self.key_config.get("hud_mask_bottom_px", 0) or 0))
         except (TypeError, ValueError):
-            hud_bottom_px = 68
+            hud_bottom_px = 0
 
         def _hud_rects_in_crop(off_x: int, off_y: int) -> list[tuple[int, int, int, int]]:
             rects = []

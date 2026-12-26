@@ -686,7 +686,8 @@ class MotionController:
                 target_x, tolerance=tolerance, timeout_sec=timeout_sec,
                 platform_bounds=platform_bounds, safe_margin=safe_margin,
                 speed_scale=speed_scale, arrive_jitter_px=arrive_jitter_px,
-                early_takeoff_x=early_takeoff_x)
+                early_takeoff_x=early_takeoff_x,
+                _restore_rope_critical=_prev_rope_critical)
         finally:
             self.rope_critical = _prev_rope_critical
 
@@ -696,7 +697,8 @@ class MotionController:
                         safe_margin: Optional[float] = None,
                         speed_scale: float = 1.0,
                         arrive_jitter_px: float = 0.0,
-                        early_takeoff_x: Optional[float] = None) -> bool:
+                        early_takeoff_x: Optional[float] = None,
+                        _restore_rope_critical: bool = False) -> bool:
         if safe_margin is None:
             safe_margin = effective_safe_margin(self.speed_pct)
         if platform_bounds:
@@ -775,6 +777,10 @@ class MotionController:
                 continue
             lost_since = None
             x = pos[0]
+            # 助跑接力起跳最后 24px 冲刺窗：提前恢复 rope_critical，防止主线程在离地瞬间异步取消卡空
+            if (_restore_rope_critical and early_takeoff_x is not None
+                    and abs(x - float(early_takeoff_x)) <= 24.0):
+                self.rope_critical = True
             # 视频 1:00~1:29：使用区间卡尔曼连续位置；到达或越过目标线即停，
             # 不用固定距离容差，也不在区间内回拉量化格心。
             xq = x
@@ -5205,33 +5211,39 @@ def _patrol_selftest():
     expect(fsm.tick(observation(1)) == PatrolPhase.OBSERVE and not fsm.failures,
            "攻击中断被误记为动作边失败")
     # P4：首次失败安全位重试 → 同边第二次拓扑绕行 → 第三次强制重置。
-    clock = _FakeClock()
-    motion = PatrolMotion(ok=False)
-    graph.find_path = lambda a, b, edge_penalty_fn=None: [edge]
-    fsm = PlatformPatrolFSM(graph, motion, clock=clock.clock,
-                            get_explicit_target=lambda: 2)
-    fsm.tick(observation(1))
-    clock.sleep(0.31)
-    expect(fsm.tick(observation(1)) == PatrolPhase.RECOVER, "首次失败未进 RECOVER")
-    expect(fsm.tick(observation(1)) == PatrolPhase.OBSERVE
-           and motion.micro_calls == 1 and len(motion.walk_targets) == 1
-           and abs(motion.walk_targets[0] - 0.0) <= 5.0 + 1e-6,
-           "第一级未执行微动作 + takeoff 安全位重试（#15 安全位 ±5px 抖动）")
-    expect(motion.micro_dirs and motion.micro_dirs[0] in (KEY_LEFT, KEY_RIGHT),
-           "#15 恢复微动作应带朝平台中心的安全方向")
-    fsm.tick(observation(1))
-    clock.sleep(0.31)
-    fsm.tick(observation(1))
-    expect(fsm.tick(observation(1)) == PatrolPhase.OBSERVE
-           and fsm.recovery_level == 2 and motion.micro_calls == 1
-           and fsm._penalty(edge) == 1e6,
-           "同边失败>=2 未升级第二级（A3：第二次失败即拉黑该边）")
-    graph.find_path = lambda a, b, edge_penalty_fn=None: []
-    fsm.tick(observation(1))
-    expect(fsm.tick(observation(1)) == PatrolPhase.OBSERVE
-           and motion.force_calls == 1 and fsm.failures
-           and fsm.edge_block_until and fsm._penalty(edge) >= 1e6,
-           "备用路径仍失败后未执行第三级强制重置（并拉黑反复失败的边）")
+    global EDGE_BLOCK_S
+    _orig_edge_block_s = EDGE_BLOCK_S
+    EDGE_BLOCK_S = 30.0
+    try:
+        clock = _FakeClock()
+        motion = PatrolMotion(ok=False)
+        graph.find_path = lambda a, b, edge_penalty_fn=None: [edge]
+        fsm = PlatformPatrolFSM(graph, motion, clock=clock.clock,
+                                get_explicit_target=lambda: 2)
+        fsm.tick(observation(1))
+        clock.sleep(0.31)
+        expect(fsm.tick(observation(1)) == PatrolPhase.RECOVER, "首次失败未进 RECOVER")
+        expect(fsm.tick(observation(1)) == PatrolPhase.OBSERVE
+               and motion.micro_calls == 1 and len(motion.walk_targets) == 1
+               and abs(motion.walk_targets[0] - 0.0) <= 5.0 + 1e-6,
+               "第一级未执行微动作 + takeoff 安全位重试（#15 安全位 ±5px 抖动）")
+        expect(motion.micro_dirs and motion.micro_dirs[0] in (KEY_LEFT, KEY_RIGHT),
+               "#15 恢复微动作应带朝平台中心的安全方向")
+        fsm.tick(observation(1))
+        clock.sleep(0.31)
+        fsm.tick(observation(1))
+        expect(fsm.tick(observation(1)) == PatrolPhase.OBSERVE
+               and fsm.recovery_level == 2 and motion.micro_calls == 1
+               and fsm._penalty(edge) == 1e6,
+               "同边失败>=2 未升级第二级（A3：第二次失败即拉黑该边）")
+        graph.find_path = lambda a, b, edge_penalty_fn=None: []
+        fsm.tick(observation(1))
+        expect(fsm.tick(observation(1)) == PatrolPhase.OBSERVE
+               and motion.force_calls == 1 and fsm.failures
+               and fsm.edge_block_until and fsm._penalty(edge) >= 1e6,
+               "备用路径仍失败后未执行第三级强制重置（并拉黑反复失败的边）")
+    finally:
+        EDGE_BLOCK_S = _orig_edge_block_s
 
     # V5：意外平台立即 RECOVER，下一拍按第一级重算（不再强抬到第二级），且不做源台微动作。
     clock = _FakeClock()
