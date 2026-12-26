@@ -462,6 +462,7 @@ CONFIG = {
     "fullmap_dynamic_node_threshold": 6,
     "fullmap_dynamic_retry_s": 600.0,
     "fullmap_dwell_s": (0.0, 0.0),       # 用户要求取消平台驻留：到台直接遍历下一平台（原 (0.25,1.0) 短驻留保留为可配）
+    "fullmap_roam_prob": 0.25,           # 到台后偶尔顺路在当前平台多走半段路的概率（0=关闭）
     # 全图巡路 · 驻留点拟人化（A+B）：#19 起默认 "arrival_bias"（到达偏置随机驻留 + 前瞻下一动作站位）；
     # 改回 "center" 则退回平台几何中心。
     "fullmap_dwell_point_mode": "arrival_bias",
@@ -1051,6 +1052,12 @@ def _apply_external_key_config():
         try:
             CONFIG["fullmap_dwell_stay_prob"] = min(
                 1.0, max(0.0, float(data.get("fullmap_dwell_stay_prob"))))
+        except (TypeError, ValueError):
+            pass
+    if "fullmap_roam_prob" in data:
+        try:
+            CONFIG["fullmap_roam_prob"] = min(
+                1.0, max(0.0, float(data.get("fullmap_roam_prob"))))
         except (TypeError, ValueError):
             pass
     # 2026-12-20：战斗接管结束后的观察停顿已按用户要求彻底去掉（CONFIG 恒为 (0,0)）。
@@ -6142,16 +6149,12 @@ def _release_inputs(state, reason=""):
 
 
 def _reset_transient_combat_and_motion_state(state) -> None:
-    """P1-H5: 暂停/重连接管时清空追怪锁、战斗锁/让行态、瞬移待判、旧速度估计与追踪缓存，防止恢复首帧被旧状态拉扯。"""
+    """P1-H5: 暂停/重连接管时清空追怪锁、瞬移待判、旧速度估计与追踪缓存，防止恢复首帧被旧状态拉扯。"""
     if not isinstance(state, dict):
         return
     for _k in ("patrol_lock", "patrol_new", "patrol_tp_pending",
-               "speed_est", "plat_seq", "plat_me",
-               "attack_lock", "z_release_due", "z_release_reason",
-               "combat_yield_since"):
+               "speed_est", "plat_seq", "plat_me"):
         state[_k] = None
-    state["atk_vertical_active"] = False
-    state["fullmap_combat_yield"] = False
     _hist = state.get("dl_cx_hist")
     if isinstance(_hist, list):
         _hist.clear()
@@ -6164,7 +6167,7 @@ def _reset_transient_combat_and_motion_state(state) -> None:
 
 
 def _hard_release_move_keys(state, reason=""):
-    """安全区返回/巡路动作收尾专用：先停后台运动线程，再物理松开全部仍按着的键并清空跟踪状态。
+    """安全区返回/巡路动作收尾专用：物理松开全部仍按着的方向键并清空跟踪状态。
 
     _tap_dir_once / 瞬移等路径直接 kb.down 后若 up 失败，按键会卡在游戏里、
     且不在 dir_held/dl_dirs 里，普通 _release_inputs 松不掉 → 残留的 right
@@ -6172,21 +6175,7 @@ def _hard_release_move_keys(state, reason=""):
     现在全图 MotionDriver 自己追踪物理按住的键（held_keys/release_held），
     只对真实按住的键补发 up；不再每帧无条件对四个方向键发空 up（25Hz×4 条输入帧）。
     """
-    _fsm = state.get("fullmap_fsm") if isinstance(state, dict) else None
-    if _fsm is not None and hasattr(_fsm, "cancel_async"):
-        try:
-            _fsm.cancel_async()
-        except Exception:
-            pass
     _z_release(state, reason, immediate=True)
-    _motion_hr = globals().get("_FULLMAP_MOTION")
-    _jkey_hr = str(getattr(_motion_hr, "jump_key", None)
-                   or CONFIG.get("jump_key") or "alt").strip().lower()
-    if _jkey_hr:
-        try:
-            kb.up(_jkey_hr)
-        except Exception:
-            pass
     try:
         _release_rest_jump(state, reason)
     except Exception:
@@ -10521,6 +10510,7 @@ def _fullmap_autopilot_step(state, mm, now):
             dwell_danger_radius=float(CONFIG.get("fullmap_dwell_danger_radius_px", 18.0)),
             dwell_repeat_shift=float(CONFIG.get("fullmap_dwell_repeat_shift_px", 20.0)),
             dwell_stay_prob=float(CONFIG.get("fullmap_dwell_stay_prob", 0.30)),
+            roam_prob=float(CONFIG.get("fullmap_roam_prob", 0.25)),
             interrupt_observe_s=CONFIG.get("fullmap_interrupt_observe_s", (0.0, 0.0)),
             non_blocking=bool(CONFIG.get("fullmap_non_blocking_motion", True)))
         state["fullmap_fsm"] = fsm

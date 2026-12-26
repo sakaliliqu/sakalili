@@ -2610,6 +2610,9 @@ class PlatformPatrolFSM:
                  dwell_danger_radius: float = DWELL_DANGER_RADIUS_PX,
                  dwell_repeat_shift: float = DWELL_REPEAT_SHIFT_PX,
                  dwell_stay_prob: float = DWELL_STAY_PROB,
+                 roam_prob: float = 0.0,
+                 roam_min_span_px: float = 120.0,
+                 roam_frac_range=(0.35, 0.65),
                  interrupt_observe_s=INTERRUPT_OBSERVE_S,
                  dwell_rng=None, target_rng=None,
                  non_blocking: bool = False):
@@ -2664,6 +2667,17 @@ class PlatformPatrolFSM:
         self._dwell_rng = dwell_rng or random.uniform
         # 目标平台加权随机（#18）：与 dwell_rng 分开，避免消耗驻留点随机序列
         self._target_rng = target_rng or random.uniform
+        try:
+            self.roam_prob = min(1.0, max(0.0, float(roam_prob)))
+        except (TypeError, ValueError):
+            self.roam_prob = 0.0
+        try:
+            self.roam_min_span_px = max(40.0, float(roam_min_span_px))
+        except (TypeError, ValueError):
+            self.roam_min_span_px = 120.0
+        self.roam_frac_range = _dwell_range_pair(roam_frac_range, (0.35, 0.65))
+        self._roam_target_x = None       # 到台后偶尔顺路多走半段的目标 x
+        self._last_roam_pid = None       # 上一次触发多走半段的平台（避免连续两次）
         self._dwell_last_x: dict = {}    # pid -> 上次驻留点 x（重复访问换位）
         self._arrive_dir = 0             # 最近一次 ARRIVED 的水平到达朝向（+1 右 / -1 左 / 0 未知）
         self.get_explicit_target = get_explicit_target or (lambda: None)
@@ -3536,23 +3550,46 @@ class PlatformPatrolFSM:
         except Exception:
             _dwell = 0.0
         self._arrived_dwell = _dwell
+        self._roam_target_x = None
         if _dwell <= 0.0:
-            # 驻留=0（fullmap_dwell_s 默认 (0,0)）：不走位到台中也 不停留，直接选下一平台遍历
+            # 驻留=0 时低概率在当前平台顺路多走半段路（遇怪自动打断，走完零停顿换层）
+            if (self.roam_prob > 0.0
+                    and self.get_explicit_target() is None
+                    and self._last_roam_pid != pid
+                    and self._dwell_uniform(0.0, 1.0) < self.roam_prob):
+                _rnode = self.graph.nodes.get(pid)
+                _rx = (self._pick_roam_target_x(pid, _rnode)
+                       if _rnode is not None else None)
+                if _rx is not None:
+                    self._roam_target_x = _rx
+                    self._last_roam_pid = pid
+                    self._set_phase(PatrolPhase.POSITIONING,
+                                    "P%d 顺路多走半段 → x=%.0f" % (pid, _rx))
+                    return
+            self._last_roam_pid = None
+            # 驻留=0（fullmap_dwell_s 默认 (0,0)）：不走位到台中也不停留，直接选下一平台遍历
             self._set_phase(PatrolPhase.OBSERVE, "驻留=0，直接遍历下一平台")
             return
+        self._last_roam_pid = None
         self._set_phase(PatrolPhase.POSITIONING, "P%d 中部驻留点" % pid)
 
     def _finish_position(self, pid: int, ok: bool) -> None:
+        dwell = self._arrived_dwell
+        self._arrived_dwell = None
         if getattr(self.motion, "last_walk_priority_interrupted", False):
             self._set_phase(PatrolPhase.OBSERVE, "站位被攻击中断")
             return
         if not ok:
+            if dwell is not None and dwell <= 0.0:
+                self._set_phase(PatrolPhase.OBSERVE, "顺路多走未到位，直接换层")
+                return
             self._enter_recover("POSITIONING 未到 P%d 驻留点" % pid, count_edge=False)
             return
-        dwell = self._arrived_dwell
-        self._arrived_dwell = None
         if dwell is None:
             dwell = max(0.0, float(self.dwell_sampler()))
+        if dwell <= 0.0:
+            self._set_phase(PatrolPhase.OBSERVE, "顺路多走完成，准备换层")
+            return
         self.dwell_until = self._clock() + dwell
         self._set_phase(PatrolPhase.DWELLING, "P%d 停留 %.2fs" % (pid, dwell))
 
@@ -3575,9 +3612,13 @@ class PlatformPatrolFSM:
         if node is None:
             self._enter_recover("POSITIONING 当前平台未知", count_edge=False)
             return
-        target_x = self._dwell_target_x(pid, node)
-        if self.dwell_point_mode == DWELL_POINT_MODE_ARRIVAL_BIAS:
-            self.log("· [驻留点] P%d 目标 x=%.1f（到达偏置/前瞻）" % (pid, target_x))
+        if self._roam_target_x is not None:
+            target_x = float(self._roam_target_x)
+            self._roam_target_x = None
+        else:
+            target_x = self._dwell_target_x(pid, node)
+            if self.dwell_point_mode == DWELL_POINT_MODE_ARRIVAL_BIAS:
+                self.log("· [驻留点] P%d 目标 x=%.1f（到达偏置/前瞻）" % (pid, target_x))
         if self._async_runner is not None:
             self._async_pos_ctx = int(pid)
             bounds = (node.x_min, node.x_max)
@@ -3594,6 +3635,41 @@ class PlatformPatrolFSM:
             platform_bounds=(node.x_min, node.x_max),
             arrive_jitter_px=3.0)
         self._finish_position(int(pid), bool(ok))
+
+    def _pick_roam_target_x(self, pid, node) -> Optional[float]:
+        """在当前平台安全区间内，朝空间更大的一侧选 35%~65% 处作为顺路多走目标。"""
+        if node is None:
+            return None
+        margin = effective_safe_margin(getattr(self.motion, "speed_pct", 100.0))
+        lo = float(node.x_min) + margin
+        hi = float(node.x_max) - margin
+        if hi - lo < self.roam_min_span_px:
+            return None
+        obs = self.observation or {}
+        pos = obs.get("world_pos") or obs.get("snapped_pos")
+        if not pos or len(pos) < 2:
+            return None
+        try:
+            base = min(max(float(pos[0]), lo), hi)
+        except (TypeError, ValueError):
+            return None
+        left_room = base - lo
+        right_room = hi - base
+        if abs(right_room - left_room) <= 20.0:
+            side = 1.0 if self._dwell_uniform(0.0, 1.0) < 0.5 else -1.0
+        else:
+            side = 1.0 if right_room > left_room else -1.0
+        room = right_room if side > 0 else left_room
+        if room < 40.0:
+            return None
+        frac = self._dwell_uniform(self.roam_frac_range[0], self.roam_frac_range[1])
+        cand = min(max(base + side * room * frac, lo), hi)
+        safe = self._avoid_dwell_danger(
+            cand, lo, hi, self._dwell_danger_points(pid),
+            max(0.0, float(self.dwell_danger_radius)))
+        if safe is None or abs(safe - base) < 25.0:
+            return None
+        return float(safe)
 
     # ---------- 驻留点拟人化（A+B：到达偏置 + 前瞻站位）----------
 
@@ -5129,40 +5205,33 @@ def _patrol_selftest():
     expect(fsm.tick(observation(1)) == PatrolPhase.OBSERVE and not fsm.failures,
            "攻击中断被误记为动作边失败")
     # P4：首次失败安全位重试 → 同边第二次拓扑绕行 → 第三次强制重置。
-    # 注：模块默认 EDGE_BLOCK_S=0.0（527f088 自订路线不拉黑），此处临时开启 60s 验证拉黑机制本身。
-    global EDGE_BLOCK_S
-    _orig_edge_block_s = EDGE_BLOCK_S
-    EDGE_BLOCK_S = 60.0
-    try:
-        clock = _FakeClock()
-        motion = PatrolMotion(ok=False)
-        graph.find_path = lambda a, b, edge_penalty_fn=None: [edge]
-        fsm = PlatformPatrolFSM(graph, motion, clock=clock.clock,
-                                get_explicit_target=lambda: 2)
-        fsm.tick(observation(1))
-        clock.sleep(0.31)
-        expect(fsm.tick(observation(1)) == PatrolPhase.RECOVER, "首次失败未进 RECOVER")
-        expect(fsm.tick(observation(1)) == PatrolPhase.OBSERVE
-               and motion.micro_calls == 1 and len(motion.walk_targets) == 1
-               and abs(motion.walk_targets[0] - 0.0) <= 5.0 + 1e-6,
-               "第一级未执行微动作 + takeoff 安全位重试（#15 安全位 ±5px 抖动）")
-        expect(motion.micro_dirs and motion.micro_dirs[0] in (KEY_LEFT, KEY_RIGHT),
-               "#15 恢复微动作应带朝平台中心的安全方向")
-        fsm.tick(observation(1))
-        clock.sleep(0.31)
-        fsm.tick(observation(1))
-        expect(fsm.tick(observation(1)) == PatrolPhase.OBSERVE
-               and fsm.recovery_level == 2 and motion.micro_calls == 1
-               and fsm._penalty(edge) == 1e6,
-               "同边失败>=2 未升级第二级（A3：第二次失败即拉黑该边）")
-        graph.find_path = lambda a, b, edge_penalty_fn=None: []
-        fsm.tick(observation(1))
-        expect(fsm.tick(observation(1)) == PatrolPhase.OBSERVE
-               and motion.force_calls == 1 and fsm.failures
-               and fsm.edge_block_until and fsm._penalty(edge) >= 1e6,
-               "备用路径仍失败后未执行第三级强制重置（并拉黑反复失败的边）")
-    finally:
-        EDGE_BLOCK_S = _orig_edge_block_s
+    clock = _FakeClock()
+    motion = PatrolMotion(ok=False)
+    graph.find_path = lambda a, b, edge_penalty_fn=None: [edge]
+    fsm = PlatformPatrolFSM(graph, motion, clock=clock.clock,
+                            get_explicit_target=lambda: 2)
+    fsm.tick(observation(1))
+    clock.sleep(0.31)
+    expect(fsm.tick(observation(1)) == PatrolPhase.RECOVER, "首次失败未进 RECOVER")
+    expect(fsm.tick(observation(1)) == PatrolPhase.OBSERVE
+           and motion.micro_calls == 1 and len(motion.walk_targets) == 1
+           and abs(motion.walk_targets[0] - 0.0) <= 5.0 + 1e-6,
+           "第一级未执行微动作 + takeoff 安全位重试（#15 安全位 ±5px 抖动）")
+    expect(motion.micro_dirs and motion.micro_dirs[0] in (KEY_LEFT, KEY_RIGHT),
+           "#15 恢复微动作应带朝平台中心的安全方向")
+    fsm.tick(observation(1))
+    clock.sleep(0.31)
+    fsm.tick(observation(1))
+    expect(fsm.tick(observation(1)) == PatrolPhase.OBSERVE
+           and fsm.recovery_level == 2 and motion.micro_calls == 1
+           and fsm._penalty(edge) == 1e6,
+           "同边失败>=2 未升级第二级（A3：第二次失败即拉黑该边）")
+    graph.find_path = lambda a, b, edge_penalty_fn=None: []
+    fsm.tick(observation(1))
+    expect(fsm.tick(observation(1)) == PatrolPhase.OBSERVE
+           and motion.force_calls == 1 and fsm.failures
+           and fsm.edge_block_until and fsm._penalty(edge) >= 1e6,
+           "备用路径仍失败后未执行第三级强制重置（并拉黑反复失败的边）")
 
     # V5：意外平台立即 RECOVER，下一拍按第一级重算（不再强抬到第二级），且不做源台微动作。
     clock = _FakeClock()
