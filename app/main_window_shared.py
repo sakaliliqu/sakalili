@@ -917,4 +917,4 @@ class _HatCaptureDialog(QDialog):
 
 from .main_window_patrol import FullmapPatrolMixin
 
-
+__all__ = [k for k in globals() if not (k.startswith("__") and k.endswith("__"))]
