@@ -189,8 +189,10 @@ DEFAULT_KEY_CONFIG = {
     "um_fitts_b": 0.06,
     # 攻击范围：角色朝向前方的像素距离 + 上下各方向；矩形随朝向旋转
     "attack_range": {"up": 150, "down": 150, "forward": 250},
-    # 群攻横向范围（仅当 group_attack_enabled=True 时生效）：左右各方向的像素
+    # 群攻范围（仅当 group_attack_enabled=True 时生效）：按群攻方向向前或向左右延伸的像素
     "group_attack_range": 250,
+    # 群攻方向模式：forward=只向前方（跟随 realme 朝向）；both=两边都攻击（左右对称）
+    "group_attack_direction": "both",
     "timed_keys": [
         {"enabled": True, "key": "1", "hold": 0.5, "interval": 420.0},
         {"enabled": False, "key": "2", "hold": 0.02, "interval": 60.0},
@@ -335,6 +337,7 @@ def _coerce(data) -> dict:
         "jz_prefix": str(DEFAULT_KEY_CONFIG["jz_prefix"]),
         "attack_range": dict(DEFAULT_KEY_CONFIG["attack_range"]),
         "group_attack_range": int(DEFAULT_KEY_CONFIG["group_attack_range"]),
+        "group_attack_direction": str(DEFAULT_KEY_CONFIG["group_attack_direction"]),
         "timed_keys": [dict(s) for s in DEFAULT_KEY_CONFIG["timed_keys"]],
         # 全图巡路：主界面搜索框选定的地图 id（非 DEFAULT 字段，给空默认）
         "fullmap_map_id": "",
@@ -759,6 +762,9 @@ def _coerce(data) -> dict:
                                       out["group_attack_range"]))))
     except (TypeError, ValueError):
         pass
+    grp_dir = str(data.get("group_attack_direction") or "").strip().lower()
+    if grp_dir in ("forward", "both"):
+        out["group_attack_direction"] = grp_dir
     slots = data.get("timed_keys")
     if isinstance(slots, list):
         merged = []
