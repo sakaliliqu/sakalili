@@ -88,6 +88,9 @@ def main() -> None:
     # 3. 更新 examples/fullmap_motion.py（保留原入口與對外 re-export）
     motion_footer = (
         "\n\n# ---------------- 兼容导出（保持外部 import 路径不变）----------------\n"
+        'if __name__ == "__main__":\n'
+        "    import sys\n"
+        '    sys.modules.setdefault("fullmap_motion", sys.modules[__name__])\n\n'
         "from fullmap_patrol_fsm import (  # noqa: E402,F401\n"
         "    AsyncMotionRunner,\n"
         "    PatrolPhase,\n"
