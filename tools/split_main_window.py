@@ -43,11 +43,7 @@ def main() -> None:
     suffix_lines = lines[mw_end:]
 
     shared_path = Path("app/main_window_shared.py")
-    shared_content = (
-        "# -*- coding: utf-8 -*-\n"
-        '"""Shared imports, constants, and helper definitions for MainWindow modules."""\n\n'
-        + "".join(prefix_lines)
-    )
+    shared_content = "".join(prefix_lines)
     shared_path.write_text(shared_content, encoding="utf-8")
 
     # 2. Slice MainWindow body items (preserving leading comments between items)
