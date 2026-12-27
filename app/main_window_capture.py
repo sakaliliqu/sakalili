@@ -586,6 +586,10 @@ class MainWindowCaptureMixin:
             "group_attack_range": (int(self.group_range_spin.value())
                                    if hasattr(self, "group_range_spin")
                                    else int(self.key_config.get("group_attack_range", 250))),
+            "group_attack_direction": (
+                str(self.group_attack_dir_combo.currentData() or "both")
+                if hasattr(self, "group_attack_dir_combo")
+                else str(self.key_config.get("group_attack_direction") or "both")),
             "group_enemy_enabled": (bool(self.group_enemy_check.isChecked())
                                     if hasattr(self, "group_enemy_check")
                                     else bool(self.key_config.get("group_enemy_enabled", False))),
@@ -848,7 +852,8 @@ class MainWindowCaptureMixin:
                    self.realme_hat_check, self.hat_color_combo,
                    self.realme_star_check,
                    self.group_attack_check, self.group_attack_key_edit,
-                   self.group_range_spin, self.group_enemy_check,
+                   self.group_range_spin, self.group_attack_dir_combo,
+                   self.group_enemy_check,
                    self.jump_key_edit, self.teleport_key_edit,
                    self.loot_enabled_check, self.loot_key_edit,
                    self.potion_enabled_check,
@@ -896,6 +901,10 @@ class MainWindowCaptureMixin:
                 str(data.get("group_attack_key") or "x"))
             self.group_range_spin.setValue(
                 int(data.get("group_attack_range", 250)))
+            _gd = str(data.get("group_attack_direction") or "both").strip().lower()
+            _gd_idx = self.group_attack_dir_combo.findData(_gd)
+            self.group_attack_dir_combo.setCurrentIndex(
+                _gd_idx if _gd_idx >= 0 else 1)
             self.jump_key_edit.setText(str(data.get("jump_key") or "c"))
             self.teleport_key_edit.setText(str(data.get("teleport_key") or "g"))
             self.loot_enabled_check.setChecked(
@@ -1064,7 +1073,8 @@ class MainWindowCaptureMixin:
         self._log_script(
             f"[按键] 已保存：攻击键={data['attack_key'].upper()}，"
             f"{mode_txt}，群体攻击键={data['group_attack_key'].upper()}，"
-            f"群攻横向={data.get('group_attack_range', 0)}px，"
+            f"群攻范围={data.get('group_attack_range', 0)}px"
+            f"({'只向前方' if data.get('group_attack_direction') == 'forward' else '两边都攻击'})，"
             f"跳跃={data['jump_key'].upper()}，瞬移={data['teleport_key'].upper()}，"
             f"后端={data['input_backend']}，"
             f"模式={data['grind_mode']}，容错={data['tolerance_px']}px，"
@@ -3181,11 +3191,20 @@ class MainWindowCaptureMixin:
         down = float(rng.get("down", 0))
         forward = float(rng.get("forward", 0))
         behind = 40.0
-        # 群攻开启时：横向对称覆盖
+        # 群攻开启时：按方向选项决定只向前方（跟随朝向）或左右对称
         grp_on = bool(getattr(self, "group_attack_check", None)
                       and self.group_attack_check.isChecked())
+        grp_dir = (
+            str(self.group_attack_dir_combo.currentData() or "both").strip().lower()
+            if hasattr(self, "group_attack_dir_combo")
+            else str(self.key_config.get("group_attack_direction") or "both").strip().lower())
         if grp_on and hasattr(self, "group_range_spin"):
-            lateral = float(self.group_range_spin.value())
+            grp_range = float(self.group_range_spin.value())
+            if grp_dir == "forward":
+                forward = grp_range
+                lateral = None
+            else:
+                lateral = grp_range
         else:
             lateral = None
 

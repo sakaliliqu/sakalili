@@ -1084,9 +1084,9 @@ class MainWindowUIMixin:
         v.addLayout(rng_row1)
         v.addLayout(rng_row2)
 
-        # 群攻范围（横向，左右各一个方向；仅勾选群攻时生效）
+        # 群攻范围与方向（仅勾选群攻时生效）
         rng_row3 = QHBoxLayout()
-        rng_row3.addWidget(QLabel("群攻横向(左右)"))
+        rng_row3.addWidget(QLabel("群攻范围"))
         self.group_range_spin = QSpinBox()
         self.group_range_spin.setRange(0, 3000)
         self.group_range_spin.setSingleStep(5)
@@ -1095,17 +1095,34 @@ class MainWindowUIMixin:
         self.group_range_spin.setValue(int(
             self.key_config.get("group_attack_range", 250)))
         self.group_range_spin.setToolTip(
-            "启用群体攻击时的横向范围：角色左右各方向的像素，"
-            "形成以角色为中心的对称矩形；上下仍沿用上面的上/下值。")
+            "启用群体攻击时的横向范围像素；上下仍沿用上面的上/下值。")
         self.group_range_spin.valueChanged.connect(self._save_key_config_now)
-        rng_row3.addWidget(self.group_range_spin, 1)
+        rng_row3.addWidget(self.group_range_spin)
+        rng_row3.addWidget(QLabel("方向"))
+        self.group_attack_dir_combo = QComboBox()
+        self.group_attack_dir_combo.addItem("只向前方", "forward")
+        self.group_attack_dir_combo.addItem("两边都攻击", "both")
+        _grp_dir = str(
+            self.key_config.get("group_attack_direction") or "both").strip().lower()
+        _grp_dir_idx = self.group_attack_dir_combo.findData(_grp_dir)
+        self.group_attack_dir_combo.setCurrentIndex(
+            _grp_dir_idx if _grp_dir_idx >= 0 else 1)
+        self.group_attack_dir_combo.setToolTip(
+            "群体攻击范围方向：\n"
+            "（1）只向前方：群体攻击范围跟随 realme 朝向，只向前方延伸；\n"
+            "（2）两边都攻击：以 realme 为中心，左右两边对称延伸。")
+        self.group_attack_dir_combo.currentIndexChanged.connect(
+            self._save_key_config_now)
+        rng_row3.addWidget(self.group_attack_dir_combo, 1)
         v.addLayout(rng_row3)
 
-        self._wheel_safe(*self.range_spins.values(), self.group_range_spin)
+        self._wheel_safe(*self.range_spins.values(), self.group_range_spin,
+                         self.group_attack_dir_combo)
         key_hint = QLabel(
             "攻击判定：realme 框按「上/下/前方」像素外扩后得到朝向前方的攻击矩形，"
             "范围内出现 monster*（monster、monster1…）→ 按住攻击键；"
-            "启用群体攻击时：范围内 ≥2 只怪改用群攻键，且横向范围改用「群攻横向」值。"
+            "启用群体攻击时：范围内 ≥2 只怪改用群攻键，并按「群攻范围 + 方向」"
+            "（只向前方跟随朝向 / 两边都攻击对称范围）判定。"
             "脚本桥接报告 shapes 小游戏进行中时禁止攻击。"
             "这里的改动保存为 key_config.json，"
             "重新启动脚本后生效（运行中的脚本不热更新）。")
