@@ -1,0 +1,39 @@
+name: Split fullmap_motion
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  split-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: refactor/split-monoliths
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run lossless split script
+        run: python tools/split_fullmap_motion.py
+
+      - name: Run self-tests
+        run: python examples/fullmap_motion.py
+
+      - name: Commit and push split files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add examples/fullmap_motion.py examples/fullmap_patrol_fsm.py examples/fullmap_motion_selftest.py
+          if ! git diff --cached --quiet; then
+            git commit -m "refactor: split fullmap_motion.py into motion, patrol_fsm, and selftest"
+            git push origin refactor/split-monoliths
+          else
+            echo "No changes to commit."
+          fi
