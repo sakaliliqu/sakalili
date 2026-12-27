@@ -2,6 +2,12 @@ name: Split fullmap_motion
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - refactor/split-monoliths
+    paths:
+      - ".github/workflows/split-fullmap-motion.yml"
+      - "tools/split_fullmap_motion.py"
 
 permissions:
   contents: write
