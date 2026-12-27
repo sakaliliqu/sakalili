@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Entry point for demo_follow_me (losslessly split into <200 KB parts)."""
+"""demo_follow_me 主入口（依功能語意模組順序載入）。"""
 
 from pathlib import Path as _Path
 
 _BASE_DIR = _Path(__file__).resolve().parent
-_PARTS = ['demo_follow_me_part1.py', 'demo_follow_me_part2.py', 'demo_follow_me_part3.py', 'demo_follow_me_part4.py', 'demo_follow_me_part5.py', 'demo_follow_me_part6.py']
+_MODULES = ['demo_follow_me_core.py', 'demo_follow_me_config.py', 'demo_follow_me_vision.py', 'demo_follow_me_minimap.py', 'demo_follow_me_patrol.py', 'demo_follow_me_combat.py', 'demo_follow_me_combat_ext1.py', 'demo_follow_me_loot.py', 'demo_follow_me_guard.py', 'demo_follow_me_main.py']
 
-for _part_name in _PARTS:
-    _part_path = _BASE_DIR / _part_name
-    exec(compile(_part_path.read_text(encoding="utf-8"), str(_part_path), "exec"), globals())
+for _mod_name in _MODULES:
+    _mod_path = _BASE_DIR / _mod_name
+    exec(compile(_mod_path.read_text(encoding="utf-8"), str(_mod_path), "exec"), globals())

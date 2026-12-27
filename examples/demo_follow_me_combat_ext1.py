@@ -1,3 +1,6 @@
+# -*- coding: utf-8 -*-
+"""demo_follow_me 語意模組：鎖敵、攻擊判定、技能施放與 Buff 管理。"""
+
 
 
 def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> None:
@@ -2569,63 +2572,3 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
     # 未知 phase → 复位
     _dl_release_dirs(state)
     state["dl_phase"] = "IDLE"
-
-
-def _reset_dual_layer_runtime(state, reason):
-    """模式或小地图/安全区配置变化时，释放输入并清除旧阶段。"""
-    _release_inputs(state, reason)
-    _patrol_clear_lock(state, reason)
-    for key in (
-            "patrol_group_move", "patrol_combat_plan",
-            "dl_phase_enter_at", "dl_no_monster_since", "dl_rm_missing_since",
-            "dl_prepare_first_y", "dl_prepare_jumps", "dl_prepare_down_at",
-            "dl_y_stable_start", "dl_last_rm_y", "dl_align_samples",
-            "dl_landed_at", "dl_jump_cooldown_until", "dl_stuck_first_y",
-            "dl_stuck_first_at", "dl_stuck_last_warn", "dl_last_cross_dir",
-            "dl_x_align_count", "dl_x_align_seq", "dl_x_wait_log_at",
-            "dl_grab_fail_since", "dl_grab_start_y",
-            "dl_climb_latched", "dl_climb_off_since", "dl_on_rope",
-            "dl_climb_confirm", "dl_climb_last_seq",
-            "dl_tp_target", "dl_active_rope", "dl_tp_blocked",
-            "dl_drop_no_rope", "dl_drop_target", "dl_drop_used", "dl_drop_chain",
-            "dl_drop_shift_until", "dl_drop_shift_dir",
-            "dl_rope_still_since", "dl_rope_still_y",
-            "dl_drop_from_layer", "dl_leave_rope_until", "dl_blocked_hang_log_at",
-            "dl_outer_mid_since", "dl_align_mid_clear", "dl_align_mid_seq",
-            "dl_climb_saw_mid", "dl_mid_off_since", "dl_climb_diag_at",
-            "dl_climb_seen_x", "dl_dismount_done",
-            "dl_far_stall_since", "dl_far_stall_x", "dl_far_stall_y",
-            "dl_rope_above_key", "dl_rope_above_since",
-            "dl_cx_hist",
-            "ml_level", "ml_level_pending", "ml_level_since", "ml_dir",
-            "ml_switch_n", "ml_switch_at", "ml_pause_until", "ml_levels_logged",
-            "dl_tp_settle_until", "dl_tp_nudge_until",
-            "dl_idle_wait_eff", "dl_hesitate_until",
-            "dl_layer_stable", "dl_layer_pending_raw",
-            "dl_layer_confirm", "dl_layer_last_seq",
-            "dl_rope_blocked", "dl_drop_blocked", "dl_move_token",
-            "dl_move_first_x", "dl_move_first_at", "dl_no_route_since",
-            "dl_no_route_log_at", "dl_rope_stall_recover_n",
-            "dl_extra_until", "dl_no_monster_tick_at", "dl_landed_until",
-            "dl_no_monster_freeze_since",
-            "dl_rm_acc_tick", "dl_rm_acc_window", "dl_rm_acc",
-            "dl_grab_dir", "dl_transition_dir",
-            "dl_sweet_zone", "dl_sweet_hold_since", "dl_force_brake_at",
-            "dl_outside_sweet_since",
-            "dl_warned_no_zone"):
-        state.pop(key, None)
-    state["dl_phase"] = "IDLE"
-    state["dl_y_stable_count"] = 0
-
-
-def _rand_uniform(range_pair):
-    """返回 [a, b] 之间的随机浮点数。
-
-    只用于**位置抖动（±px）/ 概率 / 相位**这类本来就该均匀的量；
-    任何「时长」都不要用它，改用 _rand_s（右偏对数正态）。
-    """
-    try:
-        a, b = float(range_pair[0]), float(range_pair[1])
-        return random.uniform(min(a, b), max(a, b))
-    except (TypeError, IndexError, ValueError):
-        return 0.5
