@@ -389,7 +389,8 @@ CONFIG = {
     # 不勾选或只有 1 只时仍按普通攻击键（= 单体攻击）。
     "group_attack_enabled": False,
     "group_attack_key": "x",    # 群体攻击键（范围技能键），界面可改
-    "group_attack_range": 250,  # 群攻横向范围（左右各方向像素），仅 group_attack_enabled=True 时生效
+    "group_attack_range": 250,  # 群攻范围像素，仅 group_attack_enabled=True 时生效
+    "group_attack_direction": "both",  # 群攻方向：forward=只向前方（跟随 realme 朝向）；both=两边都攻击
     "z_release_extra_px": 3,    # 松 Z 相对死区的额外余量，避免边界反复按下/松开
                                 # （旧值 30 = 1.67×死区；新值按同比例 3px，即释放线 2+3=5px）
 
@@ -986,6 +987,10 @@ ATTACK_KEY = str(CONFIG["attack_key"]).strip().lower() or "z"
 GROUP_ATTACK_KEY = str(CONFIG["group_attack_key"]).strip().lower() or "x"
 GROUP_ATTACK_ENABLED = bool(CONFIG.get("group_attack_enabled", False))
 GROUP_ATTACK_RANGE = int(CONFIG.get("group_attack_range", 250) or 250)
+GROUP_ATTACK_DIRECTION = str(
+    CONFIG.get("group_attack_direction", "both") or "both").strip().lower()
+if GROUP_ATTACK_DIRECTION not in ("forward", "both"):
+    GROUP_ATTACK_DIRECTION = "both"
 ATTACK_RANGE = CONFIG["attack_range_px"]
 _last_region_error = None
 
@@ -1166,19 +1171,3 @@ _VITAL_CACHE = {"key": None, "data": None}
 
 # 双层挂机按键名映射
 _DL_HOLD_KEYS = ("up", "down", "left", "right")
-
-
-# ==== 入口 ====
-_PhysicalOutputLost = globals().get("PhysicalOutputLost")
-try:
-    main()
-except BaseException as _exc:
-    if _PhysicalOutputLost is not None and isinstance(_exc, _PhysicalOutputLost):
-        log(f"⛔ 物理串口输出中断，已立即停机（禁止回退本机 SendInput）：{_exc}")
-        _notify_script_stopped(f"物理输出中断：{_exc}")
-        raise
-    if isinstance(_exc, Exception):
-        log("脚本异常终止：\n" + traceback.format_exc())
-        _notify_script_stopped("未捕获异常终止")
-    else:
-        raise

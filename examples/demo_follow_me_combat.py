@@ -695,11 +695,25 @@ def _attack_probe(snap, state, mm=None, at_center: bool = False,
     chosen_rank = None
     chosen_box_kind = None
     hit_count = 0                      # 攻击范围内命中的 monster 数量（群体攻击判据）
+    front_hit_count = 0                # 只向前方群攻时：当前朝向正前方命中的怪数
+    rear_hit_count = 0                 # 只向前方群攻时：转身朝后方命中的怪数
     from fullmap_tracking import directional_attack_box, skirmish_box
     facing = _known_facing(state)
     behind_x = float(CONFIG.get("attack_behind_x", 40.0))
-    # 群攻开启时：横向对称范围替代 forward
-    attack_lateral = GROUP_ATTACK_RANGE if GROUP_ATTACK_ENABLED else None
+    # 群攻开启时：按 group_attack_direction 决定范围形态
+    # - forward（只向前方）：跟随 realme 朝向，只向前方延伸 GROUP_ATTACK_RANGE
+    # - both（两边都攻击）：左右对称各延伸 GROUP_ATTACK_RANGE
+    grp_forward_only = bool(
+        GROUP_ATTACK_ENABLED and GROUP_ATTACK_DIRECTION == "forward")
+    if grp_forward_only:
+        attack_reach = dict(ATTACK_RANGE, forward=GROUP_ATTACK_RANGE)
+        attack_lateral = None
+    elif GROUP_ATTACK_ENABLED:
+        attack_reach = ATTACK_RANGE
+        attack_lateral = GROUP_ATTACK_RANGE
+    else:
+        attack_reach = ATTACK_RANGE
+        attack_lateral = None
     for monster in monsters:
         try:
             mbox = tuple(float(v) for v in monster.screen_xyxy)
@@ -711,10 +725,10 @@ def _attack_probe(snap, state, mm=None, at_center: bool = False,
             continue                   # P8：栏外怪只被战斗层忽略，不影响拓扑巡路
         for realme in realmes:
             front = directional_attack_box(
-                realme.screen_xyxy, facing, ATTACK_RANGE, behind_x,
+                realme.screen_xyxy, facing, attack_reach, behind_x,
                 lateral=attack_lateral)
             rear = (directional_attack_box(
-                realme.screen_xyxy, facing, ATTACK_RANGE, behind_x,
+                realme.screen_xyxy, facing, attack_reach, behind_x,
                 rear=True, lateral=attack_lateral)
                     if CONFIG.get("attack_rear_box_enabled", True) else None)
             # 面积门槛：怪框与攻击盒的相交面积须 ≥ 怪框面积的 attack_hit_min_overlap
@@ -731,6 +745,10 @@ def _attack_probe(snap, state, mm=None, at_center: bool = False,
             if box_kind is None:
                 continue
             hit_count += 1             # 每只怪物只计一次
+            if _front_hit:
+                front_hit_count += 1
+            if _rear_hit:
+                rear_hit_count += 1
             rx0 = (realme.screen_xyxy[0] + realme.screen_xyxy[2]) / 2.0
             ry0 = (realme.screen_xyxy[1] + realme.screen_xyxy[3]) / 2.0
             mx0, my0 = _box_center(mbox)
@@ -745,7 +763,12 @@ def _attack_probe(snap, state, mm=None, at_center: bool = False,
                 chosen = (monster, realme)
                 state["attack_box"] = front if box_kind == "front" else rear
             break
-    state["attack_hit_count"] = hit_count
+    if grp_forward_only:
+        state["attack_hit_count"] = (
+            front_hit_count if chosen_box_kind == "front"
+            else (rear_hit_count if chosen_box_kind == "rear" else 0))
+    else:
+        state["attack_hit_count"] = hit_count
     state["attack_box_kind"] = chosen_box_kind
     state["attack_probe_track_id"] = (getattr(chosen[0], "track_id", None)
                                       if chosen is not None else None)

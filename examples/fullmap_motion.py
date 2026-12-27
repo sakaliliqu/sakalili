@@ -625,13 +625,25 @@ class MotionController:
             self.stop()
             self.last_walk_priority_interrupted = True
             return
+        if force_combo:
+            # 绳上脱困必须「方向键 + 跳」同时按住：先松方向键再单按跳在绳上无效
+            try:
+                self.driver.swap_direction(key)
+                self._sleep_hold(0.04)
+                self.driver.key_down(self.jump_key)
+                self._sleep_hold(JUMP_HOLD_S)
+                self.driver.key_up(self.jump_key)
+                self._sleep_hold(0.08)
+            finally:
+                self.driver.key_up(self.jump_key)
+                self.driver.key_up(key)
+            self._sleep(random.uniform(0.12, 0.28))
+            self.log("· [恢复1] 微动作脱困：%s + 跳跃（同时按住）" % key)
+            return
         _dur = random.uniform(0.25, 0.55)
         _roll = random.random()
         _do_step = _roll < 0.80       # 80%：反向短步（20%：纯原地跳）
         _do_jump = _roll >= 0.35      # 65%：跟跳（35% 只走不跳）
-        if force_combo:
-            _do_step = True
-            _do_jump = True
         if _do_step:
             self.driver.tap(key, _dur)
             if self.priority_interrupt_checker and self.priority_interrupt_checker():
@@ -1783,6 +1795,50 @@ class MotionController:
             self._sleep(0.03)
         return False
 
+    def _reached_rope_target(self, target_bounds, up: bool = True) -> bool:
+        """判断是否已爬上/下达目标平台面，避免站在绳口上方时被纯几何 on_rope 误触发补跳。"""
+        edge = self._active_edge
+        if edge is None:
+            return False
+        try:
+            to_id = int(edge.to_id)
+        except (TypeError, ValueError, AttributeError):
+            return False
+        to_node = None
+        graph = getattr(self, "graph", None)
+        if graph is not None:
+            try:
+                to_node = (getattr(graph, "nodes", None) or {}).get(to_id)
+            except Exception:
+                to_node = None
+        pos = self._pos()
+        # 1) 平台归属已切换到目标平台（且高度贴合目标台面）→ 已自然站上平台
+        if self.get_platform_id is not None:
+            try:
+                pid = self.get_platform_id()
+            except Exception:
+                pid = None
+            if pid is not None and int(pid) == to_id:
+                if to_node is None or pos is None:
+                    return True
+                try:
+                    expected_y = float(to_node.y) - 45.0
+                    if abs(float(pos[1]) - expected_y) <= V5_FIT_Y_TOL:
+                        return True
+                except (TypeError, ValueError, AttributeError):
+                    return True
+        # 2) 归属刷新滞后时兜底：脚底已贴合目标平台面且 X 在目标平台内
+        if to_node is not None and pos is not None:
+            try:
+                x = float(pos[0])
+                feet_y = float(pos[1]) + 45.0
+                if (float(to_node.x_min) - 8.0 <= x <= float(to_node.x_max) + 8.0
+                        and abs(feet_y - float(to_node.y)) <= 24.0):
+                    return True
+            except (TypeError, ValueError, AttributeError):
+                pass
+        return False
+
     def _finish_attached_rope(self, target_bounds, up: bool = True,
                               timeout_sec: Optional[float] = None,
                               already_climbed: bool = False) -> bool:
@@ -1795,26 +1851,44 @@ class MotionController:
                 self.driver.key_up(vert)
                 return False
         self.driver.key_up(vert)
-        # 爬绳到顶自然站上平台即可，不再无条件触发 _top_exit 固定跳一下；
-        # 只有确认仍处于攀爬状态（is_climbing=True）时才执行脱离补跳（BUG-13）。
+        # 爬绳到顶自然站上平台即可，不再无条件触发固定补跳：
+        # 宿主 on_rope 是纯几何判据（|x-绳|<=32 且脚底在绳段±4px 内），
+        # 人已站上绳口正上方的目标平台时仍可能报 True，先确认是否已上台。
+        if self._reached_rope_target(target_bounds, up=up):
+            return True
+        # 只有确认未上目标平台且仍处于攀爬状态（is_climbing=True）时，
+        # 才用「方向键 + 跳」同时按住脱离（在绳子上单独按跳无效，必须带方向键）。
         for _try in range(2):
-            if not self._external_climbing():
+            if (self._reached_rope_target(target_bounds, up=up)
+                    or not self._external_climbing()):
                 return True
-            self.log("⚠️ [爬梯] 绳顶未脱离（is_climbing=True，第 %d 次补跳）" % (_try + 1))
+            pos = self._pos()
+            if target_bounds:
+                lo, hi = float(target_bounds[0]), float(target_bounds[1])
+                mid = 0.5 * (lo + hi)
+                exit_dir = (KEY_RIGHT if (pos is None or mid >= float(pos[0]))
+                            else KEY_LEFT)
+            else:
+                exit_dir = KEY_RIGHT
+            self.log("⚠️ [爬梯] 绳顶未脱离（is_climbing=True，第 %d 次 %s+跳 脱离）"
+                     % (_try + 1, exit_dir))
             try:
-                self.driver.key_down(vert)
-                self._sleep_hold(0.06)
-                self.driver.key_up(vert)
-                self._sleep_hold(0.05)
+                self.driver.swap_direction(exit_dir)
+                self._sleep_hold(0.03)
                 self.driver.key_down(self.jump_key)
                 self._sleep_hold(CLIMB_TOP_JUMP_S)
                 self.driver.key_up(self.jump_key)
+                self._sleep_hold(0.06)
+                self.driver.key_up(exit_dir)
                 self._wait_rope_release(0.25)
             except Exception:
                 pass
             finally:
                 self.driver.key_up(vert)
+                self.driver.key_up(exit_dir)
                 self.driver.key_up(self.jump_key)
+        if self._reached_rope_target(target_bounds, up=up):
+            return True
         if self._external_climbing():
             self.log("⚠️ [爬梯] 两次脱离后仍在绳上，交上层恢复处理")
             return False

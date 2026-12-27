@@ -2463,9 +2463,15 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                         f"（第 {chain_n + 1}/{chain_max} 次）")
                 return
             # 向上爬绳到顶后，若几何上仍挂在绳上，先补一次短跳下绳再回 IDLE。
-            # 方向优先取同层最近下跳点/安全区所在的一侧；都没有时沿抓绳方向。
-            # 只执行一次，下绳后重新积累 ALIGN 稳定帧，避免带方向连跳。
+            # 若外层姿态已明确离开爬绳态（变为 left/right 且在 TTL 内），说明已自然站上平台，
+            # 只是站在绳口上方触发几何 climbing，此时不再补跳（避免爬绳结束后多跳一下）。
+            _dismount_pose = state.get("realme_facing_model")
+            _dismount_pose_fresh = (
+                _dismount_pose in ("left", "right")
+                and now - float(state.get("realme_facing_model_at") or 0.0)
+                <= float(CONFIG.get("realme_facing_ttl_s", 1.5)))
             if (tdir == "up" and not state.get("dl_dismount_done")
+                    and not _dismount_pose_fresh
                     and _physical_rope_info is not None
                     and _physical_rope_info[1] == "climbing"
                     and abs(me_cx - float(_physical_rope_info[0]["x"]))

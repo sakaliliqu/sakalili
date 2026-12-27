@@ -139,6 +139,9 @@ def _apply_external_key_config():
                                       CONFIG["group_attack_range"]))))
     except (TypeError, ValueError):
         pass
+    grp_dir = str(data.get("group_attack_direction") or "").strip().lower()
+    if grp_dir in ("forward", "both"):
+        CONFIG["group_attack_direction"] = grp_dir
     group_enemy_on = data.get("group_enemy_enabled", CONFIG["group_enemy_enabled"])
     if isinstance(group_enemy_on, str):
         group_enemy_on = group_enemy_on.strip().lower() in ("1", "true", "yes", "on")
@@ -425,11 +428,11 @@ def _apply_external_key_config():
             base["enabled"] = bool(raw.get("enabled", base["enabled"]))
             base["key"] = str(raw.get("key", base["key"]) or base["key"]).strip().lower()
             try:
-                base["hold"] = max(0.0, float(raw.get("hold", base["hold"]))
+                base["hold"] = max(0.0, float(raw.get("hold", base["hold"])))
             except (TypeError, ValueError):
                 pass
             try:
-                base["interval"] = max(0.01, float(raw.get("interval", base["interval"]))
+                base["interval"] = max(0.01, float(raw.get("interval", base["interval"])))
             except (TypeError, ValueError):
                 pass
             merged.append(base)
@@ -1267,7 +1270,7 @@ def _rand_s(spec, default=0.0) -> float:
 def _jit_s(state, key, spec, default=0.0, seed=None) -> float:
     """同一 seed（默认当前阶段起点）内只采样一次的秒制时长。
 
-    用于“每帧拿阈值去比较已流逝时间”的判定：如果每帧重新随机，
+    用于"每帧拿阈值去比较已流逝时间"的判定：如果每帧重新随机，
     实际触发时间会偏向区间最小值，所以按窗口缓存一次采样结果。
     """
     if not isinstance(spec, (list, tuple)) or len(spec) < 2:

@@ -719,6 +719,31 @@ def _selftest():
     expect(mc2._finish_attached_rope((0.0, 100.0)), "补跳脱离后应判成功")
     expect(sum("绳顶未脱离" in s for s in ok_logs) == 1,
            "补跳一次即脱离时不应重复补跳")
+    # 23b. 绳顶真未脱离时必须「方向键+跳」同时按住（单按跳在绳上无效）。
+    ev_dis = list(drv2.events)
+    _d_dir = next((i for i, e in enumerate(ev_dis)
+                   if e[0] == "down" and e[1] in (KEY_LEFT, KEY_RIGHT)), -1)
+    _d_jmp = next((i for i, e in enumerate(ev_dis)
+                   if e == ("down", KEY_JUMP)), -1)
+    _u_dir = next((i for i, e in enumerate(ev_dis)
+                   if i > _d_dir and e[0] == "up" and e[1] in (KEY_LEFT, KEY_RIGHT)), -1)
+    expect(_d_dir >= 0 and _d_jmp > _d_dir and _u_dir > _d_jmp,
+           "绳顶脱离必须同时按住方向键+跳：%r" % (ev_dis,))
+    # 23c. 已到达目标平台（pid=to_id 且高度贴面）时，即使纯几何 on_rope=True 也不得补跳。
+    from types import SimpleNamespace as _SNS23
+    done_logs = []
+    pos23 = [50.0, 100.0]
+    def climbing_done_pos():
+        pos23[1] = max(55.0, pos23[1] - 30.0)
+        return tuple(pos23)
+    mc23, drv23, _ = new_mc(climbing_done_pos, climbing=lambda: True,
+                            platform=lambda: 2, log=done_logs.append)
+    mc23._active_edge = PlatformEdge(1, 2, "CLIMB_UP", 1.0, trigger_x=50.0, target_y=100.0)
+    mc23.graph = _SNS23(nodes={2: _SNS23(x_min=0.0, x_max=100.0, y=100.0)})
+    expect(mc23._finish_attached_rope((0.0, 100.0)),
+           "已站上目标平台时即使几何 on_rope=True 也应直接成功")
+    expect(not any(e == ("down", KEY_JUMP) for e in drv23.events),
+           "已到达目标平台后不应再多跳一下：%r" % (drv23.events,))
 
     # 24. 方案-1：分段加速模型反解 t*（匀速 Δx/125 会把时刻算早，必然抓空）。
     _t50 = MotionController.grab_time_for(50.0)
