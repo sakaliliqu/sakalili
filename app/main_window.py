@@ -347,6 +347,7 @@ class MainWindow(MainWindowUIMixin, MainWindowCaptureMixin, MainWindowMinimapMix
         "attack_key",
         "realme_facing_l", "realme_facing_m", "realme_facing_r",
         "group_attack_enabled", "group_attack_key", "group_attack_range",
+        "group_attack_direction",
         "group_enemy_enabled",
         "jump_key", "teleport_key", "loot_enabled", "loot_key",
         "potion_enabled",
