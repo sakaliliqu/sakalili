@@ -917,4 +917,36 @@ class _HatCaptureDialog(QDialog):
 
 from .main_window_patrol import FullmapPatrolMixin
 
+QSS = """
+QWidget { background:#111722; color:#dbe6f3; font-family:"Microsoft YaHei","Segoe UI"; font-size:12px; }
+QMainWindow { background:#0d121b; }
+QLabel#Title { font-size:18px; font-weight:700; color:#eaf3ff; }
+QLabel#Subtitle { color:#8ea3bd; }
+QLabel#Hint { color:#8ea3bd; font-size:11px; }
+QLabel#Warn { color:#ffb86b; background:#2a1e12; border:1px solid #5c3f1d; border-radius:6px; padding:8px; }
+QLabel#Summary { color:#9fd2ff; font-size:12px; }
+QLabel#Coord { color:#7ee0b0; background:#0e141d; border:1px solid #253247; border-radius:5px; padding:4px 10px; }
+QGroupBox { border:1px solid #253247; border-radius:8px; margin-top:16px; padding:10px 10px 8px 10px; background:#151d2a; }
+QGroupBox::title { subcontrol-origin:margin; left:10px; padding:0 4px; color:#9db4d0; font-weight:600; }
+QPushButton { background:#22314a; border:1px solid #33465f; border-radius:6px; padding:6px 10px; }
+QPushButton:hover { background:#2b3d59; }
+QPushButton:disabled { color:#5d6b7d; background:#1a2230; border-color:#242f3f; }
+QPushButton#Primary { background:#1f6feb; border-color:#2f81f7; color:#ffffff; font-weight:600; }
+QPushButton#Primary:hover { background:#2a7bf5; }
+QPushButton#Danger { background:#7a2a2a; border-color:#a13a3a; color:#ffdede; }
+QPushButton#Danger:hover { background:#8f3333; }
+QLineEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox { background:#0e141d; border:1px solid #2a3a50; border-radius:5px; padding:4px 6px; }
+QTableWidget { background:#0e141d; border:1px solid #2a3a50; gridline-color:#223042; }
+QHeaderView::section { background:#18212e; color:#9db4d0; border:0px; padding:4px; }
+QCheckBox { spacing:8px; }
+QScrollArea { background:transparent; }
+QTabWidget::pane { border:1px solid #253247; border-radius:8px; background:#151d2a; }
+QTabBar::tab { background:#162131; color:#9db4d0; border:1px solid #253247; border-top-left-radius:6px; border-top-right-radius:6px; padding:6px 14px; margin-right:2px; }
+QTabBar::tab:selected { background:#22314a; color:#eaf3ff; font-weight:600; }
+QTabBar::tab:hover { background:#1d2b40; }
+QScrollBar:vertical { background:#0e141d; width:10px; }
+QScrollBar::handle:vertical { background:#2c3d54; border-radius:5px; }
+QStatusBar { color:#8ea3bd; }
+"""
+
 __all__ = [k for k in globals() if not (k.startswith("__") and k.endswith("__"))]
