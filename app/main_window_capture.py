@@ -1,121 +1,1030 @@
 # -*- coding: utf-8 -*-
-"""MainWindow Mixin Part 2 (losslessly split from app/main_window.py)."""
+"""畫面擷取、OBS/UGP1/視窗來源、預覽顯示與 ROI 區域 Mixin。"""
 
 from __future__ import annotations
 
 from .main_window_shared import *  # noqa: F401,F403
 
 
-class MainWindowPart2Mixin:
+class MainWindowCaptureMixin:
 
-    def _on_learn_realme_name(self) -> None:
-        """在画面上框选名字牌，自动提取白字并保存为模板。"""
-        sub = self._grab_realme_crop("name", "学习名字")
-        if sub is None:
+    def _setup_detect_thread(self) -> None:
+        self.detect_thread = QThread(self)
+        self.detect_worker = DetectWorker()
+        self.detect_worker.moveToThread(self.detect_thread)
+        self.detect_thread.started.connect(self.detect_worker.run)
+        self.detect_worker.detected.connect(self._on_detected)
+        self.detect_worker.failed.connect(self._on_detect_failed)
+        self.detect_worker.loaded.connect(self._on_model_loaded)
+        self.detect_worker.busy.connect(self._on_busy)
+        self.detect_worker.warned.connect(self._log_script)
+        self.detect_worker.set_device(
+            str(self.capture_config.get("infer_device") or "auto"))
+        self.detect_thread.start()
+
+    # ------------------------------------------------------------------ #
+    # 区域
+    # ------------------------------------------------------------------ #
+    def _outer_origin_screen(self) -> tuple[int, int]:
+        """外层区域左上角的屏幕坐标。
+
+        窗口抓取时 region 是客户区局部坐标，要加上客户区原点才是屏幕坐标；
+        屏幕抓取时 region 本身就是屏幕坐标。
+        """
+        if self.region is None:
+            return (0, 0)
+        if self.capture_source == "window" and self._window_client is not None:
+            return (int(self._window_client[0] + self.region[0]),
+                    int(self._window_client[1] + self.region[1]))
+        return (int(self.region[0]), int(self.region[1]))
+
+    def _outer_screen_rect(self) -> tuple[int, int, int, int] | None:
+        """外层区域的屏幕矩形（脚本 / 抓屏 / 子区域发布统一用这个）。"""
+        if self.region is None:
+            return None
+        ox, oy = self._outer_origin_screen()
+        return (ox, oy, int(self.region[2]), int(self.region[3]))
+
+    def _publish_region_state(self, reason: str) -> None:
+        """把外层区域 + 两块命名子区域写给脚本（单一口径）。"""
+        image_size = (self.region[2], self.region[3]) if self.region else None
+        zones = {k: v for k, v in self.zones.items() if v}
+        ratios = {k: self._zone_ratio.get(k) for k in zones if self._zone_ratio.get(k)}
+        cap = self._capture_info()
+        publish_region(
+            self._outer_screen_rect(), reason, minimized=self.isMinimized(),
+            image_size=image_size, zones=zones, zones_ratio=ratios,
+            capture=cap,
+        )
+        mode = cap.get("mode")
+        if mode and mode != getattr(self, "_last_capture_mode", None):
+            self._last_capture_mode = mode
+            if mode == "split":
+                self._log_script(
+                    "[区域] 子区域包围盒超过屏幕 60%：capture_rect 标记为 split"
+                    "（兼容字段；分域检测不受影响）")
+            else:
+                self._log_script(
+                    "[区域] 子区域包围盒（兼容字段 capture_rect）："
+                    f"{cap.get('rect')}（屏幕 {cap.get('screen')}）")
+        self._log_zone_infer_mode()
+
+    def _zone_basis_wh(self) -> tuple[int, int]:
+        """子区域坐标的尺寸基准：采集卡/LKVM 是全帧，屏幕/窗口是外层识别区。"""
+        if (self.capture_source in ("camera", "lkvm")
+                and self.frame is not None):
+            fh, fw = self.frame.shape[:2]
+            if fw > 0 and fh > 0:
+                return int(fw), int(fh)
+        if not self.region or self.region[2] <= 0 or self.region[3] <= 0:
+            return (0, 0)
+        return int(self.region[2]), int(self.region[3])
+
+    # ---------------------- 命名子区域：持久化 ------------------------- #
+    def _zones_config_path(self):
+        return os.path.join(app_dir(), "zones.json")
+
+    def _persist_regions(self) -> None:
+        """识别区域/小地图一改动就立即落盘，避免异常退出丢掉上次选择。
+
+        窗口抓取的 region / 子区域是客户区局部坐标，窗口大小不变时同样适用，
+        因此也写进 capture_config.json，下次启动原样恢复。
+        """
+        if self.capture_source in ("camera", "lkvm", "window"):
+            self._save_capture_config()
+        else:
+            self._save_zones()
+
+    def _apply_default_zones(self) -> None:
+        """按当前外层区域重算子区域（me 贴左上角）。
+
+        只在用户画好或改选外层区域时调用：已保存/手画的子区域一律覆盖重算，
+        手动微调保留到下次改选外层；启动时不调用（启动也不自动选外层区域）。
+        算完立即写盘，供下次框选前参考。
+        """
+        if not self.region:
             return
-        rgb = cv2.cvtColor(sub, cv2.COLOR_BGR2RGB)
-        sel_dlg = _NameTemplateDialog(frame_to_qimage(rgb), sub, self)
-        if sel_dlg.exec() != QDialog.Accepted:
+        _, _, ow, oh = self.region
+        ox, oy = self._outer_origin_screen()
+        for name, rect in default_zone_rects(self.region).items():
+            self._apply_zone(name, rect, save=False, publish=False)
+            x, y, w, h = self.zones[name]
+            dw, dh = DEFAULT_ZONE_SIZE[name]
+            where = "外层区域左上角起" if name == "me" else "外层区域中心"
+            label = "小地图" if name == "me" else name
+            text = (f"[区域] {label} 子区域按外层区域自动计算：{where} {dw}×{dh} → "
+                    f"画面内 x={x}, y={y}, {w}×{h}；屏幕 x={ox + x}, y={oy + y}")
+            if zone_default_compressed(name, (x, y, w, h)):
+                text += f"（外层区域 {ow}×{oh} 比默认 {dw}×{dh} 小，已按中心压缩）"
+            self._log_script(text)
+        # 血条/蓝条区域若已画过：外层区域变尺寸后按原比例重算，保持相对位置
+        self._rescale_zones()
+        self._refresh_zone_label()
+        self._publish_region_state("识别区域已更新")
+        self._save_zones()
+
+    def _set_capture_mode_silent(self, mode: str) -> None:
+        """只同步「抓取源」下拉框显示，不触发 _on_capture_mode_changed。"""
+        index = self.capture_mode_combo.findData(mode)
+        if index >= 0 and self.capture_mode_combo.currentIndex() != index:
+            self.capture_mode_combo.blockSignals(True)
+            self.capture_mode_combo.setCurrentIndex(index)
+            self.capture_mode_combo.blockSignals(False)
+
+    def _restore_last_session(self) -> None:
+        """启动时按上次关闭的抓取源恢复区域（缺失/损坏时按默认采集卡启动）。"""
+        # 离屏自检不自动抓屏，避免自检真的拉起抓取与推理
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
             return
-        word = sel_dlg.word()
-        if word is None:
-            return
-        prev = cv2.resize(word, None, fx=8, fy=8, interpolation=cv2.INTER_NEAREST)
-        prev = cv2.cvtColor(prev, cv2.COLOR_GRAY2BGR)
-        img = QImage(prev.data, prev.shape[1], prev.shape[0], prev.strides[0],
-                     QImage.Format_BGR888).copy()
-        dlg = QDialog(self)
-        dlg.setWindowTitle("学习名字模板 - 预览确认")
-        lay = QVBoxLayout(dlg)
-        lay.addWidget(QLabel(
-            "确认框选的是「%s」的名字文字："
-            % (self.realme_name_edit.text().strip() or "realme")))
-        pic = QLabel()
-        pic.setPixmap(QPixmap.fromImage(img))
-        lay.addWidget(pic)
-        btns = QHBoxLayout()
-        btn_ok = QPushButton("保存")
-        btn_cancel = QPushButton("取消")
-        btn_ok.clicked.connect(dlg.accept)
-        btn_cancel.clicked.connect(dlg.reject)
-        btns.addStretch(1)
-        btns.addWidget(btn_ok)
-        btns.addWidget(btn_cancel)
-        lay.addLayout(btns)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        path = self._realme_name_tpl_path()
+        self._capture_restore_failed = False
+        cfg = self.capture_config
+        source = str(cfg.get("source") or "").strip().lower()
+        if source not in ("screen", "window", "camera", "lkvm"):
+            # 旧配置没有 source：保持原有默认（先试采集卡，失败回退屏幕）
+            source = "camera"
+        self.capture_source = source
+        self._set_capture_mode_silent(source)
+        self._restoring_session = True
         try:
-            ok, buf = cv2.imencode(".png", word)
-            buf.tofile(path)
-        except OSError as exc:
-            QMessageBox.warning(self, "学习名字", "保存失败：%s" % exc)
+            if source == "camera":
+                # 打不开会在内部回退屏幕并记日志
+                self._start_camera_capture()
+                if self.capture_source == "camera":
+                    self._apply_camera_restore(cfg)
+                else:
+                    self._capture_restore_failed = True
+                    self._log_script(
+                        "[抓取源] 上次的采集卡不可用，已回退屏幕；"
+                        "上次的采集卡识别区域不再适用"
+                        "（设备选择仍保留，下次启动会重试）")
+                    self._restore_region_from_disk()
+            elif source == "lkvm":
+                name = str(cfg.get("lkvm_name") or "").strip()
+                if name and hasattr(self, "lkvm_name_edit"):
+                    self.lkvm_name_edit.setText(name)
+                self._start_lkvm_capture()
+                if self.capture_source == "lkvm":
+                    # 首帧之前不知道帧尺寸：先挂起，等 _tick_lkvm 拿到画面后再夹取
+                    self._pending_camera_restore = cfg
+                else:
+                    self._capture_restore_failed = True
+                    self._log_script(
+                        "[抓取源] 上次的 LKVM 共享内存不可用，已回退屏幕；"
+                        "上次的 LKVM 识别区域不再适用"
+                        "（设备选择仍保留，下次启动会重试）")
+                    self._restore_region_from_disk()
+            elif source == "window":
+                title = str(cfg.get("title") or "").strip()
+                hwnd = int(cfg.get("hwnd") or 0)
+                if title or hwnd:
+                    if self._apply_window(silent=True):
+                        self._log_restored_selection()
+                        return
+                    self._capture_restore_failed = True
+                    self._log_script(
+                        "[抓取源] 上次的窗口不可用，本次回退屏幕区域抓取"
+                        "（窗口选择仍保留在 capture_config.json）")
+                    self.capture_source = "screen"
+                    self._set_capture_mode_silent("screen")
+                self._restore_region_from_disk()
+            else:
+                self._restore_region_from_disk()
+            self._log_restored_selection()
+        finally:
+            self._restoring_session = False
+
+    def _apply_camera_restore(self, cfg: dict) -> None:
+        """把上次的采集卡/LKVM 识别区域与子区域夹到当前帧范围后恢复。"""
+        fw, fh = self._camera_frame_size()
+        if fw <= 0 or fh <= 0:
             return
+        source = "LKVM" if self.capture_source == "lkvm" else "采集卡"
+        rect = cfg.get("camera_rect")
+        if isinstance(rect, (list, tuple)) and len(rect) >= 4:
+            try:
+                rx, ry, rw, rh = (int(v) for v in rect[:4])
+            except (TypeError, ValueError):
+                rx = ry = rw = rh = None
+            if None not in (rx, ry, rw, rh):
+                self._apply_camera_region(rx, ry, rw, rh, sync_spins=True)
+                if tuple(int(v) for v in self.region) != (rx, ry, rw, rh):
+                    self._log_script(
+                        f"[区域] 上次的{source}识别区域 {rx},{ry} {rw}×{rh} "
+                        f"超出当前帧 {fw}×{fh}，已夹取为 "
+                        f"{self.region[0]},{self.region[1]} "
+                        f"{self.region[2]}×{self.region[3]}")
+        zones = cfg.get("camera_zones") or {}
+        restored_names = set()
+        for name, vals in zones.items():
+            if (name not in self.zones or not isinstance(vals, (list, tuple))
+                    or len(vals) < 4):
+                continue
+            try:
+                zx, zy, zw, zh = (int(v) for v in vals[:4])
+            except (TypeError, ValueError):
+                continue
+            self._apply_zone(name, (zx, zy, zw, zh), save=False, publish=False)
+            restored_names.add(name)
+            applied = tuple(int(v) for v in self.zones[name])
+            if applied != (zx, zy, zw, zh):
+                label = ZONE_LABELS.get(name, name)
+                self._log_script(
+                    f"[区域] 上次的{label}区域 {zx},{zy} {zw}×{zh} "
+                    f"超出当前识别区域，已夹取为 "
+                    f"{applied[0]},{applied[1]} {applied[2]}×{applied[3]}")
+        # 恢复相机/LKVM 这一套区域时，上一模式残留但相机套里没有的命名区域
+        # 一律清掉，避免把屏幕坐标带进相机坐标，也避免误保存到 camera_zones。
+        for name in list(self.zones.keys()):
+            if name in restored_names:
+                continue
+            if self.zones.get(name) is not None:
+                self.zones[name] = None
+                self._zone_ratio[name] = None
+                self.display.clear_zone(name)
+                if name in ("hp_bar", "mp_bar"):
+                    self._on_vital_zone_changed(name)
+        self._zones_owner = "camera"
+        self.display.set_sub_region_enabled(True)
+        self._refresh_zone_label()
+        self._publish_region_state("已恢复上次区域")
+        # 夹取后的结果立即回写，避免上次记录一直保持在越界状态
+        self._save_capture_config()
+
+    def _restore_region_from_disk(self) -> None:
+        """读取 zones.json 恢复外层区域与 me 子区域（屏幕绝对坐标）。"""
+        try:
+            with open(self._zones_config_path(), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        try:
+            x, y, w, h = (int(v) for v in data.get("outer"))
+        except (TypeError, ValueError):
+            return
+        if w <= 0 or h <= 0:
+            return
+        req = (x, y, w, h)
+        # 显示器拔插 / 分辨率变化后，把矩形夹回虚拟桌面内
+        vx, vy, vw, vh = virtual_screen_rect()
+        x = max(vx, min(x, vx + max(0, vw - 1)))
+        y = max(vy, min(y, vy + max(0, vh - 1)))
+        w = max(1, min(w, vx + vw - x)) if vw > 0 else w
+        h = max(1, min(h, vy + vh - y)) if vh > 0 else h
+        if (x, y, w, h) != req:
+            self._log_script(
+                f"[区域] 上次的识别区域 {req[0]},{req[1]} {req[2]}×{req[3]} "
+                f"超出当前桌面 {vw}×{vh}，已夹取为 {x},{y} {w}×{h}")
+        self.region = (x, y, w, h)
+        self.region_label.setText(
+            f"区域：x={x}, y={y}, 宽={w}, 高={h}（物理像素，已恢复上次）")
+        zones_raw = data.get("zones") or {}
+        for name in list(self.zones.keys()):
+            try:
+                sx, sy, zw, zh = (int(v) for v in zones_raw.get(name))
+            except (TypeError, ValueError):
+                continue
+            self._apply_zone(name, (sx - x, sy - y, zw, zh),
+                             save=False, publish=False)
+            ax, ay, aw, ah = self.zones[name]
+            if (x + ax, y + ay, aw, ah) != (sx, sy, zw, zh):
+                label = ZONE_LABELS.get(name, name)
+                if aw < 8 or ah < 8:
+                    # 审计 E1（2026-12-19）：硬夹把子区域压成 <8px 细条时（实测
+                    # 血条 115×32 被夹成 115×2），已无识别意义；丢弃并提示重新框选，
+                    # 而不是保留一条废区域继续跑 OCR。
+                    self.zones[name] = None
+                    self._zone_ratio[name] = None
+                    self.display.clear_zone(name)
+                    if name in ("hp_bar", "mp_bar"):
+                        self._on_vital_zone_changed(name)
+                    self._log_script(
+                        f"[区域] 上次的{label}区域 {sx},{sy} {zw}×{zh} "
+                        f"越界后只剩 {aw}×{ah}（<8px 无识别意义），"
+                        f"已丢弃，请重新框选")
+                    continue
+                self._log_script(
+                    f"[区域] 上次的{label}区域 {sx},{sy} {zw}×{zh} "
+                    f"超出当前识别区域，已夹取为 "
+                    f"{x + ax},{y + ay} {aw}×{ah}")
+        self._zones_owner = "screen"
+        self.display.set_sub_region_enabled(True)
+        self._refresh_zone_label()
+        self._publish_region_state("已恢复上次区域")
+        self._log_script(
+            f"[区域] 已恢复上次的识别区域：x={x}, y={y}, {w}×{h}（物理像素）")
+        # 等主窗口显示后再抓第一帧，避免把自身界面截进去
+        QTimer.singleShot(500, self._update_timer)
+
+    # ---------------------- 命名子区域：读取 / 换算 --------------------- #
+    def _zone_screen_rects(self) -> dict:
+        if not self.region:
+            return {}
+        ox, oy = self._outer_origin_screen()
+        return {name: (ox + rect[0], oy + rect[1], rect[2], rect[3])
+                for name, rect in self.zones.items() if rect}
+
+    def _capture_info(self) -> dict:
+        """总抓屏区域 = 各子区域包围盒；超过屏幕 60% 退化为分别抓取。
+
+        窗口抓取时额外带 "window" 块（句柄 / 标题 / 客户区 / 后端），
+        mode 仍保留 union/split 兼容旧脚本。
+        """
+        scr = QApplication.primaryScreen()
+        sw, sh = (scr.size().width(), scr.size().height()) if scr else (1920, 1080)
+        rects = list(self._zone_screen_rects().values())
+        info = {"mode": "union", "rect": None, "screen": (sw, sh), "window": None}
+        if rects:
+            u = union_rect(*rects)
+            info["mode"] = "union" if u[2] * u[3] <= 0.60 * sw * sh else "split"
+            info["rect"] = u
+        if self.capture_source == "window" and self.window_capturer is not None:
+            win = self.window_capturer.info()
+            info["window"] = {
+                "hwnd": int(win.get("hwnd") or 0),
+                "title": str(win.get("title") or ""),
+                "client": [int(v) for v in (win.get("client") or [0, 0, 0, 0])],
+                "backend": str(win.get("backend") or ""),
+            }
+        return info
+
+    def _outer_classes(self) -> tuple[str, ...]:
+        """整块外层区域要跑的类别：monster 前缀 + jz 前缀 + realme 类别名 + P9 掉落物前缀。
+
+        `monster*` / `jz*` / `drop*` 等由推理线程按模型类名展开，模型里缺失的类别
+        会自动静默跳过，不影响其他类别。
+        """
+        prefix = str(self.monster_prefix or "monster").strip().rstrip("*")
+        jz = str(self.jz_prefix or "jz").strip().rstrip("*")
+        # realme 用前缀写法：模型把主角色拆成 realme_l/r/m（朝向）后依然能命中，
+        # 旧模型只有 realme 时行为不变。
+        realme = str(self.realme_class or "realme").strip().rstrip("*")
+        out: list[str] = []
+        for item in (f"{prefix}*", f"{jz}*", f"{realme}*", "drop*", "item*", "meso*"):
+            if item and item not in out:
+                out.append(item)
+        return tuple(out)
+
+    def _apply_imported_regions(self, raw: dict) -> bool:
+        """导入文件里的「识别框 + 小地图子区域」。
+
+        只有配置里的抓取源与当前抓取源一致时才应用（屏幕绝对坐标 / 窗口客户区
+        局部坐标 / 采集卡画面像素三套语义不能混用）；不一致或没有数据就跳过，
+        由调用方继续导入绳子 / 瞬移点 / 安全区。返回是否真的改了识别框。
+        """
+        if self._regions_locked():
+            self._log_script(
+                "[双层挂机] 挂机/转发中：识别框与小地图区域已锁定，"
+                "本次只导入绳子/瞬移点/下跳点/安全区")
+            return False
+        region = raw.get("region")
+        if not isinstance(region, (list, tuple)) or len(region) < 4:
+            return False
+        vals = [self._dual_num(v) for v in region[:4]]
+        if None in vals:
+            return False
+        src = str(raw.get("capture_source") or "").strip().lower()
+        cur = str(self.capture_source or "screen").lower()
+        if src and src != cur:
+            self._log_script(
+                f"[双层挂机] 配置的抓取源={src}，当前={cur}，"
+                "识别框/小地图区域已跳过（绳子/瞬移点/安全区照常导入）")
+            return False
+        x, y, w, h = (int(round(v)) for v in vals)
+        if w <= 2 or h <= 2:
+            return False
+        if cur == "screen":
+            sx, sy, sw, sh = virtual_screen_rect()
+            x = max(sx, min(x, sx + sw - 2))
+            y = max(sy, min(y, sy + sh - 2))
+            w = max(2, min(w, sx + sw - x))
+            h = max(2, min(h, sy + sh - y))
+            self.region = (x, y, w, h)
+            self.display.set_recognition_region(None)
+            self.region_label.setText(
+                f"区域：x={x}, y={y}, 宽={w}, 高={h}（物理像素）")
+            publish_empty("识别区域已更新")
+            self._set_capture_mode_silent("screen")
+            self._save_capture_config()
+        elif cur == "window":
+            if self._window_client is None or self.window_capturer is None:
+                self._log_script("[双层挂机] 窗口抓取未就绪，识别框已跳过")
+                return False
+            bx, by, bw, bh = (int(v) for v in self._window_client)
+            x = max(0, min(x, max(0, bw - 1)))
+            y = max(0, min(y, max(0, bh - 1)))
+            w = max(1, min(w, bw - x))
+            h = max(1, min(h, bh - y))
+            self.region = (x, y, w, h)
+            self._window_region_full = (x == 0 and y == 0 and w == bw and h == bh)
+            self.region_label.setText(
+                f"区域：x={x}, y={y}（窗口客户区局部坐标），宽={w}, 高={h}；"
+                f"客户区 {bw}×{bh} @({bx},{by})")
+            publish_empty("识别区域已更新")
+        elif cur in ("camera", "lkvm"):
+            fw, fh = self._camera_frame_size()
+            if fw <= 0 or fh <= 0:
+                self._log_script("[双层挂机] 采集画面尚未就绪，识别框已跳过")
+                return False
+            self._apply_camera_region(x, y, w, h, sync_spins=True)
+            self._save_capture_config()
+        else:
+            return False
+
+        # 子区域按新外层区域夹取；不调用 _apply_default_zones（会覆盖导入的 me）
+        zones = raw.get("zones")
+        if isinstance(zones, dict):
+            for name, rect in zones.items():
+                if not isinstance(rect, (list, tuple)) or len(rect) < 4:
+                    continue
+                zvals = [self._dual_num(v) for v in rect[:4]]
+                if None in zvals:
+                    continue
+                if int(round(zvals[2])) <= 2 or int(round(zvals[3])) <= 2:
+                    continue
+                self._apply_zone(
+                    str(name),
+                    (int(round(zvals[0])), int(round(zvals[1])),
+                     int(round(zvals[2])), int(round(zvals[3]))),
+                    save=False, publish=False)
+        self.display.set_sub_region_enabled(True)
+        self._persist_regions()
+        self._publish_region_state("导入配置")
+        return True
+
+    def _on_display_rope_changed(self, rope) -> None:
+        """display 组件画完一根绳子后的回调：按 display 里已有的全部绳子保存。"""
+        ropes = self.display.rope_lines() if hasattr(self, "display") else []
+        zone = self.zones.get("me")
+        if not ropes:
+            self.key_config["rope_lines"] = []
+            self.key_config["rope_line"] = None
+        elif zone is None:
+            self._log_script("[双层挂机] 先画好小地图区域，再画绳子")
+            return
+        else:
+            zw, zh = int(zone[2]), int(zone[3])
+            out = []
+            for (x1, y1), (x2, y2) in ropes:
+                out.append({
+                    "p1": [float(x1), float(y1)],
+                    "p2": [float(x2), float(y2)],
+                    "zone_w": zw, "zone_h": zh,
+                })
+            self.key_config["rope_lines"] = out
+            self.key_config["rope_line"] = dict(out[0])   # 兼容旧版
         self._save_key_config_now()
+        self._publish_minimap()
+        self._refresh_dual_info_label()
+        self._log_script(f"[双层挂机] 绳子已更新：共 {len(ropes)} 根")
+
+    def _on_display_safe_zones_changed(self, zones) -> None:
+        """display 组件画好安全区后的回调。"""
+        if not zones:
+            self.key_config["safe_zones"] = None
+        else:
+            zone = self.zones.get("me")
+            if zone is None:
+                self._log_script("[双层挂机] 先画好小地图区域，再画安全区")
+                return
+            zw, zh = int(zone[2]), int(zone[3])
+            self.key_config["safe_zones"] = [
+                {"x": float(z[0]), "y": float(z[1]),
+                 "w": float(z[2]), "h": float(z[3]),
+                 "zone_w": zw, "zone_h": zh}
+                for z in zones
+            ]
+        self._save_key_config_now()
+        self._publish_minimap()
+        self._refresh_dual_info_label()
+        self._log_script(f"[双层挂机] 安全区已设置：{zones}")
+
+    def _sync_combat_fence_overlay(self, detect_zone=None) -> None:
+        zone = tuple(int(v) for v in detect_zone) if detect_zone else self._active_minimap_image_rect()
+        raw = self.key_config.get("combat_fence")
+        if not hasattr(self, "display"):
+            return
+        if not zone or not isinstance(raw, dict):
+            self.display.set_combat_fence(None, bounds=zone)
+            return
+        try:
+            lx, ly, zw, zh = zone
+            old_w, old_h = int(raw.get("zone_w") or 0), int(raw.get("zone_h") or 0)
+            sx = float(zw) / old_w if old_w > 0 else 1.0
+            sy = float(zh) / old_h if old_h > 0 else 1.0
+            rect = (lx + float(raw.get("x", 0.0)) * sx,
+                    ly + float(raw.get("y", 0.0)) * sy,
+                    float(raw.get("w", 0.0)) * sx,
+                    float(raw.get("h", 0.0)) * sy)
+            self.display.set_combat_fence(rect, bounds=zone)
+        except (TypeError, ValueError):
+            self.display.set_combat_fence(None, bounds=zone)
+
+    def _sync_combat_fence_world_overlay(self, world_meta, auto, scroll_off,
+                                         world_rect) -> None:
+        """世界锚点反向投影到当前小地图视口，卷轴时预览随之移动。"""
+        if not auto or not isinstance(world_rect, dict) or world_meta is None:
+            return
+        try:
+            import sys as _sys
+            _ex_dir = resource("examples")
+            if _ex_dir and _ex_dir not in _sys.path:
+                _sys.path.insert(0, _ex_dir)
+            import fullmap_scroll as _fs
+            meta = _fs.MinimapMeta.from_dict(world_meta)
+            if meta is None:
+                return
+            vw, vh = max(1, int(auto[2])), max(1, int(auto[3]))
+            cw, ch = meta.canvas_size
+            k = self._panel_to_canvas_scale(meta)
+            if k <= 0.0:
+                k = 0.5 * (float(cw) / vw + float(ch) / vh)
+            off = (float(scroll_off[0]) * k if scroll_off else 0.0,
+                   float(scroll_off[1]) * k if scroll_off else 0.0)
+            points = []
+            for wx, wy in ((float(world_rect["x"]), float(world_rect["y"])),
+                           (float(world_rect["x"]) + float(world_rect["w"]),
+                            float(world_rect["y"]) + float(world_rect["h"]))):
+                lx, ly = _fs.world_to_local(meta, wx, wy, (cw, ch), off)
+                points.append((float(auto[0]) + lx / k,
+                               float(auto[1]) + ly / k))
+            rect = (points[0][0], points[0][1],
+                    points[1][0] - points[0][0],
+                    points[1][1] - points[0][1])
+            self.display.set_combat_fence(rect, bounds=auto)
+        except (ImportError, KeyError, TypeError, ValueError, IndexError):
+            return
+
+    def _collect_key_config(self) -> dict:
+        slots = []
+        for index, (enable, key_edit, hold, interval) in enumerate(
+                zip(self.timed_enabled, self.timed_key_edit, self.timed_hold,
+                    self.timed_interval)):
+            base = self.key_config["timed_keys"][index]
+            slots.append({
+                "enabled": bool(enable.isChecked()),
+                "key": (key_edit.text().strip().lower() or str(base["key"])),
+                "hold": float(hold.value()),
+                "interval": float(interval.value()),
+            })
+        return {
+            "attack_key": (self.attack_key_edit.text().strip().lower() or "z"),
+            "realme_id": (self.realme_name_edit.text().strip()
+                          or str(self.key_config.get("realme_id") or "Sakalili")),
+            "realme_facing_l": str(self.realme_facing_combos["l"].currentData()),
+            "realme_facing_m": str(self.realme_facing_combos["m"].currentData()),
+            "realme_facing_r": str(self.realme_facing_combos["r"].currentData()),
+            "realme_hat_enabled": bool(self.realme_hat_check.isChecked()),
+            "realme_hat_hsv": list(self._hat_hsv),
+            "realme_star_enabled": bool(self.realme_star_check.isChecked()),
+            "group_attack_enabled": (bool(self.group_attack_check.isChecked())
+                                     if hasattr(self, "group_attack_check")
+                                     else bool(self.key_config.get("group_attack_enabled", False))),
+            "group_attack_key": (
+                self.group_attack_key_edit.text().strip().lower() or "x"),
+            "group_attack_range": (int(self.group_range_spin.value())
+                                   if hasattr(self, "group_range_spin")
+                                   else int(self.key_config.get("group_attack_range", 250))),
+            "group_enemy_enabled": (bool(self.group_enemy_check.isChecked())
+                                    if hasattr(self, "group_enemy_check")
+                                    else bool(self.key_config.get("group_enemy_enabled", False))),
+            "jump_key": (self.jump_key_edit.text().strip().lower() or "c"),
+            "teleport_key": (self.teleport_key_edit.text().strip().lower() or "g"),
+            "loot_enabled": (
+                bool(self.loot_enabled_check.isChecked())
+                if hasattr(self, "loot_enabled_check")
+                else bool(self.key_config.get("loot_enabled", False))),
+            "loot_key": (
+                (self.loot_key_edit.text().strip().lower() or "z")
+                if hasattr(self, "loot_key_edit")
+                else str(self.key_config.get("loot_key") or "z")),
+            "potion_enabled": (
+                bool(self.potion_enabled_check.isChecked())
+                if hasattr(self, "potion_enabled_check")
+                else bool(self.key_config.get("potion_enabled", False))),
+            "heal_key": (self.heal_key_edit.text().strip().lower() or "1")
+                        if hasattr(self, "heal_key_edit")
+                        else str(self.key_config.get("heal_key") or "1"),
+            "mana_key": (self.mana_key_edit.text().strip().lower() or "2")
+                        if hasattr(self, "mana_key_edit")
+                        else str(self.key_config.get("mana_key") or "2"),
+            "hp_potion_pct": (
+                int(self.hp_potion_spin.value())
+                if hasattr(self, "hp_potion_spin")
+                else int(self.key_config.get("hp_potion_pct", 0))),
+            "mp_potion_pct": (
+                int(self.mp_potion_spin.value())
+                if hasattr(self, "mp_potion_spin")
+                else int(self.key_config.get("mp_potion_pct", 0))),
+            "input_backend": str(self.backend_combo.currentData() or "serial"),
+            "reconnect_enabled": (bool(self.reconnect_check.isChecked())
+                                  if hasattr(self, "reconnect_check")
+                                  else bool(self.key_config.get("reconnect_enabled", False))),
+            "reconnect_login_mode": (str(self.reconnect_mode_combo.currentData() or "auto")
+                                     if hasattr(self, "reconnect_mode_combo")
+                                     else str(self.key_config.get("reconnect_login_mode", "auto"))),
+            "reconnect_account": (self.reconnect_account_edit.text().strip()
+                                  if hasattr(self, "reconnect_account_edit")
+                                  else str(self.key_config.get("reconnect_account", ""))),
+            "reconnect_password_dpapi": self._reconnect_password_token(),
+            "reconnect_template_dir": str(
+                self.key_config.get("reconnect_template_dir") or ""),
+            "reconnect_match_threshold": float(
+                self.key_config.get("reconnect_match_threshold", 0.78)),
+            "serial_port": self._serial_port_value(),
+            "manual_forward_window_hwnd": int(
+                getattr(self, "forward_hwnd", 0) or 0),
+            "manual_forward_window_title": str(
+                getattr(self, "forward_title", "") or ""),
+            "bridge_host": (self.ugp1_host_edit.text().strip()
+                            if hasattr(self, "ugp1_host_edit")
+                            else str(self.key_config.get("bridge_host")
+                                     or BRIDGE_DEFAULT_HOST)),
+            "bridge_port": (int(self.ugp1_port_spin.value())
+                            if hasattr(self, "ugp1_port_spin")
+                            else int(self.key_config.get("bridge_port")
+                                     or BRIDGE_DEFAULT_PORT)),
+            # 旧 UGP1 命名管道已由脚本桥接替代，密钥原样保留、不随保存清空
+            "ugp1_token_hex": str(self.key_config.get("ugp1_token_hex") or ""),
+            "ugp1_mouse_gain": (float(self.ugp1_gain_spin.value())
+                                if hasattr(self, "ugp1_gain_spin")
+                                else float(self.key_config.get("ugp1_mouse_gain", 1.0))),
+            "ugp1_mouse_output_enabled": (
+                bool(self.ugp1_mouse_output_check.isChecked())
+                if hasattr(self, "ugp1_mouse_output_check")
+                else bool(self.key_config.get("ugp1_mouse_output_enabled", False))),
+            # 无界面控件：沿用已加载/外部编辑的值，避免界面保存时被默认值覆盖
+            "ugp1_prewarm_click": list(self.key_config.get("ugp1_prewarm_click")
+                                       or [740, 100]),
+            "grind_mode": str(self.mode_combo.currentData() or "platform_patrol"),
+            "detect_fps": int(self.key_config.get("detect_fps", 12) or 12),
+            "tolerance_px": int(self.tolerance_spin.value()),
+            "patrol_range_w_px": int(self.patrol_range_w_spin.value()),
+            "patrol_range_h_px": int(self.patrol_range_h_spin.value()),
+            "patrol_teleport_enabled": bool(
+                self.patrol_teleport_enable_check.isChecked()),
+            "patrol_teleport_dist_px": int(self.patrol_teleport_dist_spin.value()),
+            "patrol_teleport_order": str(
+                self.patrol_teleport_order_combo.currentData()
+                or "dir_then_key"),
+            "platform_center": dict(self.platform_center or {}),
+            "rest_enabled": (bool(self.rest_enabled_check.isChecked())
+                             if hasattr(self, "rest_enabled_check")
+                             else bool(self.key_config.get("rest_enabled", False))),
+            "rest_point": dict(self.rest_point or {}),
+            "rest_grind_s": (int(self.rest_grind_spin.value())
+                             if hasattr(self, "rest_grind_spin")
+                             else int(self.key_config.get("rest_grind_s", 300))),
+            "rest_rest_s": (int(self.rest_rest_spin.value())
+                            if hasattr(self, "rest_rest_spin")
+                            else int(self.key_config.get("rest_rest_s", 60))),
+            "rest_radius_px": (
+                float(self.rest_radius_spin.value())
+                if hasattr(self, "rest_radius_spin")
+                else float(self.key_config.get("rest_radius_px", 6.0))),
+            "rest_jump_start_px": (
+                float(self.rest_jump_spin.value())
+                if hasattr(self, "rest_jump_spin")
+                else float(self.key_config.get("rest_jump_start_px", 40.0))),
+            # 三个输入框已从界面移除：沿用当前配置值（文件中已有值继续生效）
+            "realme_class": (str(self.realme_class).strip() or "realme"),
+            "monster_prefix": (str(self.monster_prefix).strip().rstrip("*").strip()
+                               or "monster"),
+            "jz_prefix": (str(self.jz_prefix).strip().rstrip("*").strip() or "jz"),
+            "attack_range": {side: int(box.value())
+                             for side, box in self.range_spins.items()},
+            "timed_keys": slots,
+            # 双层挂机配置：_collect_key_config 不含这两个字段，
+            # 如果界面控件改动（mode、按键等）触发保存，会覆盖掉绳子/安全区。
+            # 这里从 self.key_config 里回填，确保任何保存都不丢。
+            "rope_line": dict(self.key_config.get("rope_line") or {}),
+            "rope_lines": list(self.key_config.get("rope_lines") or []),
+            # 全图巡路：主界面搜索框选定的地图 id，透传保证任何保存都不丢
+            "fullmap_map_id": str(self.key_config.get("fullmap_map_id") or ""),
+            "fullmap_map_json": str(self.key_config.get("fullmap_map_json") or ""),
+            "fullmap_platform_whitelist": self._platform_whitelist_map(),
+            "fullmap_ladder_whitelist": self._ladder_whitelist_map(),
+            "fullmap_platform_blacklist": self._blacklist_map(),
+            "vital_mode": str(self.key_config.get("vital_mode") or "color"),
+            "fullmap_enable_jump_grab": (
+                bool(self.fullmap_jump_grab_check.isChecked())
+                if hasattr(self, "fullmap_jump_grab_check")
+                else bool(self.key_config.get("fullmap_enable_jump_grab", True))),
+            "fullmap_enable_rope_jump": (
+                bool(self.fullmap_rope_jump_check.isChecked())
+                if hasattr(self, "fullmap_rope_jump_check")
+                else bool(self.key_config.get("fullmap_enable_rope_jump", True))),
+            "fullmap_enable_long_drop": (
+                bool(self.fullmap_long_drop_check.isChecked())
+                if hasattr(self, "fullmap_long_drop_check")
+                else bool(self.key_config.get("fullmap_enable_long_drop", True))),
+            "hud_mask_enabled": bool(self.key_config.get("hud_mask_enabled", True)),
+            "hud_mask_bottom_px": int(self.key_config.get("hud_mask_bottom_px", 0) or 0),
+            "teleport_points": list(self.key_config.get("teleport_points") or []),
+            "drop_points": list(self.key_config.get("drop_points") or []),
+            "safe_zones": list(self.key_config.get("safe_zones") or []),
+            "combat_fence": dict(self.key_config.get("combat_fence") or {}) or None,
+            # 拟人化参数：界面暂无控件，按字段透传已加载/外部编辑的值，
+            # 避免界面上改个按键就把这些参数重置成默认值。
+            **{name: self.key_config.get(name, DEFAULT_KEY_CONFIG[name])
+               for name in HUMAN_CFG_FIELDS},
+            # 全图巡路驻留点拟人化（A+B）：同样透传，避免界面保存把外部改值重置
+            **{name: self.key_config.get(name, DEFAULT_KEY_CONFIG[name])
+               for name in FULLMAP_DWELL_CFG_FIELDS},
+        }
+
+    def _on_export_key_attack_config(self) -> None:
+        """把「按键」标签页当前配置导出为 JSON 文件（不含其它标签页参数）。"""
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出按键与攻击配置",
+            os.path.join(app_dir(), "key_attack_config.json"),
+            "JSON 配置 (*.json)")
+        if not path:
+            return
+        if not path.lower().endswith(".json"):
+            path += ".json"
+        current = self._collect_key_config()
+        payload = {name: current.get(name) for name in self.KEY_ATTACK_CFG_FIELDS}
+        # 血条/蓝条区域按当前画面比例一并导出，换机/改分辨率导入时按比例还原
+        vital_zones = self._vital_zone_ratios()
+        payload["hp_bar_zone_ratio"] = vital_zones.get("hp_bar")
+        payload["mp_bar_zone_ratio"] = vital_zones.get("mp_bar")
+        try:
+            self._atomic_write_json(path, payload, indent=2)
+        except (OSError, TypeError, ValueError) as exc:
+            self._log_script(f"[按键] 导出失败：{exc}")
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return
+        rng = payload.get("attack_range") or {}
+        slots = payload.get("timed_keys") or []
+        self._log_script(
+            f"[按键] 已导出按键标签页配置 → {path}（攻击键="
+            f"{str(payload.get('attack_key') or '').upper()}，"
+            f"模式={payload.get('grind_mode')}，"
+            f"攻击范围 上{rng.get('up', 0)}/下{rng.get('down', 0)}/"
+            f"前方{rng.get('forward', 0)}px，"
+            f"定时槽位 {len(slots)} 个，"
+            f"吃药 血<{payload.get('hp_potion_pct', 0)}%/{str(payload.get('heal_key') or '').upper()}"
+            f" 蓝<{payload.get('mp_potion_pct', 0)}%/{str(payload.get('mana_key') or '').upper()})")
+
+    def _on_import_key_attack_config(self) -> None:
+        """从 JSON 文件导入「按键」标签页配置：只合并按键页字段 → 落盘 → 回填界面。"""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入按键与攻击配置", app_dir(), "JSON 配置 (*.json)")
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError) as exc:
+            self._log_script(f"[按键] 导入失败：{exc}")
+            QMessageBox.warning(self, "导入失败", f"无法读取 JSON：{exc}")
+            return
+        if not isinstance(raw, dict):
+            self._log_script("[按键] 导入失败：JSON 顶层不是对象")
+            QMessageBox.warning(self, "导入失败", "JSON 顶层必须是对象")
+            return
+        incoming = {name: raw[name] for name in self.KEY_ATTACK_CFG_FIELDS
+                    if name in raw}
+        zone_in = {name: raw[name + "_zone_ratio"]
+                   for name in ("hp_bar", "mp_bar")
+                   if (name + "_zone_ratio") in raw}
+        if not incoming:
+            self._log_script("[按键] 导入失败：文件里没有按键标签页配置字段")
+            QMessageBox.warning(
+                self, "导入失败",
+                "文件里没有按键标签页的配置字段（攻击键、挂机模式等）")
+            return
+        # 放大窗口开着时先关掉，避免旧画布继续回写覆盖导入结果
+        if self._zoom_dialog is not None:
+            try:
+                self._zoom_dialog._timer.stop()
+                self._zoom_dialog.close()
+                self._zoom_dialog.setParent(None)
+                self._zoom_dialog.deleteLater()
+            except Exception:
+                pass
+            self._zoom_dialog = None
+        current = self._collect_key_config()
+        merged = dict(current)
+        for name, value in incoming.items():
+            if (name in self.KEY_ATTACK_DICT_FIELDS
+                    and isinstance(value, dict)
+                    and isinstance(merged.get(name), dict)):
+                merged[name] = {**merged[name], **value}
+            else:
+                merged[name] = value
+        try:
+            save_key_config(merged)
+        except OSError as exc:
+            self._log_script(f"[按键] 导入失败：{exc}")
+            QMessageBox.warning(self, "导入失败", f"写入配置失败：{exc}")
+            return
+        data = load_key_config()
+        self.key_config = data
+        self._apply_key_attack_config_to_ui(data)
+        # 统一走一次保存：刷新标记 / 叠加层 / 小地图发布，并二次确认落盘
+        self._save_key_config_now()
+        self._apply_vital_zones_from_import(zone_in)
         self._refresh_realme_name_status()
-        QMessageBox.information(self, "学习名字", "模板已保存：\n%s" % path)
+        self._refresh_realme_hat_status()
+        rng = data.get("attack_range") or {}
+        self._log_script(
+            f"[按键] 已导入按键标签页配置 ← {path}（攻击键="
+            f"{str(data.get('attack_key') or '').upper()}，"
+            f"模式={data.get('grind_mode')}，"
+            f"攻击范围 上{rng.get('up', 0)}/下{rng.get('down', 0)}/"
+            f"前方{rng.get('forward', 0)}px，"
+            f"吃药 血<{data.get('hp_potion_pct', 0)}%/"
+            f"{str(data.get('heal_key') or '').upper()}"
+            f" 蓝<{data.get('mp_potion_pct', 0)}%/"
+            f"{str(data.get('mana_key') or '').upper()}；"
+            f"运行中的脚本需重启后生效）")
 
-    def _realme_hat_tpl_path(self) -> str:
-        safe = "".join(
-            ch if (ch.isalnum() or ch in "-_") else "_"
-            for ch in str(self.realme_name_edit.text().strip() or "realme"))
-        return os.path.join(app_dir(), "realme_hat_%s.png" % safe)
-
-    def _refresh_realme_hat_status(self) -> None:
-        if not hasattr(self, "realme_hat_status"):
-            return
-        items = []
-        path = self._realme_hat_tpl_path()
-        items.append("模板已截取" if os.path.exists(path) else "模板未设置")
-        items.append("HSV=%s" % (self._hat_hsv,) if self._hat_hsv else "颜色未设置")
-        self.realme_hat_status.setText("；".join(items))
-
-    def _grab_hat_sub(self):
-        """抓取以角色头部为中心的局部画面，用于帽子模板/取色。"""
-        return self._grab_realme_crop("hat", "帽子辅助")
-
-    def _open_hat_dialog(self, mode: str):
-        sub = self._grab_hat_sub()
-        if sub is None:
-            return None
-        rgb = cv2.cvtColor(sub, cv2.COLOR_BGR2RGB)
-        dlg = _HatCaptureDialog(frame_to_qimage(rgb), sub, mode, self)
-        if dlg.exec() != QDialog.Accepted:
-            return None
-        return dlg.result()
-
-    def _on_hat_template(self) -> None:
-        crop = self._open_hat_dialog("template")
-        if crop is None:
-            return
-        path = self._realme_hat_tpl_path()
+    def _apply_key_attack_config_to_ui(self, data: dict) -> None:
+        """把导入的配置回填到界面控件（屏蔽信号，避免逐项触发保存）。"""
+        widgets = [self.attack_key_edit, self.realme_name_edit,
+                   self.realme_hat_check, self.hat_color_combo,
+                   self.realme_star_check,
+                   self.group_attack_check, self.group_attack_key_edit,
+                   self.group_range_spin, self.group_enemy_check,
+                   self.jump_key_edit, self.teleport_key_edit,
+                   self.loot_enabled_check, self.loot_key_edit,
+                   self.potion_enabled_check,
+                   self.heal_key_edit, self.mana_key_edit,
+                   self.hp_potion_spin, self.mp_potion_spin,
+                   self.backend_combo, self.serial_port_combo,
+                   self.mode_combo, self.tolerance_spin,
+                   self.patrol_range_w_spin, self.patrol_range_h_spin,
+                   self.patrol_teleport_enable_check,
+                   self.patrol_teleport_dist_spin,
+                   self.patrol_teleport_order_combo,
+                   self.rest_enabled_check, self.rest_grind_spin,
+                   self.rest_rest_spin, self.rest_radius_spin,
+                   self.rest_jump_spin]
+        widgets += list(self.realme_facing_combos.values())
+        widgets += list(self.range_spins.values())
+        widgets += self.timed_enabled + self.timed_key_edit
+        widgets += self.timed_hold + self.timed_interval
+        for widget in widgets:
+            widget.blockSignals(True)
         try:
-            ok, buf = cv2.imencode(".png", crop)
-            buf.tofile(path)
-        except OSError as exc:
-            QMessageBox.warning(self, "帽子辅助", "保存模板失败：%s" % exc)
-            return
-        self._refresh_realme_hat_status()
-        QMessageBox.information(self, "帽子辅助", "帽子模板已保存：\n%s" % path)
+            self.attack_key_edit.setText(str(data.get("attack_key") or "z"))
+            self.realme_name_edit.setText(str(data.get("realme_id") or ""))
+            for suffix in ("l", "m", "r"):
+                combo = self.realme_facing_combos[suffix]
+                idx = combo.findData(
+                    str(data.get("realme_facing_" + suffix) or "none"))
+                combo.setCurrentIndex(max(0, idx))
+            self.realme_hat_check.setChecked(
+                bool(data.get("realme_hat_enabled", True)))
+            self._hat_hsv = list(data.get("realme_hat_hsv") or [])
+            color_index = 0
+            if self._hat_hsv:
+                color_index = self.hat_color_combo.count() - 1
+                for i in range(1, self.hat_color_combo.count() - 1):
+                    if list(self.hat_color_combo.itemData(i)) == self._hat_hsv:
+                        color_index = i
+                        break
+            self.hat_color_combo.setCurrentIndex(color_index)
+            self.realme_star_check.setChecked(
+                bool(data.get("realme_star_enabled", True)))
+            self.group_attack_check.setChecked(
+                bool(data.get("group_attack_enabled", False)))
+            self.group_attack_key_edit.setText(
+                str(data.get("group_attack_key") or "x"))
+            self.group_range_spin.setValue(
+                int(data.get("group_attack_range", 250)))
+            self.jump_key_edit.setText(str(data.get("jump_key") or "c"))
+            self.teleport_key_edit.setText(str(data.get("teleport_key") or "g"))
+            self.loot_enabled_check.setChecked(
+                bool(data.get("loot_enabled", False)))
+            self.loot_key_edit.setText(str(data.get("loot_key") or "z"))
+            for _attr, _cfg_key in (
+                ("fullmap_jump_grab_check", "fullmap_enable_jump_grab"),
+                ("fullmap_rope_jump_check", "fullmap_enable_rope_jump"),
+                ("fullmap_long_drop_check", "fullmap_enable_long_drop"),
+            ):
+                _chk = getattr(self, _attr, None)
+                if _chk is not None:
+                    _chk.blockSignals(True)
+                    _chk.setChecked(bool(data.get(_cfg_key, True)))
+                    _chk.blockSignals(False)
+            self.potion_enabled_check.setChecked(
+                bool(data.get("potion_enabled", False)))
+            self.heal_key_edit.setText(str(data.get("heal_key") or "1"))
+            self.mana_key_edit.setText(str(data.get("mana_key") or "2"))
+            self.hp_potion_spin.setValue(int(data.get("hp_potion_pct", 0)))
+            self.mp_potion_spin.setValue(int(data.get("mp_potion_pct", 0)))
+            self.backend_combo.setCurrentIndex(max(0, self.backend_combo.findData(
+                str(data.get("input_backend") or "serial"))))
+            port = str(data.get("serial_port") or "")
+            port_idx = self.serial_port_combo.findData(port) if port else -1
+            if port_idx >= 0:
+                self.serial_port_combo.setCurrentIndex(port_idx)
+            elif port:
+                self.serial_port_combo.setEditText(port)
+            self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(
+                str(data.get("grind_mode") or "platform_patrol"))))
+            self.tolerance_spin.setValue(int(data.get("tolerance_px", 12)))
+            self.patrol_range_w_spin.setValue(
+                int(data.get("patrol_range_w_px", 600)))
+            self.patrol_range_h_spin.setValue(
+                int(data.get("patrol_range_h_px", 600)))
+            self.patrol_teleport_enable_check.setChecked(
+                bool(data.get("patrol_teleport_enabled", True)))
+            self.patrol_teleport_dist_spin.setValue(
+                int(data.get("patrol_teleport_dist_px", 200)))
+            self.patrol_teleport_order_combo.setCurrentIndex(max(
+                0, self.patrol_teleport_order_combo.findData(
+                    str(data.get("patrol_teleport_order") or "dir_then_key"))))
+            self.platform_center = dict(data.get("platform_center") or {})
+            self.rest_point = dict(data.get("rest_point") or {})
+            self.rest_enabled_check.setChecked(
+                bool(data.get("rest_enabled", False)))
+            self.group_enemy_check.setChecked(
+                bool(data.get("group_enemy_enabled", False)))
+            self.rest_grind_spin.setValue(int(data.get("rest_grind_s", 300)))
+            self.rest_rest_spin.setValue(int(data.get("rest_rest_s", 60)))
+            self.rest_radius_spin.setValue(float(data.get("rest_radius_px", 6.0)))
+            self.rest_jump_spin.setValue(
+                float(data.get("rest_jump_start_px", 40.0)))
+            rng = data.get("attack_range") or {}
+            for side, box in self.range_spins.items():
+                box.setValue(int(rng.get(side, box.value())))
+            slots = data.get("timed_keys") or []
+            for i in range(min(len(slots), len(self.timed_enabled))):
+                slot = slots[i] if isinstance(slots[i], dict) else {}
+                self.timed_enabled[i].setChecked(bool(slot.get("enabled")))
+                self.timed_key_edit[i].setText(str(slot.get("key") or ""))
+                self.timed_hold[i].setValue(float(slot.get("hold", 0.02)))
+                self.timed_interval[i].setValue(
+                    float(slot.get("interval", 1.0)))
+        finally:
+            for widget in widgets:
+                widget.blockSignals(False)
+        self._sync_patrol_teleport_enabled()
+        self._refresh_rest_marker()
+        self._refresh_dual_info_label()
+        self._sync_potion_enabled_state(log=False)
 
-    def _on_hat_pick_color(self) -> None:
-        hsv = self._open_hat_dialog("color")
-        if hsv is None:
-            return
-        self._hat_hsv = list(hsv)
-        self.hat_color_combo.blockSignals(True)
-        self.hat_color_combo.setCurrentIndex(self.hat_color_combo.count() - 1)
-        self.hat_color_combo.blockSignals(False)
-        self._save_key_config_now()
-        self._refresh_realme_hat_status()
+    def _grab_realme_crop(self, anchor: str, title: str):
+        """截取以主角色为中心的 560×400 局部画面（BGR），供名字模板/帽子弹窗。
 
-    def _on_hat_color_preset(self, index: int) -> None:
-        data = self.hat_color_combo.itemData(index)
-        if data is None:
-            return
-        self._hat_hsv = list(data or [])
-        self._save_key_config_now()
-        self._refresh_realme_hat_status()
+        帧和检测框同源：优先用主窗口当前预览帧 self.frame（RGB）和帧内坐标的
+        主角色框；检测结果过期/缺失时先自动补一次识别，仍无则退回画面中心并提示。
+        """
+        frame = self.frame
+        bgr = None
+        if frame is not None and getattr(frame, "size", 0):
+            bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+        else:
+            # 没有预览帧时兜底读 LKVM 共享内存（保持旧行为）
+            got = None
+            try:
+                reader = LkvmShmReader("LocalKVM_Frame_v1")
+                reader.probe()
+                got = reader.read_bgr(wait_new=False, timeout=0.8)
+                reader.close()
+            except Exception:
+                got = None
+            if got:
+                bgr = got[3]
+        if bgr is None or getattr(bgr, "size", 0) == 0:
+            QMessageBox.warning(
+                self, title, "没有可用画面：请先开始实时预览/识别再试。")
+            return None
+        H, W = bgr.shape[:2]
+        cx, cy = W / 2.0, H / 2.0
+        box = self._fresh_realme_anchor()
+        anchored = False
+        if box is not None:
+            bx1, by1, bx2, by2 = box
+            bcx, bcy = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
+            # 框必须落在当前帧范围内，否则视为过期（分辨率/识别区变化等）
+            if 0.0 <= bcx < W and 0.0 <= bcy < H and bx2 > 0.0 and by2 > 0.0:
+                cx = bcx
+                if anchor == "name":
+                    cy = bcy + 0.3 * (by2 - by1)
+                else:
+                    cy = by1 + 0.22 * (by2 - by1)
+                cy = max(0.0, min(float(H), cy))
+                anchored = True
+        if not anchored:
+            msg = ("未取到新鲜的主角色检测框（检测结果过期或当前帧无 realme），"
+                   "已按画面中心裁剪；可先点「识别当前画面」再试")
+            self.statusBar().showMessage(msg)
+            self._log_script("[模板] " + msg)
+        cw = min(W, 560)
+        ch = min(H, 400)
+        x0 = int(max(0, min(W - cw, cx - cw / 2.0)))
+        y0 = int(max(0, min(H - ch, cy - ch / 2.0)))
+        sub = np.ascontiguousarray(bgr[y0:y0 + ch, x0:x0 + cw])
+        if sub.size == 0:
+            QMessageBox.warning(self, title, "截取画面失败。")
+            return None
+        return sub
 
     def _save_key_config_now(self, *_args) -> None:
         """界面任何按键 / 范围改动即时落盘，脚本启动时读取同一份文件。"""
@@ -187,199 +1096,6 @@ class MainWindowPart2Mixin:
         # 帧是 RGB，EasyOCR 按 BGR 处理：cv2 翻转并产出新数组，不拖住整帧内存
         return cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_RGB2BGR)
 
-    def _potion_enabled(self) -> bool:
-        """自动吃药总开关：界面勾选框优先，缺控件时读配置文件值。"""
-        chk = getattr(self, "potion_enabled_check", None)
-        if chk is not None:
-            return bool(chk.isChecked())
-        return bool(self.key_config.get("potion_enabled", False))
-
-    def _on_potion_enabled_toggled(self, checked: bool = False) -> None:
-        self._save_key_config_now()
-        self._sync_potion_enabled_state(log=True)
-
-    def _sync_potion_enabled_state(self, log: bool = False) -> None:
-        """总开关切换/导入后：清空旧 OCR 值并重写状态文件，立即刷新界面。"""
-        enabled = self._potion_enabled()
-        self._vital_result = {"hp": None, "mp": None, "ts": 0.0}
-        self._vital_ocr_at = 0.0
-        self._publish_vital_state()
-        self._refresh_vital_label()
-        if log:
-            self._log_script(
-                "[吃药] 自动吃药已启用：OCR 实时识别血条/蓝条，低于比例时脚本按键"
-                if enabled else
-                "[吃药] 自动吃药已关闭：OCR 暂停，脚本不按药键")
-
-    def _maybe_vital_ocr(self, frame) -> None:
-        """按固定节拍提交血条/蓝条裁图给后台 OCR（只保留最新一帧，不排队）。"""
-        worker = getattr(self, "vital_worker", None)
-        if worker is None or frame is None:
-            return
-        # 总开关未勾选：完全不做 OCR
-        if not self._potion_enabled():
-            return
-        if self.zones.get("hp_bar") is None and self.zones.get("mp_bar") is None:
-            return
-        now = time.monotonic()
-        mode = str(self.key_config.get("vital_mode") or "color").strip().lower()
-        if mode not in ("color", "ocr"):
-            mode = "color"
-        min_interval = 0.08 if mode == "color" else 0.30
-        if now - float(getattr(self, "_vital_ocr_at", 0.0)) < min_interval:
-            return
-        self._vital_ocr_at = now
-        self._vital_seq = int(getattr(self, "_vital_seq", 0)) + 1
-        worker.submit({
-            "seq": self._vital_seq,
-            "mode": mode,
-            "color_order": "BGR",
-            "hp_crop": self._vital_zone_crop(frame, "hp_bar"),
-            "mp_crop": self._vital_zone_crop(frame, "mp_bar"),
-        })
-
-    def _setup_vital_thread(self) -> None:
-        self.vital_thread = QThread(self)
-        self.vital_worker = VitalWorker()
-        self.vital_worker.moveToThread(self.vital_thread)
-        self.vital_thread.started.connect(self.vital_worker.run)
-        self.vital_worker.updated.connect(self._on_vital_ocr_updated)
-        self.vital_worker.warning.connect(self._log_script)
-        self.vital_thread.start()
-        # 启动即发布一次（enabled/区域状态），避免脚本读到上一次运行残留的旧状态
-        self._publish_vital_state()
-
-    def _on_vital_ocr_updated(self, result) -> None:
-        if not isinstance(result, dict):
-            return
-        if not self._potion_enabled():
-            return
-        prev = (self._vital_result
-                if isinstance(getattr(self, "_vital_result", None), dict) else {})
-        hp = result.get("hp") if self.zones.get("hp_bar") is not None else None
-        mp = result.get("mp") if self.zones.get("mp_bar") is not None else None
-        self._vital_result = {"hp": hp, "mp": mp,
-                              "ts": float(result.get("ts") or time.time())}
-        self._publish_vital_state()
-        self._refresh_vital_label()
-        self._log_vital_result_changes(prev, self._vital_result)
-
-    def _log_vital_result_changes(self, prev, cur) -> None:
-        now = time.monotonic()
-        stamps = getattr(self, "_vital_log_at", None)
-        if not isinstance(stamps, dict):
-            stamps = self._vital_log_at = {}
-        for key, title in (("hp", "血条"), ("mp", "蓝条区域")):
-            new = cur.get(key) if isinstance(cur.get(key), dict) else {}
-            old = prev.get(key) if isinstance(prev.get(key), dict) else {}
-            if new.get("ok"):
-                new_cur, new_max = new.get("cur"), new.get("max")
-                new_pct = float(new.get("pct") or 0.0)
-                if new_cur is not None and new_max is not None:
-                    if (old.get("ok") and old.get("cur") == new_cur
-                            and old.get("max") == new_max):
-                        continue
-                else:
-                    old_pct = float(old.get("pct") or 0.0) if old.get("ok") else -1.0
-                    if old.get("ok") and abs(new_pct - old_pct) < 2.0:
-                        continue
-                if now - float(stamps.get(key, 0.0)) < 2.0:
-                    continue
-                stamps[key] = now
-                if new_cur is not None and new_max is not None:
-                    self._log_script(
-                        f"[吃药] {title} OCR：{new_cur}/{new_max} → "
-                        f"{new_pct:.0f}%（原文「{new.get('text')}」）")
-                else:
-                    self._log_script(f"[吃药] {title} 色条：{new_pct:.0f}%")
-            elif new.get("text") and new.get("text") != old.get("text"):
-                if now - float(stamps.get(key + "_fail", 0.0)) < 5.0:
-                    continue
-                stamps[key + "_fail"] = now
-                self._log_script(
-                    f"[吃药] {title} OCR 未解析出「当前/最大」："
-                    f"原文「{new.get('text')}」")
-
-    def _publish_vital_state(self) -> None:
-        res = getattr(self, "_vital_result", None) or {}
-        enabled = self._potion_enabled()
-        payload = build_vital_state(
-            (res.get("hp")
-             if enabled and self.zones.get("hp_bar") is not None else None),
-            (res.get("mp")
-             if enabled and self.zones.get("mp_bar") is not None else None),
-            self.zones.get("hp_bar") is not None,
-            self.zones.get("mp_bar") is not None,
-            ts=float(res.get("ts") or 0.0) if enabled else 0.0,
-            enabled=enabled)
-        try:
-            write_vital_state(payload)
-        except OSError as exc:
-            if not getattr(self, "_vital_write_err_logged", False):
-                self._vital_write_err_logged = True
-                self._log_script(f"[吃药] OCR 状态写入失败：{exc}")
-
-    def _refresh_vital_label(self) -> None:
-        label = getattr(self, "vital_ocr_label", None)
-        if label is None:
-            return
-        if not self._potion_enabled():
-            label.setText("未启用（勾选「启用自动吃药」后开始实时识别）")
-            return
-        res = getattr(self, "_vital_result", None) or {}
-        parts = []
-        for key, zname, title in (("hp", "hp_bar", "血条"),
-                                  ("mp", "mp_bar", "蓝条区域")):
-            if self.zones.get(zname) is None:
-                parts.append(f"{title}：未设置区域")
-                continue
-            val = res.get(key) if isinstance(res.get(key), dict) else {}
-            if not val.get("ok"):
-                txt = str(val.get("text") or "").strip()
-                if txt:
-                    parts.append(f"{title}：OCR 未解析（原文「{txt}」）")
-                else:
-                    parts.append(f"{title}：等待识别…")
-                continue
-            pct = float(val.get("pct") or 0.0)
-            if val.get("cur") is not None and val.get("max") is not None:
-                parts.append(f"{title}：{val.get('cur')}/{val.get('max')}（{pct:.0f}%）")
-            else:
-                parts.append(f"{title}：{pct:.0f}%（色条）")
-        label.setText("｜".join(parts))
-
-    def _on_vital_zone_changed(self, name: str) -> None:
-        """血条/蓝条区域被拖框设置或清除：清空旧 OCR 值并立即发布状态。"""
-        if name not in ("hp_bar", "mp_bar"):
-            return
-        key = "hp" if name == "hp_bar" else "mp"
-        res = getattr(self, "_vital_result", None)
-        if not isinstance(res, dict):
-            res = self._vital_result = {"hp": None, "mp": None, "ts": 0.0}
-        res[key] = None
-        res["ts"] = time.time()
-        stamps = getattr(self, "_vital_log_at", None)
-        if isinstance(stamps, dict):
-            stamps.pop(key, None)
-            stamps.pop(key + "_fail", None)
-        self._publish_vital_state()
-        self._refresh_vital_label()
-        title = "血条" if name == "hp_bar" else "蓝条区域"
-        rect = self.zones.get(name)
-        if rect:
-            state_txt = ("OCR 自动识别中" if self._potion_enabled()
-                         else "自动吃药未启用")
-            self._log_script(
-                f"[吃药] {title}区域已设置：画面内 x={rect[0]}, y={rect[1]}, "
-                f"{rect[2]}×{rect[3]}；{state_txt}")
-        else:
-            self._log_script(f"[吃药] {title}区域已清除")
-
-    def _reset_vital_all(self) -> None:
-        self._vital_result = {"hp": None, "mp": None, "ts": 0.0}
-        self._publish_vital_state()
-        self._refresh_vital_label()
-
     def _apply_zone(self, name: str, rect, save: bool = True,
                     publish: bool = True, reason: str = "子区域已更新") -> None:
         if self.region is None or rect is None:
@@ -438,33 +1154,6 @@ class MainWindowPart2Mixin:
             self.display.set_draw_target("zone")
         else:
             self.display.set_draw_target(target)
-
-    def _on_draw_target_changed(self, index=None) -> None:
-        """用户切换「拖框目标」：左键拖框只作用于所选目标。"""
-        target = "zone"
-        if hasattr(self, "draw_target_combo"):
-            target = self.draw_target_combo.currentData() or "zone"
-        self._apply_draw_target_to_display(target)
-        text = DRAW_TARGET_LABELS.get(target, "小地图区域")
-        if hasattr(self, "draw_target_hint"):
-            self.draw_target_hint.setText(f"当前：{text}")
-        self.statusBar().showMessage(f"左键拖框目标：{text}（右键清除该项）")
-        self._log_script(f"[框选] 左键拖框目标切换为：{text}（右键清除该项）")
-
-    def _apply_draw_target(self, target: str, log: bool = False) -> None:
-        """按输入源设置默认拖框目标（不触发切换日志，除非 log=True）。"""
-        if hasattr(self, "draw_target_combo"):
-            idx = self.draw_target_combo.findData(target)
-            if idx >= 0:
-                self.draw_target_combo.blockSignals(True)
-                self.draw_target_combo.setCurrentIndex(idx)
-                self.draw_target_combo.blockSignals(False)
-        self._apply_draw_target_to_display(target)
-        text = DRAW_TARGET_LABELS.get(target, "小地图区域")
-        if hasattr(self, "draw_target_hint"):
-            self.draw_target_hint.setText(f"当前：{text}")
-        if log:
-            self._log_script(f"[框选] 输入源已切换 → 左键拖框目标默认改为：{text}")
 
     def _on_sub_region_changed(self, rect) -> None:
         """预览上拖框：仅当拖框目标=识别区域且是采集卡/LKVM 时改识别区域。"""
@@ -532,29 +1221,6 @@ class MainWindowPart2Mixin:
                 btn.setEnabled(False)
         self.zoom_label.setText("适应识别区")
 
-    def _on_preview_zoom_changed(self, zoom: float) -> None:
-        self.zoom_label.setText(f"{int(round(float(zoom) * 100))}%")
-
-    def _reset_preview_zoom(self) -> None:
-        self.display.set_zoom(1.0)
-        self._on_preview_zoom_changed(1.0)
-        self.preview_scroll.horizontalScrollBar().setValue(0)
-        self.preview_scroll.verticalScrollBar().setValue(0)
-
-    def _zoom_preview_to_region(self, x: int, y: int, w: int, h: int) -> None:
-        """采集卡框选后：放大到该区域正好铺满预览，并滚动到区域位置。"""
-        view = self.preview_scroll.viewport().size()
-        if w <= 0 or h <= 0 or view.width() <= 0 or view.height() <= 0:
-            return
-        z = min(view.width() / float(w), view.height() / float(h)) * 0.98
-        z = max(0.1, min(8.0, z))
-        self.display.set_zoom(z)
-        self._on_preview_zoom_changed(z)
-        self.preview_scroll.horizontalScrollBar().setValue(
-            int(x * z - (view.width() - w * z) / 2))
-        self.preview_scroll.verticalScrollBar().setValue(
-            int(y * z - (view.height() - h * z) / 2))
-
     def _fit_preview_all(self) -> None:
         """缩回整帧：刚好放进预览，并回到左上角。"""
         iw, ih = self.display._image_size()
@@ -566,19 +1232,6 @@ class MainWindowPart2Mixin:
         self._on_preview_zoom_changed(z)
         self.preview_scroll.horizontalScrollBar().setValue(0)
         self.preview_scroll.verticalScrollBar().setValue(0)
-
-    def _clear_zone(self, name: str) -> None:
-        self.zones[name] = None
-        self._zones_owner = self._zone_group()
-        self._zone_ratio[name] = None
-        self.display.clear_zone(name)
-        if name == "me":
-            self.display.set_minimap_me([])
-        if name in ("hp_bar", "mp_bar"):
-            self._on_vital_zone_changed(name)
-        self._refresh_zone_label()
-        self._publish_region_state(f"{name} 子区域已清除")
-        self._persist_regions()
 
     def _rescale_zones(self) -> None:
         """外层区域变化后，按已存比例重算子区域，保持相对位置不错位。"""
@@ -845,17 +1498,6 @@ class MainWindowPart2Mixin:
             self.btn_resize_window.setEnabled(
                 self.capture_source == "window" and self.window_capturer is not None)
 
-    def _set_window_size_fields(self, size) -> None:
-        """把尺寸填进「窗口内容」输入框；size 可为 (宽, 高) 或 (x, y, 宽, 高)。"""
-        if not hasattr(self, "window_width_spin"):
-            return
-        width, height = ((size[0], size[1]) if len(size) == 2
-                         else (size[2], size[3]))
-        self.window_width_spin.setValue(
-            max(int(self.window_width_spin.minimum()), int(width)))
-        self.window_height_spin.setValue(
-            max(int(self.window_height_spin.minimum()), int(height)))
-
     # ---------------------------- 巡图叠加层 --------------------------- #
     def _overlay_state_path(self) -> str:
         return os.path.join(app_dir(), "overlay_state.json")
@@ -969,41 +1611,6 @@ class MainWindowPart2Mixin:
         self._log_script(
             f"[巡图图层] 已恢复 {os.path.basename(path)}，位置 ({x}, {y})；"
             "可在预览里拖动调整")
-
-    def _window_hwnd_value(self) -> int:
-        text = self.window_hwnd_edit.text().strip().lower()
-        if not text:
-            return 0
-        try:
-            return int(text, 16) if text.startswith("0x") else int(text, 10)
-        except ValueError:
-            return 0
-
-    def _infer_device_value(self) -> str:
-        try:
-            return str(self.infer_device.currentData() or "auto")
-        except AttributeError:
-            return str(self.capture_config.get("infer_device") or "auto")
-
-    def _infer_device_label(self) -> str:
-        try:
-            return self.infer_device.currentText()
-        except AttributeError:
-            return str(self.capture_config.get("infer_device") or "auto")
-
-    def _on_infer_device_changed(self, _index: int = -1) -> None:
-        device = self._infer_device_value()
-        if hasattr(self, "detect_worker"):
-            self.detect_worker.set_device(device)
-        self._save_capture_config()
-        label = self.infer_device.currentText()
-        self._log_script(f"[模型] 推理设备={label}（下一帧识别生效）")
-        if (hasattr(self, "detect_worker")
-                and self.detect_worker._detector.loaded
-                and self.model_path):
-            self.model_status.setText(
-                f"模型：已加载 {os.path.basename(self.model_path)} · 设备 {label}")
-        self._refresh_status()
 
     def _save_capture_config(self) -> None:
         if getattr(self, "_restoring_session", False):
@@ -1186,15 +1793,6 @@ class MainWindowPart2Mixin:
             f"[采集卡] 已接入：{w}×{h} {info['fourcc']}@{info['fps']:.0f}fps"
             f"（index={info['index']}）；HDMI 无输入时画面会是均匀纯黑。")
 
-    def _fallback_to_screen(self) -> None:
-        """采集卡不可用：把下拉框与抓取源切回屏幕，避免卡在失败状态。"""
-        index = self.capture_mode_combo.findData("screen")
-        if index >= 0 and self.capture_mode_combo.currentIndex() != index:
-            self.capture_mode_combo.blockSignals(True)
-            self.capture_mode_combo.setCurrentIndex(index)
-            self.capture_mode_combo.blockSignals(False)
-        self._set_capture_source("screen")
-
     def _camera_frame_size(self) -> tuple[int, int]:
         if self.frame is None:
             return (0, 0)
@@ -1247,103 +1845,9 @@ class MainWindowPart2Mixin:
             self._sync_cam_region_spins(x, y, w, h)
         self._apply_preview_region_lock()
 
-    def _on_window_fields_changed(self) -> None:
-        self._capture_restore_failed = False
-        if self.capture_source != "window":
-            self._save_capture_config()
-            return
-        # 只改标题/句柄时重新定位，不触发「缩到默认尺寸」，避免误操作
-        self._reapply_window()
-
-    def _pick_window(self) -> None:
-        wins = list_windows()
-        if not wins:
-            QMessageBox.information(self, "选择窗口", "没有找到带标题的可见窗口。")
-            return
-        labels = [f"{w['title']}    (0x{w['hwnd']:X})" for w in wins]
-        label, ok = QInputDialog.getItem(
-            self, "选择窗口", "可见窗口（Z 序，最上层在前）：", labels, 0, False)
-        if not ok or not label:
-            return
-        try:
-            win = wins[labels.index(label)]
-        except ValueError:
-            return
-        self.window_title_edit.setText(win["title"])
-        self.window_hwnd_edit.setText(f"0x{win['hwnd']:X}")
-        self._apply_window_capture()
-
     def _apply_window_capture(self) -> None:
         """选中窗口 / 点「应用窗口抓取」：只定位并接入，不改窗口尺寸。"""
         self._apply_window()
-
-    def _reapply_window(self) -> None:
-        """字段改动后的重新定位：只换窗口，不改尺寸。"""
-        self._apply_window()
-
-    def _apply_window(self, silent: bool = False) -> bool:
-        """解析窗口 → 试抓一帧 → 以客户区接入识别链路（不改窗口尺寸）。
-
-        需要缩小/放大窗口时，由用户手动点「调整窗口大小」。
-        silent=True 用于启动时恢复上次窗口：失败只记日志、不弹窗、不写回配置。
-        """
-        title = self.window_title_edit.text().strip()
-        hwnd = self._window_hwnd_value()
-        if not title and not hwnd:
-            detail = "请先填写窗口标题或句柄，或点「选择窗口…」。"
-            self._log_script(f"[抓取源] 窗口抓取不可用：{detail}")
-            if not silent:
-                QMessageBox.information(self, "窗口抓取", detail)
-            return False
-        try:
-            cap = WindowCapturer(hwnd=hwnd, title=title or None)
-            cap.rect()          # 先确认窗口存在且未最小化
-        except WindowError as exc:
-            self._log_script(f"[抓取源] 窗口抓取不可用：{exc}")
-            if not silent:
-                QMessageBox.warning(self, "窗口抓取不可用", str(exc))
-            return False
-        try:
-            rect = cap.rect()
-            frame = cap.grab()
-        except WindowError as exc:
-            self._log_script(f"[抓取源] 窗口抓取不可用：{exc}")
-            if not silent:
-                QMessageBox.warning(self, "窗口抓取不可用", str(exc))
-            return False
-        if self.window_capturer is not None:
-            self.window_capturer.close()
-        if self.camera_capturer is not None:
-            self.camera_capturer.close()
-            self.camera_capturer = None
-            self._camera_fail_at = 0.0
-        self.window_capturer = cap
-        self.capture_source = "window"
-        self._apply_draw_target("zone", log=True)
-        self._window_fail_at = 0.0
-        info = cap.info()
-        self.window_title_edit.setText(info.get("title") or title)
-        self.window_hwnd_edit.setText(f"0x{int(info.get('hwnd') or cap.hwnd):X}")
-        index = self.capture_mode_combo.findData("window")
-        if index >= 0 and self.capture_mode_combo.currentIndex() != index:
-            self.capture_mode_combo.blockSignals(True)
-            self.capture_mode_combo.setCurrentIndex(index)
-            self.capture_mode_combo.blockSignals(False)
-        self._capture_restore_failed = False
-        # 启动恢复（silent）：按上次保存的识别区域 / 小地图区域还原
-        self._adopt_outer(rect, frame, "窗口抓取已启用",
-                          restore=(self.capture_config if silent else None))
-        if not silent:
-            # 接入/改选窗口后立刻落盘（识别区域+小地图都在这一刻确定）
-            self._save_capture_config()
-        self._set_window_size_fields((rect[2], rect[3]))
-        self._log_script(
-            f"[抓取源] 已切到窗口抓取：{info.get('title', '')}"
-            f"（hwnd=0x{int(info.get('hwnd') or cap.hwnd):X}，后端={cap.backend}），"
-            f"客户区 {rect[2]}×{rect[3]} @({rect[0]},{rect[1]})；"
-            "窗口被遮挡时仍取窗口自身画面；窗口尺寸保持不变"
-            "（需要调整请点「调整窗口大小」）")
-        return True
 
     def _resize_target_window(self) -> None:
         """把被捕获窗口的内容区调整到输入尺寸；失败只提示并记日志。"""
@@ -1388,61 +1892,6 @@ class MainWindowPart2Mixin:
         w = max(2, min(w, cw - x))
         h = max(2, min(h, ch - y))
         return (x, y, w, h)
-
-    def _adopt_outer(self, client_rect, frame: np.ndarray, reason: str,
-                     restore: dict | None = None) -> None:
-        """接入新窗口：外层区域默认=整块客户区，region 记录客户区局部坐标。
-
-        restore 给定时（启动恢复）按上次保存的识别区域 / 小地图区域还原；
-        窗口客户区尺寸变化时自动夹取，不越界。
-        """
-        cx, cy, cw, ch = (int(v) for v in client_rect)
-        self._window_client = (cx, cy, cw, ch)
-        saved = self._clamp_window_region(
-            (restore or {}).get("window_rect"), cw, ch)
-        if saved is not None:
-            self.region = saved
-            self._window_region_full = saved == (0, 0, cw, ch)
-            self.region_label.setText(
-                f"区域：x={saved[0]}, y={saved[1]}, 宽={saved[2]}, 高={saved[3]}"
-                f"（窗口客户区局部坐标，已恢复上次；客户区 {cw}×{ch}）")
-        else:
-            self._window_region_full = True
-            self.region = (0, 0, cw, ch)
-            self.region_label.setText(
-                f"区域：x=0, y=0, 宽={cw}, 高={ch}"
-                "（窗口客户区局部坐标；默认整块客户区）")
-        publish_empty(reason)
-        restored_zone = False
-        for name, vals in ((restore or {}).get("window_zones") or {}).items():
-            if name not in self.zones:
-                continue
-            try:
-                rect = tuple(int(v) for v in vals[:4])
-            except (TypeError, ValueError):
-                continue
-            self._apply_zone(name, rect, save=False, publish=False)
-            restored_zone = True
-        if restored_zone:
-            self._refresh_zone_label()
-        elif any(self.zones.values()):
-            self._rescale_zones()
-        else:
-            self._apply_default_zones()
-        self._zones_owner = "window"
-        self.display.set_sub_region_enabled(True)
-        self.frozen = False
-        self.freeze_check.setChecked(False)
-        self.frame = frame
-        self.display.set_frame(frame)
-        self._display_size = (frame.shape[1], frame.shape[0])
-        self._apply_preview_region_lock()
-        self._sync_zones_to_display()
-        self._refresh_capture_label()
-        self._publish_region_state(reason)
-        self._update_timer()
-        if self.detect_auto_check.isChecked():
-            self._maybe_auto_detect()
 
     def _tick_window(self) -> bool:
         """窗口模式抓一帧，只把外层区域送进识别链路；失败返回 False。"""
@@ -1679,15 +2128,6 @@ class MainWindowPart2Mixin:
         self._apply_preview_region_lock()
         self._clear_stats()
 
-    def _toggle_freeze(self, checked: bool) -> None:
-        self.frozen = checked
-        if checked:
-            self.capture_timer.stop()
-            self.display.set_badge("已冻结")
-        else:
-            self.display.set_badge("")
-            self._update_timer()
-
     def _detect_fps(self) -> int:
         """识别帧率上限：key_config 的 detect_fps，clamp 5..60，默认 12。"""
         try:
@@ -1695,26 +2135,6 @@ class MainWindowPart2Mixin:
         except (TypeError, ValueError):
             fps = 12
         return max(5, min(60, fps))
-
-    def _update_timer(self) -> None:
-        if self.frozen or not self.live_check.isChecked():
-            self.capture_timer.stop()
-            if hasattr(self, "btn_stop"):
-                self._update_script_buttons()
-            return
-        # 采集卡不依赖桌面区域；屏幕/窗口模式仍要求已框选区域
-        if self.region is None and self.capture_source not in ("camera", "lkvm"):
-            self.capture_timer.stop()
-            if hasattr(self, "btn_stop"):
-                self._update_script_buttons()
-            return
-        # #8：任何抓取源都不再限制帧率——采集卡/LKVM 与屏幕/窗口统一按 ~60fps 节拍，
-        # 不再把屏幕/窗口压到 detect_fps（默认 12）。识别提交仍由 _busy 自限，
-        # detect_fps 仅保留给 _record_detect_fps 的日志阈值使用。
-        interval = max(8, int(1000 / 60))
-        self.capture_timer.start(interval)
-        if hasattr(self, "btn_stop"):
-            self._update_script_buttons()
 
     def _start_lkvm_capture(self) -> None:
         """切到 LKVM 共享内存：名称可填；留空则自动扫描活跃流（本机发布流优先）。
@@ -2060,22 +2480,6 @@ class MainWindowPart2Mixin:
             for s in streams[:8])
         self._log_script(f"[LKVM] 发现 {len(streams)} 个流：{brief}")
 
-    # ------------------------------------------------------------------ #
-    # LKVM 发布端：采集卡 → 共享内存（原独立 lkvm_publisher.py 集成到主程序）
-    # ------------------------------------------------------------------ #
-    @staticmethod
-    def _lower_pub_thread_priority() -> None:
-        """发布线程降到 BELOW_NORMAL，避免和界面/识别抢 CPU。"""
-        try:
-            import ctypes
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.GetCurrentThread.restype = ctypes.c_void_p
-            k32.SetThreadPriority.argtypes = (ctypes.c_void_p, ctypes.c_int)
-            k32.SetThreadPriority.restype = ctypes.c_int
-            k32.SetThreadPriority(k32.GetCurrentThread(), -1)
-        except Exception:
-            pass
-
     def _set_lkvm_pub_stats(self, st: dict) -> None:
         with self._lkvm_pub_lock:
             self._lkvm_pub_stats = dict(st)
@@ -2408,34 +2812,6 @@ class MainWindowPart2Mixin:
         self._push_frame(frame)
         return True
 
-    def _on_tick(self) -> None:
-        # LKVM 读取端：后台线程已在取帧，这里只把最新帧送进现有预览/识别流程
-        if self.capture_source == "lkvm":
-            self._tick_lkvm()
-        elif self.capture_source == "camera":
-            self._tick_camera()
-        elif self.capture_source == "window":
-            if self.window_capturer is not None and self._tick_window():
-                pass
-            elif self._window_client is not None:
-                pass
-            else:
-                return
-        else:
-            if self.region is None or self.capturer is None:
-                return
-            outer = self._outer_screen_rect()
-            if outer is None:
-                return
-            try:
-                x, y, w, h = outer
-                frame = self.capturer.grab({"left": x, "top": y, "width": w, "height": h})
-            except Exception as exc:
-                self.capture_timer.stop()
-                self.statusBar().showMessage(f"抓取失败: {exc}")
-                return
-            self._push_frame(frame)
-
     def _sync_zones_to_display(self) -> None:
         """把已算好的子区域重新推给预览组件（图像就绪后可正常夹取/绘制）。"""
         for name, rect in self.zones.items():
@@ -2576,152 +2952,6 @@ class MainWindowPart2Mixin:
             self._req_id, self.model_path, jobs,
             DEFAULT_CONF, DEFAULT_IOU, meta,
         )
-
-    def _build_zone_jobs(self) -> list:
-        """从当前预览帧里构建分域推理任务。
-
-        - outer：**整块外层区域**送检，同时跑 monster*（前缀匹配）与界面配置的 realme 类别
-          （模型里没有 realme 时自动跳过该类，不报错）；
-        - outer_zoom：围绕上一帧主角色位置裁剪的 realme 高分辨率放大区（可选），
-          只跑 realme 类别，坐标映射回外层画面，脚本侧按 zone 去重；
-        - 小地图不再进这里：由 minimap.py 做纯 CV；
-        - 任务取自**同一帧** self.frame（同一 tick 抓的外层画面），天然同一时序。
-        """
-        if self.frame is None or self.region is None:
-            return []
-        fh, fw = self.frame.shape[:2]
-        hud_mask_on = bool(self.key_config.get("hud_mask_enabled", True))
-        try:
-            hud_bottom_px = max(0, int(self.key_config.get("hud_mask_bottom_px", 0) or 0))
-        except (TypeError, ValueError):
-            hud_bottom_px = 0
-
-        def _hud_rects_in_crop(off_x: int, off_y: int) -> list[tuple[int, int, int, int]]:
-            rects = []
-            for key in ("me", "hp_bar", "mp_bar"):
-                z = self.zones.get(key)
-                if z is None and key == "me":
-                    z = getattr(self, "_autoframe_box", None)
-                if z and len(z) >= 4:
-                    rects.append((int(z[0]) - off_x, int(z[1]) - off_y, int(z[2]), int(z[3])))
-            return rects
-
-        if self.capture_source in ("camera", "lkvm"):
-            # 采集卡/LKVM：只裁剪识别区域送检（默认整帧时与原来完全一致）
-            rx, ry, rw, rh = (int(v) for v in self.region)
-            rx = max(0, min(rx, max(0, fw - 1)))
-            ry = max(0, min(ry, max(0, fh - 1)))
-            rw = max(1, min(rw, fw - rx))
-            rh = max(1, min(rh, fh - ry))
-            crop = np.ascontiguousarray(self.frame[ry:ry + rh, rx:rx + rw])
-            if hud_mask_on:
-                crop = apply_hud_mask(crop, _hud_rects_in_crop(rx, ry), bottom_px=hud_bottom_px)
-            jobs = [{
-                "zone": "outer",
-                "frame": crop,
-                "rect": (rx, ry, rw, rh),
-                "classes": self._outer_classes(),
-                "imgsz": zone_imgsz("outer", rw, rh),
-            }]
-            zoom = self._build_realme_zoom_job(fh, fw, 0, 0)
-        else:
-            ox, oy = self._outer_origin_screen()
-            outer_frame = self.frame
-            if hud_mask_on:
-                outer_frame = apply_hud_mask(
-                    outer_frame, _hud_rects_in_crop(0, 0), bottom_px=hud_bottom_px)
-            jobs = [{
-                # outer：整块外层区域推理；imgsz 仍按训练尺度换算（640 × 长边 / 1024）
-                "zone": "outer",
-                "frame": outer_frame,
-                "rect": (ox, oy, fw, fh),
-                "classes": self._outer_classes(),
-                "imgsz": zone_imgsz("outer", fw, fh),
-            }]
-            zoom = self._build_realme_zoom_job(fh, fw, int(ox), int(oy))
-        if zoom is not None:
-            jobs.append(zoom)
-        return jobs
-
-    def _build_realme_zoom_job(self, fh: int, fw: int, ox: int, oy: int):
-        """realme 高分辨率放大区：围绕上一帧主角色框中心裁剪小块单独送检。
-
-        outer 整块送检时主角在整图占比小，低分辨率下容易漏检/置信度低。
-        放大区只跑 realme 类别，按接近原生分辨率送检（不按 1024 训练基准缩），
-        rect 用屏幕坐标（与 outer 同口径），_infer_jobs 会把结果映射回外层画面。
-        上一帧 realme 位置缺失/超过 1s 时不生成（恢复期只有 outer 一块）。
-        """
-        if not bool(self.key_config.get("realme_zoom_enabled", True)):
-            return None
-        try:
-            scale = float(self.key_config.get("realme_zoom_scale", 3.0) or 3.0)
-        except (TypeError, ValueError):
-            scale = 3.0
-        if scale <= 1.0:
-            return None
-        # outer 块刚以高置信度稳定检出 realme 时跳过放大区二次推理（每帧少跑
-        # 一次完整 model.predict）；outer 漏检/低置信超过宽限期后才启用 zoom 兜底。
-        try:
-            skip_conf = float(self.key_config.get("realme_zoom_skip_conf", 0.55))
-            skip_age = float(self.key_config.get("realme_zoom_skip_age_s", 0.30))
-        except (TypeError, ValueError):
-            skip_conf, skip_age = 0.55, 0.30
-        if skip_conf > 0:
-            outer_last = getattr(self, "_realme_outer_last", None)
-            if isinstance(outer_last, dict):
-                age = time.monotonic() - float(outer_last.get("t") or 0.0)
-                if (age <= skip_age
-                        and float(outer_last.get("conf") or 0.0) >= skip_conf):
-                    return None
-        last = getattr(self, "_realme_last", None)
-        if not isinstance(last, dict):
-            return None
-        det = last.get("det")
-        if not isinstance(det, dict):
-            return None
-        if time.monotonic() - float(last.get("t") or 0.0) > 1.0:
-            return None
-        try:
-            x1, y1, x2, y2 = (float(v) for v in det.get("xyxy") or ())
-        except (TypeError, ValueError):
-            return None
-        bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
-        side = min(480.0, max(96.0, max(bw, bh) * scale))
-        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-        rx = min(max(cx - side / 2.0, 0.0), max(0.0, fw - side))
-        ry = min(max(cy - side / 2.0, 0.0), max(0.0, fh - side))
-        rx, ry = int(rx), int(ry)
-        rw = min(int(side), fw - rx)
-        rh = min(int(side), fh - ry)
-        if rw < 16 or rh < 16 or rx < 0 or ry < 0:
-            return None
-        crop = np.ascontiguousarray(self.frame[ry:ry + rh, rx:rx + rw])
-        realme = str(self.realme_class or "realme").strip().rstrip("*")
-        # 放大区按接近原生分辨率送检，放大才有意义；上限 640 与模型训练一致
-        imgsz = max(96, min(640, ((max(rw, rh) + 31) // 32) * 32))
-        return {
-            "zone": "outer_zoom",
-            "frame": crop,
-            "rect": (ox + rx, oy + ry, rw, rh),
-            "classes": (f"{realme}*",),
-            "imgsz": imgsz,
-        }
-
-    def _log_no_zones_once(self) -> None:
-        if getattr(self, "_no_zone_logged", False):
-            return
-        self._no_zone_logged = True
-        self._log_script(
-            "[分域] 还没有可用的外层画面 → 本轮不做识别；请先框选屏幕区域")
-
-    def _on_busy(self, busy: bool) -> None:
-        self._busy = bool(busy)
-        if busy:
-            self.btn_detect.setEnabled(False)
-            self.btn_detect.setText("识别中…")
-        else:
-            self.btn_detect.setEnabled(True)
-            self.btn_detect.setText("识别当前画面")
 
     def _on_model_loaded(self, path: str) -> None:
         self.model_status.setText(
@@ -3021,50 +3251,6 @@ class MainWindowPart2Mixin:
             _append((x1 + x2) / 2.0, (y1 + y2) / 2.0, _facing_for_det(det_name))
         self.display.set_attack_rects(rects)
 
-    def _refresh_patrol_overlay(self) -> None:
-        """以 realme 当前位置为中心画蓝色长方形（长宽=寻怪范围）。
-
-        与攻击范围完全分开，走独立的 set_patrol_rects；
-        全图巡路（patrol）模式不使用寻怪范围框，直接隐藏避免遮挡画面。
-        坐标与外层预览里的 realme 框同一层（1:1 屏幕像素）。
-        """
-        try:
-            if (hasattr(self, "mode_combo")
-                    and str(self.mode_combo.currentData() or "") == "patrol"):
-                self.display.set_patrol_rects([])
-                return
-        except Exception:
-            pass
-        if not hasattr(self, "patrol_range_w_spin") \
-                or not hasattr(self, "patrol_range_h_spin"):
-            self.display.set_patrol_rects([])
-            return
-        width = float(self.patrol_range_w_spin.value())
-        height = float(self.patrol_range_h_spin.value())
-        if width <= 0 or height <= 0:
-            self.display.set_patrol_rects([])
-            return
-        rects = []
-
-        def _append(cx: float, cy: float) -> None:
-            rects.append((cx - width / 2.0, cy - height / 2.0, width, height))
-
-        # 首选脚本回显的最终主角色框中心（与预览主角色框/攻击范围同源）
-        final = self._final_realme_display_det()
-        if final is not None:
-            fx1, fy1, fx2, fy2 = (float(v) for v in final["xyxy"])
-            _append((fx1 + fx2) / 2.0, (fy1 + fy2) / 2.0)
-            self.display.set_patrol_rects(rects)
-            return
-
-        name = str(self.realme_class or "realme").lower().rstrip("*")
-        for det in getattr(self, "_last_payload", ()):
-            if not str(det.get("name", "")).lower().startswith(name):
-                continue
-            x1, y1, x2, y2 = (float(v) for v in det.get("xyxy", (0, 0, 0, 0)))
-            _append((x1 + x2) / 2.0, (y1 + y2) / 2.0)
-        self.display.set_patrol_rects(rects)
-
     def _on_detect_failed(self, message: str) -> None:
         self._clear_stats()
         first_line = message.splitlines()[0] if message else "识别失败"
@@ -3076,79 +3262,6 @@ class MainWindowPart2Mixin:
         self._shown_errors.add(message)
         self.detect_auto_check.setChecked(False)
         QMessageBox.warning(self, "识别不可用", message)
-
-    def _fill_stats(self, stats: list, total: int, speed: dict) -> None:
-        self.stats_table.setRowCount(len(stats))
-        for row, item in enumerate(stats):
-            color = class_color(item["cls_id"])
-            name_item = QTableWidgetItem(item["name"])
-            name_item.setForeground(color)
-            font = QFont()
-            font.setBold(True)
-            name_item.setFont(font)
-            self.stats_table.setItem(row, 0, name_item)
-            self.stats_table.setItem(row, 1, QTableWidgetItem(str(item["count"])))
-            self.stats_table.setItem(row, 2, QTableWidgetItem(f"{item['max_conf']:.3f}"))
-        self.stats_table.resizeColumnsToContents()
-        infer = speed.get("infer_ms", 0.0)
-        live = self.detect_auto_check.isChecked()
-        tail = f" · {'实时' if live else '按需'} · CPU 推理 {infer:.1f} ms"
-        zones = speed.get("zones")
-        if zones:
-            tail += f" · 分域 {zones} 块"
-        if speed.get("seq") is not None:
-            tail += f" · 第 {speed['seq']} 帧"
-        if total == 0:
-            text = "未检测到目标" + tail
-            if self.region is not None and not zones:
-                text = "未检测到目标（未绘制任何子区域，未做识别）" + tail
-            self.summary_label.setText(text)
-        else:
-            names = "、".join(f"{item['name']}×{item['count']}" for item in stats[:6])
-            if len(stats) > 6:
-                names += " 等"
-            self.summary_label.setText(f"检测到 {total} 个目标：{names}" + tail)
-
-    def _clear_stats(self) -> None:
-        self.stats_table.setRowCount(0)
-        self.display.clear_detections()
-        self.summary_label.setText("等待图像…")
-        # 预览短时保持/统计复位，停止后重新开始不沿用旧框
-        self._realme_last = None
-        self._realme_outer_last = None
-        self._realme_center = None
-        self._realme_miss_run = 0
-        self._realme_stat_at = time.monotonic()
-        self._realme_total = 0
-        self._realme_seen = 0
-        self._realme_conf_sum = 0.0
-        self._realme_conf_min = 1.0
-        self._realme_conf_max = 0.0
-        self._realme_low = 0
-        self._realme_jitter = (0.0, 0.0)
-        self._realme_miss_max = 0
-        self._realme_hold_n = 0
-
-    # ------------------------------------------------------------------ #
-    # 脚本
-    # ------------------------------------------------------------------ #
-    def _load_script(self) -> None:
-        start = resource("examples")
-        if not os.path.isdir(start):
-            start = os.getcwd()
-        path, _ = QFileDialog.getOpenFileName(
-            self, "选择 Python 脚本", start, "Python 脚本 (*.py);;所有文件 (*.*)"
-        )
-        if path:
-            self._set_script(path)
-
-    def _set_script(self, path: str, persist: bool = True) -> None:
-        self.script_path = path
-        self.script_label.setText(f"脚本：{os.path.basename(path)}\n{path}")
-        self._log_script(f"[脚本] 已加载 {path}（尚未运行，请确认风险后点击「运行」）")
-        self._update_script_buttons()
-        if persist:
-            self._save_capture_config()
 
     def _regions_locked(self) -> bool:
         """挂机脚本运行中或键盘转发启用时，识别区与小地图不允许再改动。"""
@@ -3176,364 +3289,6 @@ class MainWindowPart2Mixin:
             self._region_lock_logged = False
             self._log_script("[区域] 已停止挂机/转发：识别区与小地图恢复可编辑")
 
-    def _update_script_buttons(self) -> None:
-        # 初始化早期（控件尚未建好）由 _update_timer 触发时安全跳过
-        if not (hasattr(self, "btn_run") and hasattr(self, "btn_stop")
-                and hasattr(self, "risk_check") and hasattr(self, "script_runner")):
-            return
-        running = self.script_runner.running
-        can_run = bool(self.script_path) and self.risk_check.isChecked() and not running
-        self.btn_run.setEnabled(can_run)
-        # 「停止」与 F12 同一条路径：只处理脚本/UGP1；
-        # 预览/识别由「实时预览」开关控制，不归停止按钮管。
-        ugp1_busy = hasattr(self, "ugp1") and (
-            self.ugp1.running or self.ugp1.state != "disconnected")
-        self.btn_stop.setEnabled(running or ugp1_busy)
-        self.btn_load_script.setEnabled(not running)
-        self.risk_check.setEnabled(not running)
-        # 手动转发：脚本/桥接占用输出期间不可勾选；已勾选则强制停止
-        if hasattr(self, "forward_check"):
-            busy = running or ugp1_busy
-            self.forward_check.setEnabled(not busy)
-            if hasattr(self, "btn_forward_pick"):
-                self.btn_forward_pick.setEnabled(not busy)
-            if busy and self.forward_check.isChecked():
-                self._stop_forward(
-                    "脚本运行中" if running else "脚本桥接监听中")
-        self._update_region_edit_lock()
-
-    def _set_auto_check(self, checked: bool) -> None:
-        """程序化同步「开始挂机」勾选，不反向触发启停。"""
-        if not hasattr(self, "auto_check"):
-            return
-        self._auto_sync = True
-        try:
-            self.auto_check.setChecked(bool(checked))
-        finally:
-            self._auto_sync = False
-
-    def _auto_block_reason(self) -> str:
-        """勾选「开始挂机」前的启动条件（与按钮/F11 一致）。"""
-        if self.script_runner.running:
-            return ""
-        if not self.script_path:
-            return "尚未加载脚本，请先「加载 .py 脚本…」"
-        if not self.risk_check.isChecked():
-            return "未勾选「我已知悉风险，运行后果由我承担」"
-        if self.isMinimized():
-            return "程序窗口已最小化（识别已暂停），请先还原窗口"
-        return ""
-
-    def _on_auto_toggle(self, checked: bool) -> None:
-        """「开始挂机」：勾选=走同一套启动入口，取消=走同一套停止入口。"""
-        if self._auto_sync:
-            return
-        if not checked:
-            if self.script_runner.running:
-                self._log_script("[挂机] 取消勾选 → 停止脚本")
-                self._stop_script()
-            else:
-                self._log_script("[挂机] 取消勾选（当前没有脚本在运行）")
-            self._set_auto_check(False)
-            return
-        if self.script_runner.running:
-            self._set_auto_check(True)
-            return
-        reason = self._auto_block_reason()
-        if reason:
-            self._log_script(f"[挂机] 未启动：{reason}")
-            self.statusBar().showMessage(f"未启动：{reason}")
-            self._set_auto_check(False)
-            self._update_script_buttons()
-            return
-        self._log_script("[挂机] 勾选「开始挂机」→ 启动脚本")
-        self._run_script()
-        if not self.script_runner.running:
-            self._log_script("[挂机] 启动失败，已自动取消勾选")
-            self.statusBar().showMessage("脚本启动失败，已取消「开始挂机」")
-            self._set_auto_check(False)
-            self._update_script_buttons()
-
-    def _prepare_link(self) -> None:
-        """「运行」= 只做链路准备：启动桥接监听 + 主程序执行插件指令。
-
-        不启动挂机脚本、不触发识别；串口只在真正收到 move_px/click 时才懒打开。
-        转发归属切到主程序，脚本运行时会再切回脚本。
-        """
-        self._stop_all_active = False     # 用户重新开始：允许转发回调恢复
-        # 转发前提：鼠标输出总开关必须开启；未勾选时自动勾上并记录
-        if hasattr(self, "ugp1_mouse_output_check") \
-                and not self.ugp1_mouse_output_check.isChecked():
-            self.ugp1_mouse_output_check.setChecked(True)
-            self._log_script("[链路] 已自动勾选「鼠标输出」以执行插件指令")
-        self._auto_connect_ugp1()
-        if hasattr(self, "ugp1"):
-            self.ugp1.set_mouse_forward(True)
-        self._log_script(
-            "[链路] 已准备：桥接监听中，插件 move_px/click 由主程序执行（脚本未运行）")
-
-    def _run_link(self) -> None:
-        """点「运行」：只准备链路，不启动脚本、不做识别。"""
-        self._prepare_link()
-        self.statusBar().showMessage(
-            "链路已准备：插件指令由主程序执行；勾选「开始挂机」才启动脚本")
-
-    def _resume_main_forward(self) -> None:
-        """脚本停止/退出后：把转发交回主程序（若桥接仍在监听/连接）。
-
-        「停止」按钮与 F12 共用同一条彻底停止路径，都会把 _stop_all_active 置位，
-        此时不恢复转发。
-        """
-        if getattr(self, "_stop_all_active", False):
-            return
-        if not hasattr(self, "ugp1"):
-            return
-        if self.ugp1.state in ("connected", "listening"):
-            self.ugp1.set_mouse_forward(True)
-            self._log_script("[转发] 脚本已停止 → 转发交回主程序（串口按需重新打开）")
-        else:
-            self._log_script("[转发] 脚本已停止（桥接未监听，不恢复主程序转发）")
-
-    # ------------------------------------------------------------------ #
-    # 手动键鼠转发
-    # ------------------------------------------------------------------ #
-    def _forward_block_reason(self) -> str:
-        if self.script_runner.running:
-            return "脚本运行中"
-        if hasattr(self, "ugp1") and (self.ugp1.running
-                                      or self.ugp1.state != "disconnected"):
-            return "脚本桥接监听中（自动输入占用输出）"
-        return ""
-
-    def _forward_client_rect(self, hwnd: int):
-        if not hwnd:
-            return None
-        try:
-            return window_client_rect(int(hwnd))
-        except Exception:
-            return None
-
-    def _resolve_forward_hwnd(self) -> int:
-        """目标窗口：记住的句柄 → 记住的标题 → 窗口抓取句柄 → Moonlight 窗口。"""
-        hwnd = int(getattr(self, "forward_hwnd", 0) or 0)
-        if hwnd and self._forward_client_rect(hwnd) is not None:
-            return hwnd
-        # 句柄失效（程序重启后窗口句柄会变）：用记住的标题重新定位
-        title = str(getattr(self, "forward_title", "") or "").strip()
-        if title:
-            try:
-                for win in list_windows():
-                    if str(win.get("title") or "") == title:
-                        return int(win["hwnd"])
-            except Exception:
-                pass
-        if self.capture_source == "window":
-            cap_hwnd = int(self.capture_config.get("hwnd") or 0)
-            if cap_hwnd and self._forward_client_rect(cap_hwnd) is not None:
-                if not self.forward_title:
-                    try:
-                        self.forward_title = window_title(cap_hwnd)
-                    except Exception:
-                        pass
-                return cap_hwnd
-        try:
-            for win in list_windows():
-                if "moonlight" in str(win.get("title") or "").lower():
-                    self.forward_title = str(win.get("title") or "")
-                    return int(win["hwnd"])
-        except Exception:
-            pass
-        return 0
-
-    def _refresh_forward_window_label(self) -> None:
-        label = getattr(self, "forward_window_label", None)
-        if label is None:
-            return
-        hwnd = int(getattr(self, "forward_hwnd", 0) or 0)
-        title = str(getattr(self, "forward_title", "") or "")
-        if hwnd:
-            label.setText(f"目标窗口：{title or '未命名'}（0x{hwnd:X}）")
-        else:
-            label.setText("目标窗口：未选择（启用时自动尝试 Moonlight 窗口）")
-
-    def _pick_forward_window(self) -> None:
-        wins = list_windows()
-        if not wins:
-            QMessageBox.information(self, "选择目标窗口",
-                                    "没有找到带标题的可见窗口。")
-            return
-        # 把 Moonlight 串流窗口排到最前并默认选中，避免用户误选成自己的
-        # 程序窗口——选成自己窗口后，一切到 Moonlight 操作门控就会暂停。
-        def _moonlight_rank(w):
-            return 0 if "moonlight" in str(w.get("title") or "").lower() else 1
-        wins = sorted(wins, key=_moonlight_rank)
-        labels = []
-        for w in wins:
-            tag = "★ 推荐（Moonlight）" if _moonlight_rank(w) == 0 else ""
-            labels.append(f"{w['title']}    (0x{w['hwnd']:X})  {tag}".rstrip())
-        default = 0
-        for i, w in enumerate(wins):
-            if _moonlight_rank(w) == 0:
-                default = i
-                break
-        label, ok = QInputDialog.getItem(
-            self, "选择目标窗口",
-            "接收键鼠的目标窗口（只有该窗口在前台时才转发）：",
-            labels, default, False)
-        if not ok or not label:
-            return
-        try:
-            win = wins[labels.index(label)]
-        except ValueError:
-            return
-        self.forward_hwnd = int(win["hwnd"])
-        self.forward_title = str(win.get("title") or "")
-        self._refresh_forward_window_label()
-        self._save_key_config_now()
-        if self.manual_forwarder.running:
-            rect = self._forward_client_rect(self.forward_hwnd)
-            if rect is not None:
-                self.manual_forwarder.set_target(self.forward_hwnd, rect)
-        self._log_script(
-            f"[转发] 目标窗口已设为 {self.forward_title}"
-            f"（0x{self.forward_hwnd:X}）")
-
-    def _on_forward_toggled(self, checked: bool) -> None:
-        if getattr(self, "_forward_sync", False):
-            return
-        if not checked:
-            self._stop_forward("用户取消")
-            return
-        reason = self._forward_block_reason()
-        if reason:
-            self._log_script(f"[转发] 无法启用：{reason}")
-            self._stop_forward(reason)
-            return
-        hwnd = self._resolve_forward_hwnd()
-        if not hwnd:
-            self._log_script(
-                "[转发] 无法启用：没有可用目标窗口，请先点「选择…」")
-            self._stop_forward("没有目标窗口")
-            return
-        rect = self._forward_client_rect(hwnd)
-        if rect is None:
-            self._log_script(
-                f"[转发] 无法启用：目标窗口 0x{hwnd:X} 客户区无效或已最小化")
-            self._stop_forward("目标窗口不可用")
-            return
-        self.forward_hwnd = int(hwnd)
-        if not self.forward_title:
-            try:
-                self.forward_title = window_title(hwnd)
-            except Exception:
-                pass
-        self._refresh_forward_window_label()
-        self.forward_status.setText("状态：正在连接串口…")
-        ok, msg = self.manual_forwarder.start(hwnd, rect)
-        if not ok:
-            self._log_script(f"[转发] 启用失败：{msg}")
-            self._stop_forward("启用失败")
-            return
-        self._log_script(
-            f"[转发] 已启用：目标窗口 {self.forward_title or '未命名'}"
-            f"（0x{hwnd:X}），物理输出串口；仅该窗口前台时转发")
-        self._update_forward_status_label()
-        self._update_region_edit_lock()
-
-    def _stop_forward(self, reason: str) -> None:
-        forwarder = getattr(self, "manual_forwarder", None)
-        if forwarder is not None and forwarder.running:
-            try:
-                forwarder.stop(reason)
-            except Exception as exc:  # noqa: BLE001 - 停止流程不中断
-                self._log_script(
-                    f"[转发] 停止异常：{type(exc).__name__}: {exc}")
-        # 键鼠转发结束后交接光标落点：OBS/UM 下一次拟人化移动从转发最后位置起步
-        # 用归一化 (u,v) + 内容区换算（与脚本指针模型同口径，避免横向 ~50px 偏差）。
-        if forwarder is not None:
-            try:
-                norm = forwarder.last_cursor_norm()
-            except Exception:
-                norm = None
-            if norm is not None:
-                ugp1 = getattr(self, "ugp1", None)
-                note = (getattr(ugp1, "note_remote_norm", None)
-                        if ugp1 is not None else None)
-                if callable(note):
-                    try:
-                        note(norm[0], norm[1])
-                    except Exception:
-                        pass
-        self._forward_sync = True
-        try:
-            if (hasattr(self, "forward_check")
-                    and self.forward_check.isChecked()):
-                self.forward_check.setChecked(False)
-        finally:
-            self._forward_sync = False
-        self._update_forward_status_label()
-        self._update_region_edit_lock()
-
-    def _refresh_forward_status(self) -> None:
-        forwarder = getattr(self, "manual_forwarder", None)
-        if forwarder is None or not forwarder.running:
-            self._update_forward_status_label()
-            return
-        hwnd = int(getattr(self, "forward_hwnd", 0) or 0)
-        rect = self._forward_client_rect(hwnd)
-        # 客户区一时取不到（被遮挡/最小化/API 抖动）时不要把目标清零：
-        # 清零会让门控误判成「未选择目标窗口」并补零帧，点击就丢了。
-        if rect is not None:
-            forwarder.set_target(hwnd, rect)
-        self._update_forward_status_label()
-
-    def _update_forward_status_label(self) -> None:
-        label = getattr(self, "forward_status", None)
-        if label is None:
-            return
-        forwarder = getattr(self, "manual_forwarder", None)
-        if forwarder is None or not forwarder.running:
-            label.setText("状态：未启用")
-            return
-        label.setText(f"状态：{forwarder.status_text}")
-
-    def _on_forward_failed(self, message: str) -> None:
-        self._log_script(f"[转发] 已自动停止：{message}")
-        self._stop_forward("转发故障")
-
-    def _run_script(self) -> None:
-        """「开始挂机」/F11：准备链路后启动挂机脚本，并把转发交给脚本。"""
-        if not self.script_path:
-            return
-        if self.script_runner.running:
-            return
-        self._log_script(
-            "[输入] 本次脚本输入后端="
-            f"{self._backend_label(str(self.key_config.get('input_backend') or 'serial'))}")
-        # 手动转发必须先停：同一根串口只能有一个整帧写者
-        self._stop_forward("脚本启动")
-        self._prepare_link()
-        # 转发交给脚本：先关主程序转发，再主动释放串口，避免与脚本抢 COM 口
-        if hasattr(self, "ugp1"):
-            self.ugp1.set_mouse_forward(False)
-        try:
-            self.core.close_serial("转发交给脚本")
-        except Exception as exc:  # noqa: BLE001 - 释放失败不阻断启动，只记录
-            self._log_script(f"[转发] 释放串口失败（继续启动脚本）：{exc}")
-        self._log_script(
-            "[转发] 脚本启动 → 转发交给脚本；主程序已停止串口鼠标发送")
-        try:
-            self.script_runner.start(self.script_path)
-        except Exception as exc:
-            QMessageBox.critical(self, "脚本启动失败", f"{type(exc).__name__}: {exc}")
-            self._log_script(f"[脚本] 启动失败: {exc}")
-            self._set_auto_check(False)
-            self._update_script_buttons()
-            return
-        self._set_auto_check(True)
-        self._update_script_buttons()
-        self.statusBar().showMessage("脚本运行中，按 F12 或「停止」可中断")
-
     # ------------------------------------------------------------------ #
     # 脚本桥接（TCP NDJSON 服务）
     # ------------------------------------------------------------------ #
@@ -3553,18 +3308,6 @@ class MainWindowPart2Mixin:
             finally:
                 self._ugp1_mute_notify = False
             self._update_ugp1_buttons()
-
-    def _bridge_target_rect(self):
-        """桥接坐标映射基准：目标窗口客户区（桌面绝对坐标）。
-
-        优先用「手动键鼠转发」选定的目标窗口；没有配置时退回当前识别区，
-        保证插件发来的画面像素坐标始终能换成一个屏幕点。
-        """
-        hwnd = self._resolve_forward_hwnd()
-        rect = self._forward_client_rect(hwnd) if hwnd else None
-        if rect is not None:
-            return rect
-        return self._outer_screen_rect()
 
     def _bridge_esc_region(self):
         """ESC 后点击的安全落点区：识别区 ∩ 目标窗口客户区（桌面绝对坐标）。
@@ -3737,3 +3480,138 @@ class MainWindowPart2Mixin:
         self._ugp1_alert_sent = True
         detail = f"（{self._ugp1_down_detail}）" if self._ugp1_down_detail else ""
         self._notify_ugp1_async(f"OBS 脚本桥接已断开{detail}", "[桥接]")
+    def _notify_ugp1_async(self, text: str, tag: str) -> None:
+        """企业微信发送丢到守护线程，HTTP 超时不阻塞界面。"""
+        notifier = self.notifier
+
+        def _run() -> None:
+            try:
+                notifier.send(text, timeout=8.0)
+                self.ugp1_notify_log.emit(f"{tag} 企业微信已发送：{text}")
+            except Exception as exc:  # noqa: BLE001 - 发送失败只记日志
+                self.ugp1_notify_log.emit(
+                    f"{tag} 企业微信发送失败（只记日志，不重试）：{exc}")
+
+        threading.Thread(target=_run, daemon=True, name="ugp1-notify").start()
+
+    def _on_ugp1_frame(self, view: dict) -> None:
+        def _fmt(value):
+            return "—" if value is None else str(value)
+        self.ugp1_frame_label.setText(
+            "最近一帧：running={} in_minigame={} game={} phase={} "
+            "action={} action_id={} seq={} type=0x{:02X}".format(
+                _fmt(view.get("running")), _fmt(view.get("in_minigame")),
+                _fmt(view.get("game_type")), _fmt(view.get("phase")),
+                _fmt(view.get("action")), _fmt(view.get("action_id")),
+                _fmt(view.get("seq")), int(view.get("msg_type") or 0)))
+        # UM 消息驱动的帧率提升：活动期间最高 60fps，结束回 30fps
+        self._update_um_fps_boost(view)
+        # 鼠标位置标红：只更新「最近一次有效坐标」，本帧没有坐标（心跳 /
+        # 无目标帧）时保留旧值，由 TTL 或断线负责清除。
+        self._ingest_um_screen_point(view.get("screen_point"))
+        self._ingest_shapes_traj(view)
+
+    def _set_um_fps_boost(self, active: bool, reason: str = "") -> None:
+        active = bool(active)
+        was = bool(getattr(self, "_um_fps_boost", False))
+        if active == was:
+            return
+        self._um_fps_boost = active
+        target = LKVM_PUB_FPS_MAX if active else LKVM_PUB_FPS_DEFAULT
+        self._log_script(
+            f"[LKVM发布] UM {reason or ('消息到达' if active else '结束')}："
+            f"发布帧率目标 → {target} fps")
+
+    def _update_um_fps_boost(self, view: dict) -> None:
+        """收到 UM 消息：活动期（running && in_minigame 或 MOVE/CLICK）升最高帧率；
+        结束时（状态帧变为非活动/断线/超时）回落到默认 30fps。"""
+        self._um_last_frame_at = time.monotonic()
+        action = str(view.get("action") or "").strip().upper()
+        active = bool(view.get("running") and view.get("in_minigame")) \
+            or action in ("MOVE", "CLICK")
+        if active:
+            self._set_um_fps_boost(True, "消息到达")
+        else:
+            self._set_um_fps_boost(False, "结束")
+
+    def _refresh_um_cursor(self) -> None:
+        """按最近一次坐标刷新红点；过期 / 未连接 / 区域外都不画。"""
+        display = getattr(self, "display", None)
+        if display is None:
+            return
+        point = self._um_cursor_screen
+        if point is None or not self._um_cursor_at or \
+                time.monotonic() - self._um_cursor_at > UM_CURSOR_TTL_S:
+            display.set_um_cursor(None)
+            return
+        display.set_um_cursor(
+            um_screen_point_to_image(point, self._outer_screen_rect()))
+
+    def _refresh_pointer_trail(self) -> None:
+        """把脚本实际鼠标轨迹 pointer_trail.json 画到识别区（痕迹线主来源）。
+
+        脚本每 60ms 节流写盘（屏幕坐标：从键鼠转发结束位置/上次落点起，经 OBS
+        跟随全部实际移动，直到 OBS 结束后 ESC+随机移动点击）。文件新鲜才采用；
+        转成预览图像像素后直接 set_trajectory（_traj_points 同步为该路径）；
+        文件过期（脚本停了/不动了）不清线，保留最后轨迹直到下一局重置。
+        """
+        display = getattr(self, "display", None)
+        if display is None:
+            return
+        try:
+            path = os.path.join(app_dir(), "pointer_trail.json")
+            with open(path, "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+            ts = float(payload.get("ts") or 0.0)
+            raw = payload.get("points") or []
+        except (OSError, ValueError, TypeError):
+            return
+        if time.time() - ts > 2.0 or not raw:
+            return
+        outer = self._outer_screen_rect()
+        if outer is None:
+            return
+        pts = []
+        for p in raw:
+            try:
+                img = um_screen_point_to_image((float(p[0]), float(p[1])), outer)
+            except (TypeError, ValueError, IndexError):
+                img = None
+            if img is not None:
+                pts.append((float(img[0]), float(img[1])))
+        if not pts:
+            return
+        self._ptr_trail_seen_at = time.monotonic()
+        if pts != self._traj_points:
+            self._traj_points = pts
+            display.set_trajectory(pts)
+
+    def _on_panic(self, source: str = "F12") -> None:
+        """F12 急停与「停止」按钮共用的唯一停止路径。
+
+        source 只影响日志/状态栏措辞；终止脚本、断 UGP1、补发零状态帧、
+        关串口、复位勾选与按钮这些动作完全一致。
+        """
+        is_panic = (source == "F12")
+        tag = "急停" if is_panic else "停止"
+        reason = "F12 急停" if is_panic else "停止按钮（与 F12 同路径）"
+        # 先置位：禁止脚本停止回调恢复 UM 转发，避免和下面的释放/关串口抢串口
+        self._stop_all_active = True
+        self._stop_forward(reason)
+        self._stop_ugp1_if_active(reason)
+        if self.script_runner.running:
+            t0 = time.perf_counter()
+            self.script_runner.stop(wait=0)
+            elapsed = (time.perf_counter() - t0) * 1000
+            self._log_script(
+                f"[{tag}] {source} 触发，脚本进程已强制终止并补发键位/鼠标释放"
+                f"（{elapsed:.0f} ms）")
+            self.statusBar().showMessage(
+                "急停已触发" if is_panic else "已停止（与 F12 同一路径）")
+        else:
+            self._log_script(f"[{tag}] {source} 按下（当前没有脚本在运行）")
+        self._set_auto_check(False)
+        # 彻底断链：禁止脚本停止回调恢复转发，并在后台补发一轮零状态并关串口
+        self._release_input_later(reason, close_after=True, delay_ms=350)
+        self._update_script_buttons()
+        QTimer.singleShot(200, self._update_script_buttons)
