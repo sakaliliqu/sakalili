@@ -1,28 +1,57 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""套用四項調整（含審計修正與自動驗證）：
+"""套用四項調整（含審計修正、自動驗證與可選一鍵推送 GitHub）：
 1. 停止日常掛機持續追加 fullmap_calib.csv / fullmap_air_calib.csv（改由 fullmap_calib_record / fullmap_calib_walk 控制，並加 20MB 安全上限）。
 2. 關閉 FULLMAP_SCROLL_CAPTURE（False），避免 outputs/fullmap_scroll_seq 持續存大量小地圖截圖。
 3. 精簡主介面與腳本日誌（隱藏全圖畫布/參考/預覽統計/FPS/DEBUG 等刷屏日誌，主介面新增「详细日志」勾選框，並使用執行緒安全的純布林快取）。
 4. 全圖巡路順路往平台空間較大一側多走半段的概率從 25% 提升為 75%。
+
+用法：
+  python tools/apply_calib_log_roam_patch.py --verify
+  python tools/apply_calib_log_roam_patch.py --verify --push --token <你的GitHub_PAT>
 """
 
 from __future__ import annotations
 
+import argparse
+import base64
+import json
 import os
 import py_compile
 import re
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+PATCHED_FILES = [
+    "app/main_window_shared.py",
+    "app/main_window.py",
+    "examples/fullmap_locator.py",
+    "examples/demo_follow_me_core.py",
+    "examples/demo_follow_me_config.py",
+    "examples/demo_follow_me_patrol.py",
+    "examples/demo_follow_me_main.py",
+    "examples/demo_follow_me_combat_ext1.py",
+    "app/key_config.py",
+    "app/main_window_ui.py",
+    "app/main_window_io.py",
+    "app/main_window_script.py",
+    "app/main_window_minimap.py",
+    "app/main_window_capture.py",
+]
 
-def patch_file(rel: str, replacements: list[tuple[str, str]]) -> None:
+
+def patch_file(rel: str, replacements: list[tuple[str, str]]) -> bool:
     path = ROOT / rel
-    text = path.read_text(encoding="utf-8")
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到目標檔案：{path}（請確認此腳本放在 outputs/tools/ 目錄下）")
+    orig = path.read_text(encoding="utf-8")
+    text = orig
     for idx, (old, new) in enumerate(replacements, 1):
         if new in text and old not in text:
             continue
@@ -30,12 +59,17 @@ def patch_file(rel: str, replacements: list[tuple[str, str]]) -> None:
         if cnt != 1:
             raise RuntimeError(f"{rel} patch #{idx} expected count=1, got {cnt}")
         text = text.replace(old, new, 1)
-    path.write_text(text, encoding="utf-8", newline="\n")
+    changed = (text != orig)
+    if changed:
+        path.write_text(text, encoding="utf-8", newline="\n")
     py_compile.compile(str(path), doraise=True)
-    print(f"[OK] {rel}")
+    status = "UPDATED" if changed else "ALREADY_OK"
+    print(f"[{status}] {rel}")
+    return changed
 
 
 def run_verify() -> None:
+    print("[VERIFY] Running examples/fullmap_motion.py ...")
     subprocess.run([sys.executable, str(ROOT / "examples" / "fullmap_motion.py")], check=True)
     sys.path.insert(0, str(ROOT))
     from app.key_config import _coerce
@@ -61,20 +95,80 @@ def run_verify() -> None:
         loc_none = fl.ShadowLocator({}, csv_path=None)
         loc_none.update(10.0, 10.0, 1, now=1.0)
         assert loc_none.x == 10.0
-    print("[PASS] targeted assertions")
+    print("[PASS] All targeted assertions passed.")
 
 
-def main() -> None:
+def _gh_api(method: str, url: str, token: str, payload: dict | None = None) -> dict:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "apply-calib-log-roam-patch",
+    }
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"GitHub API {method} {url} -> HTTP {exc.code}: {body}") from exc
+
+
+def push_to_github(owner: str, repo: str, branch: str, token: str) -> None:
+    if not token:
+        raise RuntimeError("缺少 GitHub Token：請透過 --token <PAT> 或環境變數 GITHUB_TOKEN 提供")
+    base_api = f"https://api.github.com/repos/{owner}/{repo}"
+    ref = _gh_api("GET", f"{base_api}/git/ref/heads/{branch}", token)
+    parent_sha = ref["object"]["sha"]
+    commit = _gh_api("GET", f"{base_api}/git/commits/{parent_sha}", token)
+    base_tree_sha = commit["tree"]["sha"]
+    tree_entries = []
+    for rel in PATCHED_FILES:
+        raw = (ROOT / rel).read_bytes()
+        blob = _gh_api("POST", f"{base_api}/git/blobs", token, {
+            "content": base64.b64encode(raw).decode("ascii"),
+            "encoding": "base64",
+        })
+        tree_entries.append({
+            "path": rel,
+            "mode": "100644",
+            "type": "blob",
+            "sha": blob["sha"],
+        })
+    new_tree = _gh_api("POST", f"{base_api}/git/trees", token, {
+        "base_tree": base_tree_sha,
+        "tree": tree_entries,
+    })
+    new_commit = _gh_api("POST", f"{base_api}/git/commits", token, {
+        "message": "feat: disable scroll capture & daily calib csv, add concise log toggle, set roam_prob=0.75",
+        "tree": new_tree["sha"],
+        "parents": [parent_sha],
+    })
+    _gh_api("PATCH", f"{base_api}/git/refs/heads/{branch}", token, {
+        "sha": new_commit["sha"],
+        "force": False,
+    })
+    print(f"[PUSHED] {owner}/{repo}@{branch} -> {new_commit['sha']}")
+    print(f"         https://github.com/{owner}/{repo}/commit/{new_commit['sha']}")
+
+
+def apply_all() -> int:
+    changed = 0
+
     # 1. app/main_window_shared.py: 關閉卷軸離線截圖採集
-    patch_file("app/main_window_shared.py", [
+    changed += int(patch_file("app/main_window_shared.py", [
         (
             "FULLMAP_SCROLL_CAPTURE = True    # 卷轴自拼接采集开关：采够素材后改 False",
             "FULLMAP_SCROLL_CAPTURE = False   # 卷轴自拼接采集开关：日常挂机默认关闭，避免 outputs/fullmap_scroll_seq 持续存图",
         ),
-    ])
+    ]))
 
     # 2. app/main_window.py: 初始化跨執行緒安全布林屬性 _ui_verbose_log
-    patch_file("app/main_window.py", [
+    changed += int(patch_file("app/main_window.py", [
         (
             "        self.key_config = load_key_config()\n"
             "        self.platform_center = dict(self.key_config.get(\"platform_center\") or {})",
@@ -83,10 +177,10 @@ def main() -> None:
             "        self._ui_verbose_log = bool(self.key_config.get(\"ui_verbose_log\", False))\n"
             "        self.platform_center = dict(self.key_config.get(\"platform_center\") or {})",
         ),
-    ])
+    ]))
 
     # 3. examples/fullmap_locator.py: CSV 檔案大小上限保護（20MB）
-    patch_file("examples/fullmap_locator.py", [
+    changed += int(patch_file("examples/fullmap_locator.py", [
         (
             "        self.csv_path = csv_path\n"
             "        self._csv_ready = False",
@@ -119,10 +213,10 @@ def main() -> None:
             "            except OSError:\n"
             "                pass",
         ),
-    ])
+    ]))
 
     # 4. examples/demo_follow_me_core.py: 75% 順路多走 + 關閉日常標定 CSV 追加 + 預設精簡日誌開關
-    patch_file("examples/demo_follow_me_core.py", [
+    changed += int(patch_file("examples/demo_follow_me_core.py", [
         (
             "    \"fullmap_roam_prob\": 0.25,           # 到台后偶尔顺路在当前平台多走半段路的概率（0=关闭）",
             "    \"fullmap_roam_prob\": 0.75,           # 到台后顺路往平台空间较大一侧多走半段路的概率（75%，0=关闭）",
@@ -136,10 +230,10 @@ def main() -> None:
             "    \"fullmap_calib_max_bytes\": 20 * 1024 * 1024,\n"
             "    \"fullmap_verbose_log\": False,",
         ),
-    ])
+    ]))
 
     # 5. examples/demo_follow_me_config.py: 同步 ui_verbose_log、精簡 _fullmap_log、降級刷屏日誌
-    patch_file("examples/demo_follow_me_config.py", [
+    changed += int(patch_file("examples/demo_follow_me_config.py", [
         (
             "    if \"fullmap_roam_prob\" in data:\n"
             "        try:\n"
@@ -219,10 +313,10 @@ def main() -> None:
             "            return\n"
             "    log(msg)",
         ),
-    ])
+    ]))
 
     # 6. examples/demo_follow_me_patrol.py: 75% 兜底 + 預設不寫標定 CSV + 空中標定大小上限 + 降級啟動提示
-    patch_file("examples/demo_follow_me_patrol.py", [
+    changed += int(patch_file("examples/demo_follow_me_patrol.py", [
         (
             "    base = getattr(lx, \"csv_path\", None) or \"\"\n"
             "    if not base:\n"
@@ -281,10 +375,10 @@ def main() -> None:
             "            csv_path = os.path.join(base, name)\n"
             "        _FULLMAP_LOCATOR = ShadowLocator(CONFIG, csv_path)",
         ),
-    ])
+    ]))
 
     # 7. examples/demo_follow_me_main.py: 安全區每 2 秒診斷與未啟用提示改 _diag
-    patch_file("examples/demo_follow_me_main.py", [
+    changed += int(patch_file("examples/demo_follow_me_main.py", [
         (
             "                elif mode not in (\"dual_layer\", \"multi_layer\"):\n"
             "                    log(f\"[安全区] 门控未启用：安全区仅双层/多层挂机生效（mode={mode}），不限制黄菱形位置\")\n"
@@ -301,10 +395,10 @@ def main() -> None:
             "                        _diag(f\"[安全区] 诊断：me_cx={me_cx:.1f} me_cy={me_cy:.1f} 安全区X范围=\"\n"
             "                              f\"{' '.join(zones_info)} padding=0 包含={'是' if contains else '否'}\")",
         ),
-    ])
+    ]))
 
     # 8. examples/demo_follow_me_combat_ext1.py: 雙層掛機高頻診斷改 _diag
-    patch_file("examples/demo_follow_me_combat_ext1.py", [
+    changed += int(patch_file("examples/demo_follow_me_combat_ext1.py", [
         (
             "            log(f\"[双层挂机][诊断] 小地图实际 {_fps10:.1f} FPS\"\n"
             "                f\"（{state['dl_dbg_mm_frames']} 帧 / {now - _mm_t0:.1f}s）\")",
@@ -357,10 +451,10 @@ def main() -> None:
             "                  f\"age={now - float(state.get('realme_facing_model_at') or 0.0):.2f}s \"\n"
             "                  f\"mid_now={int(bool(_mid_now))}\")",
         ),
-    ])
+    ]))
 
     # 9. app/key_config.py: 收錄 fullmap_roam_prob (0.75) 與 ui_verbose_log (False)
-    patch_file("app/key_config.py", [
+    changed += int(patch_file("app/key_config.py", [
         (
             "    \"fullmap_dwell_stay_prob\": 0.30,               # 原地驻留概率（0~1；落点安全且去重不冲突时）\n"
             "    \"fullmap_interrupt_observe_s\": [0.0, 0.0],     # 攻击中断/战斗结束后的观察停顿（s）；2026-12-20 用户要求去掉 → (0,0) 不等",
@@ -407,10 +501,10 @@ def main() -> None:
             "        _vlog = _vlog.strip().lower() in (\"1\", \"true\", \"yes\", \"on\")\n"
             "    out[\"ui_verbose_log\"] = bool(_vlog)",
         ),
-    ])
+    ]))
 
     # 10. app/main_window_ui.py: 在日誌工具列加入「详细日志」勾選框（預設不勾）
-    patch_file("app/main_window_ui.py", [
+    changed += int(patch_file("app/main_window_ui.py", [
         (
             "        log_bar.addWidget(self.log_filter_combo)\n"
             "        self.btn_clear_log = QPushButton(\"清除日志\")",
@@ -425,10 +519,10 @@ def main() -> None:
             "        log_bar.addWidget(self.log_verbose_check)\n"
             "        self.btn_clear_log = QPushButton(\"清除日志\")",
         ),
-    ])
+    ]))
 
     # 11. app/main_window_io.py: 刷屏日誌過濾、跨執行緒安全的詳細日誌開關、DEBUG 啟動日誌降級
-    patch_file("app/main_window_io.py", [
+    changed += int(patch_file("app/main_window_io.py", [
         (
             "        dbg = lambda msg: self._log_script(f\"[DEBUG] {msg}\")",
             "        dbg = lambda msg: self._log_verbose(f\"[DEBUG] {msg}\")",
@@ -546,10 +640,10 @@ def main() -> None:
             "                except Exception:\n"
             "                    pass",
         ),
-    ])
+    ]))
 
     # 12. app/main_window_script.py: 新增 _log_verbose 並降級血藍數值刷屏
-    patch_file("app/main_window_script.py", [
+    changed += int(patch_file("app/main_window_script.py", [
         (
             "    def _log_script(self, text: str) -> None:\n"
             "        # 可能由脚本线程调用，统一通过信号切回 GUI 线程\n"
@@ -577,10 +671,10 @@ def main() -> None:
             "                else:\n"
             "                    self._log_verbose(f\"[吃药] {title} 色条：{new_pct:.0f}%\")",
         ),
-    ])
+    ]))
 
     # 13. app/main_window_minimap.py: 靜默 [全图·画布]/[全图·参考]/[全图·对齐]/[全图·采集]/[地图·插桩]
-    patch_file("app/main_window_minimap.py", [
+    changed += int(patch_file("app/main_window_minimap.py", [
         (
             "                self._log_script(\n"
             "                    f\"[全图·参考] score={score:.3f} 双峰间隔=\"\n"
@@ -653,10 +747,10 @@ def main() -> None:
             "                f\"[地图·插桩] 信号触发 index={combo.currentIndex()} \"\n"
             "                f\"data={combo.currentData()!r} text={combo.currentText()!r}\")",
         ),
-    ])
+    ]))
 
     # 14. app/main_window_capture.py: 靜默 [预览] 與正常 FPS 刷屏，並持久化 ui_verbose_log
-    patch_file("app/main_window_capture.py", [
+    changed += int(patch_file("app/main_window_capture.py", [
         (
             "            # 全图巡路驻留点拟人化（A+B）：同样透传，避免界面保存把外部改值重置\n"
             "            **{name: self.key_config.get(name, DEFAULT_KEY_CONFIG[name])\n"
@@ -719,11 +813,27 @@ def main() -> None:
             "        else:\n"
             "            self._log_verbose(line)",
         ),
-    ])
+    ]))
 
-    print("ALL 14 FILES PATCHED AND COMPILED SUCCESSFULLY.")
-    if "--verify" in sys.argv:
+    return changed
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="套用標定停寫、關閉卷軸截圖、精簡日誌與 75% 順路多走補丁")
+    parser.add_argument("--verify", action="store_true", help="套用後執行 fullmap_motion 自檢與針對性斷言")
+    parser.add_argument("--push", action="store_true", help="將修改後的 14 個檔案以單次原子提交推送至 GitHub")
+    parser.add_argument("--token", default=os.environ.get("GITHUB_TOKEN", ""), help="GitHub PAT（或設 GITHUB_TOKEN 環境變數）")
+    parser.add_argument("--owner", default="sakaliliqu")
+    parser.add_argument("--repo", default="sakalili")
+    parser.add_argument("--branch", default="refactor/split-monoliths")
+    args = parser.parse_args()
+
+    changed = apply_all()
+    print(f"DONE: 14 files checked & compiled ({changed} updated).")
+    if args.verify:
         run_verify()
+    if args.push:
+        push_to_github(args.owner, args.repo, args.branch, args.token)
 
 
 if __name__ == "__main__":
