@@ -131,6 +131,7 @@ def build_state(hp, mp, hp_zone_set: bool, mp_zone_set: bool,
 
 
 _VITAL_JSON_BACKUP_S = 1.0
+_VITAL_JSON_BACKUP_ENABLED = os.environ.get("YSD_JSON_BACKUP", "").strip().lower() in ("1", "true", "yes", "on")
 _VITAL_LAST_DISK_AT: dict[str, float] = {}
 
 
@@ -139,6 +140,8 @@ def write_state(payload: dict, path: str | None = None) -> None:
     from . import shm_ipc as _shm_ipc
     target = path or vital_state_path()
     shm_ok = _shm_ipc.write_channel(target, payload, size=32768)
+    if shm_ok and not _VITAL_JSON_BACKUP_ENABLED:
+        return
     now = time.monotonic()
     if shm_ok and (now - _VITAL_LAST_DISK_AT.get(target, 0.0)) < _VITAL_JSON_BACKUP_S:
         return

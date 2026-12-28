@@ -1577,6 +1577,18 @@ def _publish_realme_final(snap, source, box, truth, facing=None) -> None:
                               else None)}
         path = os.path.join(os.path.dirname(_KEY_CONFIG_PATH),
                             "realme_final_selection.json")
+        shm_ok = False
+        try:
+            from app import shm_ipc as _shm_ipc
+            shm_ok = bool(_shm_ipc.write_channel(path, payload, size=8192))
+        except Exception:
+            shm_ok = False
+        if shm_ok:
+            return
+        now_d = time.monotonic()
+        if now_d - float(getattr(_publish_realme_final, "_disk_at", 0.0)) < 0.25:
+            return
+        _publish_realme_final._disk_at = now_d
         tmp = "%s.%d.tmp" % (path, os.getpid())
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False)

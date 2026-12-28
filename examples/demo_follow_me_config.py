@@ -629,11 +629,27 @@ def _um_state():
         return None
     global _UM_LAST_GOOD
     data = None
+    shm_hit = False
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+        from app import shm_ipc as _shm_ipc
+        got = _shm_ipc.read_channel(
+            path, last_seq=getattr(_um_state, "_shm_seq", None))
+        if got is not None:
+            seq, got_data = got
+            shm_hit = True
+            if got_data is _shm_ipc.UNCHANGED:
+                data = _UM_LAST_GOOD
+            elif isinstance(got_data, dict):
+                _um_state._shm_seq = seq
+                data = got_data
     except Exception:
-        data = _UM_LAST_GOOD
+        shm_hit = False
+    if not shm_hit:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            data = _UM_LAST_GOOD
     if not isinstance(data, dict):
         return None
     _UM_LAST_GOOD = data
@@ -730,6 +746,14 @@ def _ptr_trail_flush(state, force: bool = False) -> None:
         state["ptr_trail_session"] = time.time()
     payload = {"session": float(state.get("ptr_trail_session") or 0.0),
                "ts": time.time(), "points": trail}
+    shm_ok = False
+    try:
+        from app import shm_ipc as _shm_ipc
+        shm_ok = bool(_shm_ipc.write_channel(path, payload, size=65536))
+    except Exception:
+        shm_ok = False
+    if shm_ok:
+        return
     try:
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -802,8 +826,8 @@ def _ptr_load_seed(info):
         return None
 
 
-def _ptr_save(state, info=None) -> None:
-    """记录当前指针模型落点，供下次启动续接（跨进程连续）。
+def _ptr_save(state, info=None, force: bool = False) -> None:
+    """记录当前指针模型落点，供下次启动续接（带 2s + 8px 去重节流，防高频写盘）。
 
     有 client_rect 时同时写归一化 u,v（推荐，跨窗口尺寸可复用）。
     """
@@ -814,9 +838,16 @@ def _ptr_save(state, info=None) -> None:
         y = float(state.get("ptr_y"))
     except (TypeError, ValueError):
         return
+    now_s = time.monotonic()
+    prev_sv = state.get("_ptr_save_last")
+    if (not force and isinstance(prev_sv, tuple) and len(prev_sv) == 3
+            and (now_s - prev_sv[0]) < 2.0
+            and math.hypot(x - prev_sv[1], y - prev_sv[2]) < 8.0):
+        return
     path = _ptr_state_path()
     if not path:
         return
+    state["_ptr_save_last"] = (now_s, x, y)
     payload = {"x": round(x, 2), "y": round(y, 2), "ts": time.time()}
     rect = _ptr_client_rect(info)
     if rect is not None:

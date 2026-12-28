@@ -240,6 +240,12 @@ class MainWindow(MainWindowUIMixin, MainWindowCaptureMixin, MainWindowMinimapMix
         self._log_module_filter = ""
         self._log_buffer = deque(maxlen=3000)
         self._log_files: dict[str, str] = {}
+        self._log_disk_pending: dict[str, list[str]] = {}
+        self._log_disk_lines = 0
+        self._log_flush_timer = QTimer(self)
+        self._log_flush_timer.setInterval(2000)
+        self._log_flush_timer.timeout.connect(self._flush_log_files)
+        self._log_flush_timer.start()
         if self._log_file:
             try:
                 _mod_dir = os.path.join(os.path.dirname(self._log_file), "modules")

@@ -1449,20 +1449,39 @@ class MainWindowIOMixin:
                     self.log_view.appendPlainText(line)
                 except Exception:
                     pass
-        # 同步落盘，便于排查（界面看不到日志框时也能取到）
-        path = getattr(self, "_log_file", "")
-        if path:
+        # 仅在开启「详细日志」或非刷屏行时入队批次落盘（每 2s 或满 64 行统一写一次，
+        # 不再每行 open/close 两次磁盘文件）
+        if self._is_verbose_log_enabled() or not self._is_noisy_log_line(line):
+            pending = getattr(self, "_log_disk_pending", None)
+            if pending is None:
+                pending = self._log_disk_pending = {}
+            path = getattr(self, "_log_file", "")
+            if path:
+                pending.setdefault(path, []).append(line)
+            mpath = getattr(self, "_log_files", {}).get(mod, "")
+            if mpath:
+                pending.setdefault(mpath, []).append(line)
+            self._log_disk_lines = int(getattr(self, "_log_disk_lines", 0)) + 1
+            if self._log_disk_lines >= 64:
+                self._flush_log_files()
+
+    def _flush_log_files(self) -> None:
+        """把内存日志队列按文件一次性追加落盘，并附带运行期 2MB 自动轮替。"""
+        pending = getattr(self, "_log_disk_pending", None)
+        if not pending:
+            self._log_disk_lines = 0
+            return
+        items = list(pending.items())
+        pending.clear()
+        self._log_disk_lines = 0
+        for fpath, lines in items:
+            if not fpath or not lines:
+                continue
             try:
-                with open(path, "a", encoding="utf-8") as f:
-                    f.write(line + "\n")
-            except Exception:
-                pass
-        # 按模块单独落盘（logs/modules/*.log）
-        mpath = getattr(self, "_log_files", {}).get(mod, "")
-        if mpath:
-            try:
-                with open(mpath, "a", encoding="utf-8") as f:
-                    f.write(line + "\n")
+                if os.path.isfile(fpath) and os.path.getsize(fpath) > 2 * 1024 * 1024:
+                    os.replace(fpath, fpath + ".old")
+                with open(fpath, "a", encoding="utf-8") as fh:
+                    fh.write("\n".join(lines) + "\n")
             except Exception:
                 pass
 
@@ -1594,6 +1613,12 @@ class MainWindowIOMixin:
             pass
         try:
             _flush_minimap()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "_log_flush_timer"):
+                self._log_flush_timer.stop()
+            self._flush_log_files()
         except Exception:
             pass
         super().closeEvent(event)

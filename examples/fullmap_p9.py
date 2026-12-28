@@ -263,11 +263,14 @@ def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str,
         "ts": time.time(),
     }
     out_path = os.path.join(out_dir, "patrol_path.json")
+    shm_ok = False
     try:
         from app import shm_ipc as _shm_ipc
-        _shm_ipc.write_channel(out_path, payload, size=16384)
+        shm_ok = bool(_shm_ipc.write_channel(out_path, payload, size=16384))
     except Exception:
-        pass
+        shm_ok = False
+    if shm_ok and os.environ.get("YSD_JSON_BACKUP", "").strip().lower() not in ("1", "true", "yes", "on"):
+        return
     try:
         tmp = out_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:

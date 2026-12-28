@@ -41,25 +41,38 @@ def _minimap_demand_hz(state, mode) -> float:
 
 
 def _publish_minimap_demand(state, hz: float) -> None:
-    """把帧率需求 + realme 锚点门控椭圆原子写盘（0.1s 节流）。"""
+    """把帧率需求 + realme 锚点门控椭圆优先写入共享内存（SHM 正常时零写盘）。"""
     now = time.monotonic()
     hz = float(hz)
     prev = float(state.get("mm_demand_hz") or 0.0)
     gate = state.get("rp_gate")
     gatev = ([round(float(v), 1) for v in gate]
              if gate is not None and len(gate) == 4 else None)
-    if (abs(prev - hz) < 0.1
-            and gatev == (state.get("mm_demand_gate") or None)
-            and now - float(state.get("mm_demand_at") or 0.0) < 0.1):
+    same = (abs(prev - hz) < 0.1 and gatev == (state.get("mm_demand_gate") or None))
+    last_at = float(state.get("mm_demand_at") or 0.0)
+    if same and (now - last_at) < 1.0:
+        return
+    if not same and (now - last_at) < 0.10:
         return
     state["mm_demand_hz"] = hz
     state["mm_demand_gate"] = gatev
     state["mm_demand_at"] = now
+    payload = {"minimap_hz": hz, "realme_gate": gatev, "updated_at": time.time()}
+    shm_ok = False
+    try:
+        from app import shm_ipc as _shm_ipc
+        shm_ok = bool(_shm_ipc.write_channel(_MINIMAP_DEMAND_PATH, payload, size=8192))
+    except Exception:
+        shm_ok = False
+    if shm_ok:
+        return
+    if now - float(state.get("mm_demand_disk_at") or 0.0) < 0.50:
+        return
+    state["mm_demand_disk_at"] = now
     try:
         tmp = _MINIMAP_DEMAND_PATH + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"minimap_hz": hz, "realme_gate": gatev,
-                       "updated_at": time.time()}, fh)
+            json.dump(payload, fh)
         os.replace(tmp, _MINIMAP_DEMAND_PATH)
     except OSError:
         return

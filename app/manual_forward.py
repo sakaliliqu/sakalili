@@ -465,7 +465,8 @@ class ManualForwarder:
                     continue
                 self._last_xy = xy
                 now_m = time.monotonic()
-                if now_m - self._handoff_at >= 1.0:
+                if (now_m - self._handoff_at >= 3.0
+                        and xy != getattr(self, "_last_handoff_xy", None)):
                     self._handoff_at = now_m
                     self._save_cursor_handoff()
                 self._tick_button_holds()
@@ -541,6 +542,7 @@ class ManualForwarder:
                 "source": "manual_forward",
                 "ts": time.time(),
             }
+            self._last_handoff_xy = (nx, ny)
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(data, fh)

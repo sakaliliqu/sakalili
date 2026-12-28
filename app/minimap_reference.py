@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 
 import cv2
 import numpy as np
@@ -234,23 +235,28 @@ class MinimapReference:
 
 
 # ---------------------------------------------------------------------- #
-_CACHE = {"key": None, "obj": None}
+_CACHE = {"key": None, "obj": None, "checked_at": 0.0}
+_MTIME_CHECK_INTERVAL_S = 2.0
 
 
 def get_reference(map_id: str):
-    """按 map_id 取（并缓存）参考图；换图或参考图重建后自动重新加载。"""
+    """按 map_id 取（并缓存）参考图；换图或参考图重建后自动重新加载（mtime 2s 限频）。"""
     key = str(map_id or "")
     if not key:
         _CACHE["key"] = None
         _CACHE["obj"] = None
+        _CACHE["checked_at"] = 0.0
         return None
+    now = time.monotonic()
     if _CACHE["key"] != key:
         _CACHE["key"] = key
         _CACHE["obj"] = MinimapReference(key)
+        _CACHE["checked_at"] = now
     obj = _CACHE["obj"]
-    # 参考图被离线重建（同 map_id，文件 mtime 变化）时自动重载，
-    # 不用重启程序就能吃到新拼出来的参考图
-    if obj is not None:
+    # 参考图被离线重建（同 map_id，文件 mtime 变化）时自动重载；
+    # 2s 限频避免 60fps 下每帧都对磁盘做 stat。
+    if obj is not None and (now - float(_CACHE.get("checked_at") or 0.0)) >= _MTIME_CHECK_INTERVAL_S:
+        _CACHE["checked_at"] = now
         try:
             png = os.path.join(obj._dir, f"minimap_ref_{key}.png")
             m = float(os.path.getmtime(png)) if os.path.isfile(png) else 0.0

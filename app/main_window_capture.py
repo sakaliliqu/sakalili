@@ -1983,15 +1983,32 @@ class MainWindowCaptureMixin:
         self._um_pause_check_at = now
         active = False
         data = None
+        um_path = os.path.join(app_dir(), "um_state.json")
+        shm_hit = False
         try:
-            with open(os.path.join(app_dir(), "um_state.json"),
-                      encoding="utf-8") as fh:
-                data = json.load(fh)
-            self._um_gate_last = data
-        except (OSError, ValueError, TypeError):
-            # 宿主原子替换写入时文件可能被瞬时占用：沿用上一次成功读到的状态，
-            # 由 ts 超时判定是否真的掉线，避免单次读失败造成暂停/恢复抖动。
-            data = getattr(self, "_um_gate_last", None)
+            from . import shm_ipc as _shm_ipc
+            got = _shm_ipc.read_channel(
+                um_path, last_seq=getattr(self, "_um_gate_shm_seq", None))
+            if got is not None:
+                seq, got_data = got
+                shm_hit = True
+                if got_data is _shm_ipc.UNCHANGED:
+                    data = getattr(self, "_um_gate_last", None)
+                elif isinstance(got_data, dict):
+                    self._um_gate_shm_seq = seq
+                    self._um_gate_last = got_data
+                    data = got_data
+        except Exception:
+            shm_hit = False
+        if not shm_hit:
+            try:
+                with open(um_path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                self._um_gate_last = data
+            except (OSError, ValueError, TypeError):
+                # 宿主原子替换写入时文件可能被瞬时占用：沿用上一次成功读到的状态，
+                # 由 ts 超时判定是否真的掉线，避免单次读失败造成暂停/恢复抖动。
+                data = getattr(self, "_um_gate_last", None)
         try:
             if isinstance(data, dict):
                 active = (bool(data.get("connected"))
@@ -2982,14 +2999,45 @@ class MainWindowCaptureMixin:
             pass
 
     def _final_realme_display_det(self):
-        """读取挂机脚本最终采用的主角色框；过期或无效时不显示。"""
+        """读取挂机脚本最终采用的主角色框（优先 SHM，回退 JSON）；过期或无效时不显示。"""
         path = os.path.join(app_dir(), "realme_final_selection.json")
+        data = None
         try:
-            age = time.time() - os.path.getmtime(path)
-            if age > 0.8 or age < -2.0:
+            from . import shm_ipc as _shm_ipc
+            got = _shm_ipc.read_channel(
+                path, last_seq=getattr(self, "_final_realme_shm_seq", None))
+            if got is not None:
+                seq, got_data = got
+                if got_data is _shm_ipc.UNCHANGED:
+                    data = getattr(self, "_final_realme_shm_data", None)
+                elif isinstance(got_data, dict):
+                    self._final_realme_shm_seq = seq
+                    self._final_realme_shm_data = got_data
+                    data = got_data
+                if isinstance(data, dict):
+                    age = time.time() - float(data.get("ts") or 0.0)
+                    if age > 0.8 or age < -2.0:
+                        return None
+                else:
+                    return None
+        except Exception:
+            data = None
+        try:
+            if data is None:
+                st = os.stat(path)
+                age = time.time() - st.st_mtime
+                if age > 0.8 or age < -2.0:
+                    return None
+                key = (st.st_mtime_ns, st.st_size)
+                if key == getattr(self, "_final_realme_file_key", None):
+                    data = getattr(self, "_final_realme_file_data", None)
+                else:
+                    with open(path, "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                    self._final_realme_file_key = key
+                    self._final_realme_file_data = data
+            if not isinstance(data, dict):
                 return None
-            with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
             box = data.get("xyxy")
             if not isinstance(box, (list, tuple)) or len(box) != 4:
                 return None
@@ -3579,10 +3627,34 @@ class MainWindowCaptureMixin:
         display = getattr(self, "display", None)
         if display is None:
             return
+        path = os.path.join(app_dir(), "pointer_trail.json")
+        payload = None
+        shm_hit = False
         try:
-            path = os.path.join(app_dir(), "pointer_trail.json")
-            with open(path, "r", encoding="utf-8") as fh:
-                payload = json.load(fh)
+            from . import shm_ipc as _shm_ipc
+            got = _shm_ipc.read_channel(
+                path, last_seq=getattr(self, "_ptr_trail_shm_seq", None))
+            if got is not None:
+                seq, got_data = got
+                shm_hit = True
+                if got_data is _shm_ipc.UNCHANGED:
+                    return
+                if isinstance(got_data, dict):
+                    self._ptr_trail_shm_seq = seq
+                    payload = got_data
+        except Exception:
+            shm_hit = False
+        try:
+            if not shm_hit:
+                st = os.stat(path)
+                fkey = (st.st_mtime_ns, st.st_size)
+                if fkey == getattr(self, "_ptr_trail_file_key", None):
+                    return
+                with open(path, "r", encoding="utf-8") as fh:
+                    payload = json.load(fh)
+                self._ptr_trail_file_key = fkey
+            if not isinstance(payload, dict):
+                return
             ts = float(payload.get("ts") or 0.0)
             raw = payload.get("points") or []
         except (OSError, ValueError, TypeError):

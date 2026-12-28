@@ -89,7 +89,10 @@ def _attack_mouse_stat(state, dist: float, steps: int,
 def _attack_mouse_log(state, mm, kind: str, x0: float, y0: float,
                       x1: float, y1: float, dist: float, steps: int,
                       dur_ms: float, arrived: bool) -> None:
-    """每次攻击期鼠标动作追加一行 CSV，供事后统计起点/落点/耗时/到位率。"""
+    """攻击期鼠标动作统计；默认不再追加写 outputs/attack_mouse.csv（设 attack_mouse_csv_enabled=True 开启）。"""
+    _attack_mouse_stat(state, dist, steps, dur_ms, arrived)
+    if not bool(CONFIG.get("attack_mouse_csv_enabled", False)):
+        return
     path = _attack_mouse_csv_path()
     if not path:
         return
@@ -112,7 +115,6 @@ def _attack_mouse_log(state, mm, kind: str, x0: float, y0: float,
                 "" if track is None else str(track)))
     except Exception:
         return
-    _attack_mouse_stat(state, dist, steps, dur_ms, arrived)
 
 
 def _attack_mouse_tick(state, snap, mm, now) -> None:
