@@ -108,8 +108,8 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
             state["dl_dbg_mm_t0"] = now
         elif now - _mm_t0 >= 10.0:
             _fps10 = state["dl_dbg_mm_frames"] / max(0.001, now - _mm_t0)
-            log(f"[双层挂机][诊断] 小地图实际 {_fps10:.1f} FPS"
-                f"（{state['dl_dbg_mm_frames']} 帧 / {now - _mm_t0:.1f}s）")
+            _diag(f"[双层挂机][诊断] 小地图实际 {_fps10:.1f} FPS"
+                  f"（{state['dl_dbg_mm_frames']} 帧 / {now - _mm_t0:.1f}s）")
             state["dl_dbg_mm_t0"] = now
             state["dl_dbg_mm_frames"] = 0
 
@@ -130,13 +130,13 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                 _jfy = state.get("dl_dbg_jump_y0")
                 _rise_px = (float(_jfy) - me_cy) if _jfy is not None else 0.0
                 _rm = _rope_info[0] if _rope_info else None
-                log(f"[双层挂机][诊断] 跳后帧"
-                    f" t={now - float(state.get('dl_dbg_jump_t0') or now):.2f}s"
-                    f" me=({me_cx:.1f},{me_cy:.1f}) rise={_rise_px:+.1f}px"
-                    f" rope_top={(_rm['top'] if _rm else -1):.1f}"
-                    f" rope_bot={(_rm['bot'] if _rm else -1):.1f}"
-                    f" latched={1 if state.get('dl_climb_latched') else 0}"
-                    f" phase={state.get('dl_phase')}")
+                _diag(f"[双层挂机][诊断] 跳后帧"
+                      f" t={now - float(state.get('dl_dbg_jump_t0') or now):.2f}s"
+                      f" me=({me_cx:.1f},{me_cy:.1f}) rise={_rise_px:+.1f}px"
+                      f" rope_top={(_rm['top'] if _rm else -1):.1f}"
+                      f" rope_bot={(_rm['bot'] if _rm else -1):.1f}"
+                      f" latched={1 if state.get('dl_climb_latched') else 0}"
+                      f" phase={state.get('dl_phase')}")
     # 当前层：优先按安全区 Y 判定（用户口径），没有安全区时退回绳子几何；
     # 连续 N 个新小地图帧一致才真正切换，避免边界处来回跳。
     layer_raw = _dl_layer(me_cy, safe_zones, ropes)
@@ -1661,14 +1661,14 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                          if jump_from_y is not None else "无")
             _rise_txt = ("%.1f" % (float(jump_from_y) - me_cy)
                          if jump_from_y is not None else "-")
-            log(f"[双层挂机] 抓绳诊断：region={rope_region} "
-                f"err={x_error:+.1f} x_ok={int(bool(_climb_x_ok))} "
-                f"anchor={int(bool(_anchor_ok))} "
-                f"me_cy={me_cy:.1f} from_y={_from_txt} rise={_rise_txt} "
-                f"rose={int(bool(grab_rose))} "
-                f"confirm={int(state.get('dl_climb_confirm') or 0)}/"
-                f"{confirm_frames} rose_n={int(state.get('dl_grab_rose_confirm') or 0)}/"
-                f"{grab_rose_need}")
+            _diag(f"[双层挂机] 抓绳诊断：region={rope_region} "
+                  f"err={x_error:+.1f} x_ok={int(bool(_climb_x_ok))} "
+                  f"anchor={int(bool(_anchor_ok))} "
+                  f"me_cy={me_cy:.1f} from_y={_from_txt} rise={_rise_txt} "
+                  f"rose={int(bool(grab_rose))} "
+                  f"confirm={int(state.get('dl_climb_confirm') or 0)}/"
+                  f"{confirm_frames} rose_n={int(state.get('dl_grab_rose_confirm') or 0)}/"
+                  f"{grab_rose_need}")
 
         _lock_by_map = (
             int(state.get("dl_climb_confirm") or 0) >= confirm_frames
@@ -2198,11 +2198,11 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
         if (state.get("dl_climb_latched")
                 and now - float(state.get("dl_climb_diag_at") or 0.0) >= 10.0):
             state["dl_climb_diag_at"] = now
-            log(f"[双层挂机][诊断] 爬绳中 me_cy={me_cy:.1f} latched=1 "
-                f"saw_mid={int(bool(state.get('dl_climb_saw_mid')))} "
-                f"姿态={state.get('realme_facing_model') or '无'} "
-                f"age={now - float(state.get('realme_facing_model_at') or 0.0):.2f}s "
-                f"mid_now={int(bool(_mid_now))}")
+            _diag(f"[双层挂机][诊断] 爬绳中 me_cy={me_cy:.1f} latched=1 "
+                  f"saw_mid={int(bool(state.get('dl_climb_saw_mid')))} "
+                  f"姿态={state.get('realme_facing_model') or '无'} "
+                  f"age={now - float(state.get('realme_facing_model_at') or 0.0):.2f}s "
+                  f"mid_now={int(bool(_mid_now))}")
         if (state.get("dl_climb_latched") and state.get("dl_climb_saw_mid")
                 and not _mid_now):
             if state.get("dl_mid_off_since") is None:

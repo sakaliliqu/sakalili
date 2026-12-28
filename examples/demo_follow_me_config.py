@@ -114,6 +114,23 @@ def _apply_external_key_config():
                 1.0, max(0.0, float(data.get("fullmap_roam_prob"))))
         except (TypeError, ValueError):
             pass
+    if "ui_verbose_log" in data:
+        _v = data.get("ui_verbose_log")
+        if isinstance(_v, str):
+            _v = _v.strip().lower() in ("1", "true", "yes", "on")
+        _v = bool(_v)
+        CONFIG["fullmap_verbose_log"] = _v
+        CONFIG["log_verbose"] = _v
+    if "fullmap_verbose_log" in data:
+        _v = data.get("fullmap_verbose_log")
+        if isinstance(_v, str):
+            _v = _v.strip().lower() in ("1", "true", "yes", "on")
+        CONFIG["fullmap_verbose_log"] = bool(_v)
+    if "fullmap_calib_record" in data:
+        _v = data.get("fullmap_calib_record")
+        if isinstance(_v, str):
+            _v = _v.strip().lower() in ("1", "true", "yes", "on")
+        CONFIG["fullmap_calib_record"] = bool(_v)
     # 2026-12-20：战斗接管结束后的观察停顿已按用户要求彻底去掉（CONFIG 恒为 (0,0)）。
     # 不再从 key_config.json 读 fullmap_interrupt_observe_s：主程序未重启时内存旧值
     # (0.25,0.7) 会被重新写回文件，脚本一启动又被覆盖回「观察 0.35~1.2s」。
@@ -668,9 +685,9 @@ def _um_mouse_latency(state, latency_ms: float) -> None:
         state["um_mouse_lat_log_at"] = now
         return
     avg = float(state.get("um_mouse_lat_sum") or 0.0) / n
-    log(f"[UM 鼠标] 时延（UM 帧到达→串口发出）{period:g}s：n={n} "
-        f"均值={avg:.1f}ms 最大={float(state.get('um_mouse_lat_max') or 0.0):.1f}ms"
-        "（只消费最新帧，不排队）")
+    _diag(f"[UM 鼠标] 时延（UM 帧到达→串口发出）{period:g}s：n={n} "
+          f"均值={avg:.1f}ms 最大={float(state.get('um_mouse_lat_max') or 0.0):.1f}ms"
+          "（只消费最新帧，不排队）")
     state["um_mouse_lat_n"] = 0
     state["um_mouse_lat_sum"] = 0.0
     state["um_mouse_lat_max"] = 0.0
@@ -1375,7 +1392,7 @@ def _human_stats_tick(now=None) -> None:
         _HST["t0"] = now
         if not _HST["cfg_logged"]:
             _HST["cfg_logged"] = True
-            log(_human_summary_text())
+            _diag(_human_summary_text())
         return
     if now - float(_HST["t0"]) < 30.0:
         return
@@ -2053,15 +2070,21 @@ def _fullmap_filter_action_types(graph, allow_jump_grab: bool,
 
 
 def _fullmap_log(msg: str) -> None:
-    """全图巡路分级日志：默认过滤高频子步调试日志（· [ / [全图·阶段] / [P9·状态]），
-    保留到达、闭环校验、战斗接管、恢复、告警与异常；设 fullmap_verbose_log=True 可全量输出。"""
+    """全图巡路分级日志：默认只保留关键信息（告警/异常/失败/三级恢复/闭环/遍历完成），
+    过滤常规巡路刷屏明细；界面勾选「详细日志」或设 fullmap_verbose_log=True 时全量输出。"""
     if not msg:
         return
     if not bool(CONFIG.get("fullmap_verbose_log", False)):
         s = str(msg)
         if (s.startswith("· [")
                 or s.startswith("[全图·阶段] ")
-                or s.startswith("[P9·状态] ")):
+                or s.startswith("[P9·状态] ")
+                or s.startswith("▶ 执行 ")
+                or s.startswith("[全图·路径] ")
+                or s.startswith("[全图·巡路] ✔ 到达 ")
+                or s.startswith("⚔️ [攻击优先中断]")
+                or s.startswith("[全图·恢复] 第一级")
+                or s.startswith("[全图·恢复] 第二级")):
             return
     log(msg)
 

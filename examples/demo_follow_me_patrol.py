@@ -2041,10 +2041,18 @@ def _fullmap_air_sample(snap, direction: int, phase: str) -> None:
         return
     lx = globals().get("_FULLMAP_LOCATOR")
     base = getattr(lx, "csv_path", None) or ""
-    if not base:
+    if not base or getattr(lx, "_air_csv_capped", False):
         return
     path = os.path.join(os.path.dirname(os.path.abspath(base)),
                         "fullmap_air_calib.csv")
+    max_bytes = int(getattr(lx, "max_csv_bytes", 20 * 1024 * 1024) or 0)
+    if max_bytes > 0:
+        try:
+            if os.path.exists(path) and os.path.getsize(path) >= max_bytes:
+                lx._air_csv_capped = True
+                return
+        except OSError:
+            pass
     loc = getattr(snap, "locator", None) or {}
     world = loc.get("world_pos") or [None, None]
 
@@ -2414,13 +2422,13 @@ def _fullmap_autopilot_step(state, mm, now):
             dwell_danger_radius=float(CONFIG.get("fullmap_dwell_danger_radius_px", 18.0)),
             dwell_repeat_shift=float(CONFIG.get("fullmap_dwell_repeat_shift_px", 20.0)),
             dwell_stay_prob=float(CONFIG.get("fullmap_dwell_stay_prob", 0.30)),
-            roam_prob=float(CONFIG.get("fullmap_roam_prob", 0.25)),
+            roam_prob=float(CONFIG.get("fullmap_roam_prob", 0.75)),
             interrupt_observe_s=CONFIG.get("fullmap_interrupt_observe_s", (0.0, 0.0)),
             non_blocking=bool(CONFIG.get("fullmap_non_blocking_motion", True)))
         state["fullmap_fsm"] = fsm
         state["fullmap_visited"] = fsm.visited
         state["fullmap_edge_fail"] = fsm.failures
-        log("[全图·五步] 黄点锁位 → 平台追踪 → 抓绳爬层 → 跳跃重算 → 特殊接管")
+        _diag("[全图·五步] 黄点锁位 → 平台追踪 → 抓绳爬层 → 跳跃重算 → 特殊接管")
 
     # OBSERVE 允许黄点/平台暂时未知，由状态机明确进 RECOVER，而不是静默 return。
     observation = {
@@ -2499,10 +2507,8 @@ def _patrol_tick(state, snap, mm, settings) -> None:
         # 空 xspan 当成「横向极差 0.00 → 无效」误报一条。
         state["fullmap_walk"] = {"i": 0, "done": True, "key": None,
                                  "checked": True, "skipped": True}
-        _log_once_platform(
-            "fullmap_calib_skip",
-            "[全图·标定] 已跳过标定步（沿用已有标定数据 %s）"
-            % (CONFIG.get("fullmap_calib_csv") or "-"))
+        _diag("[全图·标定] 已跳过标定步（沿用已有标定数据 %s）"
+              % (CONFIG.get("fullmap_calib_csv") or "-"))
 
     pos = _realme_me_pos(mm)
     if pos is None:
@@ -2527,8 +2533,12 @@ def _patrol_tick(state, snap, mm, settings) -> None:
 
     if _FULLMAP_LOCATOR is None:
         csv_path = None
+        _calib_write = bool(
+            CONFIG.get("fullmap_calib_record", False)
+            or CONFIG.get("fullmap_calib_walk", False)
+        )
         name = str(CONFIG.get("fullmap_calib_csv") or "").strip()
-        if name:
+        if _calib_write and name:
             base = os.path.normpath(os.path.join(
                 os.path.dirname(os.path.abspath(__file__)), ".."))
             csv_path = os.path.join(base, name)

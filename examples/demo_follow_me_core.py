@@ -466,7 +466,7 @@ CONFIG = {
     "fullmap_dynamic_node_threshold": 6,
     "fullmap_dynamic_retry_s": 600.0,
     "fullmap_dwell_s": (0.0, 0.0),       # 用户要求取消平台驻留：到台直接遍历下一平台（原 (0.25,1.0) 短驻留保留为可配）
-    "fullmap_roam_prob": 0.25,           # 到台后偶尔顺路在当前平台多走半段路的概率（0=关闭）
+    "fullmap_roam_prob": 0.75,           # 到台后顺路往平台空间较大一侧多走半段路的概率（75%，0=关闭）
     # 全图巡路 · 驻留点拟人化（A+B）：#19 起默认 "arrival_bias"（到达偏置随机驻留 + 前瞻下一动作站位）；
     # 改回 "center" 则退回平台几何中心。
     "fullmap_dwell_point_mode": "arrival_bias",
@@ -532,6 +532,11 @@ CONFIG = {
     "attack_mouse_move_timeout_s": 1.2,       # 单次移动超时（未到位也记录落点）
     "attack_mouse_stat_s": 30.0,              # 统计汇总日志周期
     "fullmap_calib_csv": "fullmap_calib.csv",  # 标定采样文件（相对 outputs/）
+    # 日常挂机默认不持续追加写盘 fullmap_calib.csv / fullmap_air_calib.csv，
+    # 避免长时间运行文件无限增长；开启 fullmap_calib_walk 或手动改 True 时才落盘。
+    "fullmap_calib_record": False,
+    "fullmap_calib_max_bytes": 20 * 1024 * 1024,
+    "fullmap_verbose_log": False,
     # ---- 全图巡路 · 标定步：脚本自己走一趟，采带真实方向标签的加速度样本 ----
     # 只在一进入全图巡路时走一轮，走完自动停手并置 done，不会反复走动。
     # 挑平地、无怪、不靠墙的时候再开；走的过程中按 F12 急停会立刻松键。

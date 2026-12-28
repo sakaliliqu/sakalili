@@ -1630,7 +1630,7 @@ class MainWindowMinimapMixin:
             self._ref_log_key = key
             if now - float(getattr(self, "_ref_log_at", 0.0)) >= 0.5:
                 self._ref_log_at = now
-                self._log_script(
+                self._log_verbose(
                     f"[全图·参考] score={score:.3f} 双峰间隔="
                     f"{float(got.get('margin') or 0.0):.3f} "
                     f"canvas=({lx:.1f},{ly:.1f})面板px"
@@ -1686,7 +1686,7 @@ class MainWindowMinimapMixin:
             if src != prev_src:
                 self._scroll_align_log_at = now
                 if src == "clamp":
-                    self._log_script(
+                    self._log_verbose(
                         f"[全图·对齐] 贴边锚定 abs="
                         f"{float(res.get('abs') or 0.0):.1f}画布px"
                         f" edge={int(res.get('edge') or 0):+d}"
@@ -1694,7 +1694,7 @@ class MainWindowMinimapMixin:
                         f" 黄点=({float(dot_local[0]):.1f},"
                         f"{float(dot_local[1]):.1f})")
                 else:
-                    self._log_script(
+                    self._log_verbose(
                         f"[全图·对齐] 锚点失效，回到相对滚动"
                         f" rel={float(res.get('offset', [0.0, 0.0])[0]):.1f}面板px"
                         f" 黄点=({float(dot_local[0]):.1f},"
@@ -1753,7 +1753,7 @@ class MainWindowMinimapMixin:
                 # 变化门控：静止时偏移/黄点/世界坐标均不变，直接不写日志
                 if line != getattr(self, "_canvas_log_last", None):
                     self._canvas_log_last = line
-                    self._log_script(line)
+                    self._log_verbose(line)
         except Exception:
             pass
         try:
@@ -1764,7 +1764,7 @@ class MainWindowMinimapMixin:
                     time.strftime("%Y%m%d_%H%M%S"))
                 os.makedirs(out_dir, exist_ok=True)
                 self._scroll_cap_dir = out_dir
-                self._log_script(f"[全图·采集] 画布序列开始落盘：{out_dir}")
+                self._log_verbose(f"[全图·采集] 画布序列开始落盘：{out_dir}")
             idx = int(getattr(self, "_scroll_cap_n", 0))
             self._scroll_cap_n = idx + 1
             # 用 imencode + tofile 而不是 imwrite：项目路径含中文，imwrite 会静默失败
@@ -1884,7 +1884,7 @@ class MainWindowMinimapMixin:
         hits = [x for x in lib if q in x[2]][:50] if q else []
         # 插桩：搜索无命中时记录，定位「搜不到/下拉空」
         if q and not hits:
-            self._log_script(
+            self._log_verbose(
                 f"[地图·插桩] 搜索「{text}」无命中（词库 {len(lib)} 条，"
                 f"匹配键=街道+地图名小写子串）")
         combo.blockSignals(True)
@@ -1904,7 +1904,7 @@ class MainWindowMinimapMixin:
             return
         # 插桩：无论选中项是否有效都记录一次，用于定位「选了图但没生效」
         try:
-            self._log_script(
+            self._log_verbose(
                 f"[地图·插桩] 信号触发 index={combo.currentIndex()} "
                 f"data={combo.currentData()!r} text={combo.currentText()!r}")
         except Exception:

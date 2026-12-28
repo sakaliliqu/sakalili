@@ -733,6 +733,7 @@ class MainWindowCaptureMixin:
             # 避免界面上改个按键就把这些参数重置成默认值。
             **{name: self.key_config.get(name, DEFAULT_KEY_CONFIG[name])
                for name in HUMAN_CFG_FIELDS},
+            "ui_verbose_log": self._is_verbose_log_enabled(),
             # 全图巡路驻留点拟人化（A+B）：同样透传，避免界面保存把外部改值重置
             **{name: self.key_config.get(name, DEFAULT_KEY_CONFIG[name])
                for name in FULLMAP_DWELL_CFG_FIELDS},
@@ -3081,7 +3082,7 @@ class MainWindowCaptureMixin:
                 if now - self._realme_edge_log_at >= 5.0:
                     self._realme_edge_log_at = now
                     side = "上" if y1 <= 2.0 else "下"
-                    self._log_script(
+                    self._log_verbose(
                         f"[预览] realme 框贴住识别区域{side}边缘"
                         f"（y1={y1:.0f}, y2={y2:.0f}, 区域高={rh:.0f}）；"
                         "如频繁丢失请扩大识别区域")
@@ -3097,7 +3098,7 @@ class MainWindowCaptureMixin:
                 self._realme_hold_n += 1
                 if now - self._realme_hold_log_at >= 2.0:
                     self._realme_hold_log_at = now
-                    self._log_script(
+                    self._log_verbose(
                         f"[预览] realme 本帧未检出，短时保持上一次框"
                         f"（{int((now - last['t']) * 1000)}ms ≤ {hold_ms}ms）")
         show_payload = payload + [hold_add] if hold_add is not None else list(payload)
@@ -3122,7 +3123,7 @@ class MainWindowCaptureMixin:
                 cmax = self._realme_conf_max
             else:
                 cmin = avg = cmax = 0.0
-            self._log_script(
+            self._log_verbose(
                 f"[预览] realme 10s 统计：检出 {self._realme_seen}/{total}"
                 f"（{ratio:.0f}%），conf min/avg/max="
                 f"{cmin:.2f}/{avg:.2f}/{cmax:.2f}，"
@@ -3175,8 +3176,9 @@ class MainWindowCaptureMixin:
         line = (f"[识别] 实际 {actual:.1f} FPS（目标≥{cfg}，"
                 f"推理 {infer:.1f}ms）")
         if actual < cfg * 0.8:
-            line += "，推理跟不上（瓶颈=GPU/模型）"
-        self._log_script(line)
+            self._log_script(line + "，推理跟不上（瓶颈=GPU/模型）")
+        else:
+            self._log_verbose(line)
 
     def _refresh_attack_overlay(self) -> None:
         """按 realme 框 + 实时朝向 + 上/下/前方像素，在预览图上画攻击范围。

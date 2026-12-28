@@ -363,9 +363,9 @@ def main():
                 if safe_zones:
                     log(f"[安全区] 门控已启用：收到 {len(safe_zones)} 个安全区（mode={mode}），每帧检查黄菱形 X")
                 elif mode not in ("dual_layer", "multi_layer"):
-                    log(f"[安全区] 门控未启用：安全区仅双层/多层挂机生效（mode={mode}），不限制黄菱形位置")
+                    _diag(f"[安全区] 门控未启用：安全区仅双层/多层挂机生效（mode={mode}），不限制黄菱形位置")
                 else:
-                    log(f"[安全区] 门控未启用：safe_zones 为空或未传入（mode={mode}），不限制黄菱形位置")
+                    _diag(f"[安全区] 门控未启用：safe_zones 为空或未传入（mode={mode}），不限制黄菱形位置")
             # 双层挂机：角色在绳子上时 X 由绳子决定，暂停安全区 X 门控
             # （否则一越界就松掉 up 键，角色直接从绳子上掉下去）
             _on_rope_now = False
@@ -413,8 +413,8 @@ def main():
                         _zmin, _zmax = _safe_zone_x_range(safe_zones, me_cy)
                         contains = (_zmin is not None and _zmax is not None
                                     and _zmin <= me_cx <= _zmax)
-                        log(f"[安全区] 诊断：me_cx={me_cx:.1f} me_cy={me_cy:.1f} 安全区X范围="
-                            f"{' '.join(zones_info)} padding=0 包含={'是' if contains else '否'}")
+                        _diag(f"[安全区] 诊断：me_cx={me_cx:.1f} me_cy={me_cy:.1f} 安全区X范围="
+                              f"{' '.join(zones_info)} padding=0 包含={'是' if contains else '否'}")
                     # 按当前层的 Y 取该层安全区的 X 范围：两层地图边界不同，
                     # 取并集会让下层按上层的更宽边界多走一段、甚至走出边沿。
                     min_left, max_right = _safe_zone_x_range(safe_zones, me_cy)

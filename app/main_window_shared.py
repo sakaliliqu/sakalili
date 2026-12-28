@@ -73,7 +73,7 @@ from . import minimap_reference
 AUTOF_RECHECK_S = 10.0   # 自动框周期复检间隔（换地图/改分辨率后需要重识别）
 AUTOF_LOCK_SHIFT = 12    # 已有框时，位置偏移不超过它视为检测抖动，不换框
 AUTOF_LOCK_RATIO = 0.12  # 已有框时，尺寸变化不超过它视为抖动，不换框
-FULLMAP_SCROLL_CAPTURE = True    # 卷轴自拼接采集开关：采够素材后改 False
+FULLMAP_SCROLL_CAPTURE = False   # 卷轴自拼接采集开关：日常挂机默认关闭，避免 outputs/fullmap_scroll_seq 持续存图
 FULLMAP_SCROLL_DIR = "fullmap_scroll_seq"   # 画布序列落盘目录（outputs 下）
 FULLMAP_SCROLL_MIN_INTERVAL = 0.1          # 采集限频（秒），约 10fps
 

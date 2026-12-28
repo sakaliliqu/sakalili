@@ -55,6 +55,14 @@ class ShadowLocator:
         self.meas_floor = max(0.01, float(cfg.get("fullmap_meas_noise", 0.25)))
         self.csv_path = csv_path
         self._csv_ready = False
+        # 标定 CSV 安全体积上限（默认 20MB，0=不限），防止开启采样后忘记关闭撑爆磁盘
+        try:
+            self.max_csv_bytes = max(
+                0, int(cfg.get("fullmap_calib_max_bytes", 20 * 1024 * 1024) or 0))
+        except (TypeError, ValueError):
+            self.max_csv_bytes = 20 * 1024 * 1024
+        self._csv_capped = False
+        self._air_csv_capped = False
         # 换图时宿主可挂一个回调，用于清旧图 inner_box 与黄点模板缓存
         # （01 §8.1；定位器本身不持有这些缓存，只负责在正确时机通知）。
         self.cache_reset_fn = None
@@ -297,10 +305,18 @@ class ShadowLocator:
     def _append_csv(self, now, cx, cy, direction, saturated, raw, x, v, flag,
                     meta=None) -> None:
         """按伪代码 §12 落 12 类诊断列；缺字段留空，不臆造 0。"""
-        if not self.csv_path:
+        if not self.csv_path or self._csv_capped:
             return
         if now - self._last_csv_at < 0.04:      # 最多 25Hz，避免写盘过密
             return
+        if self.max_csv_bytes > 0:
+            try:
+                if (os.path.exists(self.csv_path)
+                        and os.path.getsize(self.csv_path) >= self.max_csv_bytes):
+                    self._csv_capped = True
+                    return
+            except OSError:
+                pass
         self._last_csv_at = now
         meta = meta or {}
         try:

@@ -1308,6 +1308,14 @@ class MainWindowUIMixin:
             "磁盘 ui.log 仍记录全量，各模块同时单独落盘到 outputs/logs/modules/")
         self.log_filter_combo.currentIndexChanged.connect(self._on_log_filter_changed)
         log_bar.addWidget(self.log_filter_combo)
+        self.log_verbose_check = QCheckBox("详细日志")
+        self.log_verbose_check.setChecked(
+            bool(self.key_config.get("ui_verbose_log", False)))
+        self.log_verbose_check.setToolTip(
+            "默认关闭：只保留关键信息、告警与异常，隐藏全图画布/参考/预览统计/FPS 等刷屏日志。\n"
+            "有需要时勾选即可立即显示详细日志，并同步影响下次启动的脚本日志。")
+        self.log_verbose_check.toggled.connect(self._on_log_verbose_toggled)
+        log_bar.addWidget(self.log_verbose_check)
         self.btn_clear_log = QPushButton("清除日志")
         self.btn_clear_log.setToolTip("只清空上方日志框的显示内容，不会删除磁盘上的日志文件")
         self.btn_clear_log.clicked.connect(self._clear_log)

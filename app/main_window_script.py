@@ -424,11 +424,11 @@ class MainWindowScriptMixin:
                     continue
                 stamps[key] = now
                 if new_cur is not None and new_max is not None:
-                    self._log_script(
+                    self._log_verbose(
                         f"[吃药] {title} OCR：{new_cur}/{new_max} → "
                         f"{new_pct:.0f}%（原文「{new.get('text')}」）")
                 else:
-                    self._log_script(f"[吃药] {title} 色条：{new_pct:.0f}%")
+                    self._log_verbose(f"[吃药] {title} 色条：{new_pct:.0f}%")
             elif new.get("text") and new.get("text") != old.get("text"):
                 if now - float(stamps.get(key + "_fail", 0.0)) < 5.0:
                     continue
@@ -767,6 +767,11 @@ class MainWindowScriptMixin:
     def _log_script(self, text: str) -> None:
         # 可能由脚本线程调用，统一通过信号切回 GUI 线程
         self.bridge.log.emit(f"{time.strftime('%H:%M:%S')} {text}")
+
+    def _log_verbose(self, text: str) -> None:
+        # 刷屏/调试日志：默认静默，勾选界面「详细日志」后才输出（跨线程安全）
+        if self._is_verbose_log_enabled():
+            self._log_script(text)
 
     def dropEvent(self, event) -> None:  # noqa: N802
         for url in event.mimeData().urls():

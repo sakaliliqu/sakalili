@@ -98,7 +98,7 @@ class MainWindowIOMixin:
             pass
     def _log_restored_selection(self) -> None:
         """恢复完成后打一条汇总，说明本次沿用了上次哪些选择。"""
-        dbg = lambda msg: self._log_script(f"[DEBUG] {msg}")
+        dbg = lambda msg: self._log_verbose(f"[DEBUG] {msg}")
         dbg(f"_log_restored_selection 被调用, region={bool(self.region)}")
         if not self.region:
             return
@@ -1366,20 +1366,74 @@ class MainWindowIOMixin:
                 return "识别画面"
         return "其他"
 
-    def _on_log_filter_changed(self, index: int) -> None:
-        """切换「日志模块」下拉：清屏并按当前缓冲重放该模块的行。"""
-        name = str(self.log_filter_combo.currentText() or "")
-        self._log_module_filter = "" if index <= 0 or name == "全部" else name
+    def _is_verbose_log_enabled(self) -> bool:
+        """跨线程安全读取详细日志开关：只读纯布尔属性，不直接访问 Qt 控件。"""
+        v = getattr(self, "_ui_verbose_log", None)
+        if v is not None:
+            return bool(v)
+        return bool(getattr(self, "key_config", {}).get("ui_verbose_log", False))
+
+    @staticmethod
+    def _is_noisy_log_line(line: str) -> bool:
+        """非关键/刷屏日志判定：未勾选「详细日志」时从界面隐藏。"""
+        s = str(line or "")
+        body = (s[9:] if len(s) >= 9 and s[2:3] == ":" and s[5:6] == ":" and s[8:9] == " "
+                else s)
+        noisy_prefixes = (
+            "[全图·画布]",
+            "[全图·参考]",
+            "[全图·对齐]",
+            "[全图·采集]",
+            "[全图·影子]",
+            "[全图·对照]",
+            "[全图·阶段]",
+            "[全图·路径]",
+            "[P9·状态]",
+            "[预览]",
+            "[DEBUG]",
+            "[地图·插桩]",
+            "· [",
+            "▶ 执行 ",
+        )
+        if body.startswith(noisy_prefixes):
+            return True
+        if body.startswith("[识别] 实际 ") and "推理跟不上" not in body:
+            return True
+        return False
+
+    def _on_log_verbose_toggled(self, checked: bool) -> None:
+        """切换「详细日志」开关：更新线程安全缓存、持久化并按新设置重放缓冲。"""
+        self._ui_verbose_log = bool(checked)
+        self.key_config["ui_verbose_log"] = bool(checked)
+        try:
+            save_key_config(self._collect_key_config())
+        except Exception:
+            pass
+        self._replay_log_view()
+
+    def _replay_log_view(self) -> None:
+        if not hasattr(self, "log_view"):
+            return
+        verbose = self._is_verbose_log_enabled()
+        mod_filter = getattr(self, "_log_module_filter", "")
         try:
             self.log_view.clear()
         except Exception:
             pass
         for line in list(getattr(self, "_log_buffer", ())):
-            if not self._log_module_filter or self._log_module_of(line) == self._log_module_filter:
+            if not verbose and self._is_noisy_log_line(line):
+                continue
+            if not mod_filter or self._log_module_of(line) == mod_filter:
                 try:
                     self.log_view.appendPlainText(line)
                 except Exception:
                     pass
+
+    def _on_log_filter_changed(self, index: int) -> None:
+        """切换「日志模块」下拉：清屏并按当前缓冲重放该模块的行。"""
+        name = str(self.log_filter_combo.currentText() or "")
+        self._log_module_filter = "" if index <= 0 or name == "全部" else name
+        self._replay_log_view()
 
     def _append_log(self, line: str) -> None:
         if not hasattr(self, "log_view"):
@@ -1389,11 +1443,12 @@ class MainWindowIOMixin:
             self._log_buffer.append(line)
         except Exception:
             pass
-        if not getattr(self, "_log_module_filter", "") or self._log_module_filter == mod:
-            try:
-                self.log_view.appendPlainText(line)
-            except Exception:
-                pass
+        if self._is_verbose_log_enabled() or not self._is_noisy_log_line(line):
+            if not getattr(self, "_log_module_filter", "") or self._log_module_filter == mod:
+                try:
+                    self.log_view.appendPlainText(line)
+                except Exception:
+                    pass
         # 同步落盘，便于排查（界面看不到日志框时也能取到）
         path = getattr(self, "_log_file", "")
         if path:
