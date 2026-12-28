@@ -6,8 +6,8 @@
 3. 精簡主介面與腳本日誌（隱藏全圖畫布/參考/預覽統計/FPS/DEBUG 等刷屏日誌，主介面新增「详细日志」勾選框，並使用執行緒安全的純布林快取）。
 4. 全圖巡路順路往平台空間較大一側多走半段的概率從 25% 提升為 75%。
 
-用法：
-  python tools/apply_calib_log_roam_patch.py --verify
+用法（放在 outputs/ 或 outputs/tools/ 皆可自動辨識專案根目錄）：
+  python apply_calib_log_roam_patch.py --verify
   python tools/apply_calib_log_roam_patch.py --verify --push --token <你的GitHub_PAT>
 """
 
@@ -26,7 +26,17 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+
+def _detect_root() -> Path:
+    here = Path(__file__).resolve().parent
+    for cand in (here, here.parent, Path.cwd()):
+        if ((cand / "app" / "key_config.py").is_file()
+                and (cand / "examples" / "fullmap_locator.py").is_file()):
+            return cand
+    return here.parent
+
+
+ROOT = _detect_root()
 
 PATCHED_FILES = [
     "app/main_window_shared.py",
@@ -49,7 +59,8 @@ PATCHED_FILES = [
 def patch_file(rel: str, replacements: list[tuple[str, str]]) -> bool:
     path = ROOT / rel
     if not path.is_file():
-        raise FileNotFoundError(f"找不到目標檔案：{path}（請確認此腳本放在 outputs/tools/ 目錄下）")
+        raise FileNotFoundError(
+            f"找不到目標檔案：{path}（請在 outputs/ 目錄執行，或將此腳本放在 outputs/ 或 outputs/tools/ 下）")
     orig = path.read_text(encoding="utf-8")
     text = orig
     for idx, (old, new) in enumerate(replacements, 1):
@@ -828,6 +839,7 @@ def main() -> None:
     parser.add_argument("--branch", default="refactor/split-monoliths")
     args = parser.parse_args()
 
+    print(f"[ROOT] {ROOT}")
     changed = apply_all()
     print(f"DONE: 14 files checked & compiled ({changed} updated).")
     if args.verify:
