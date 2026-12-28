@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from pathlib import Path
 
 
@@ -329,7 +330,7 @@ def apply_all() -> int:
         ),
     ]))
 
-    # 7. app/ugp1_bridge.py: _write_um_state 改走 shm_ipc（平時心跳與動作幀 0 寫盤，僅邊沿與斷開落盤）
+    # 7. app/ugp1_bridge.py: _write_um_state 改走 shm_ipc（平時心跳與動作幀 0 寫盤，僅邊沿變化落盤）
     changed += int(patch_file("app/ugp1_bridge.py", [
         (
             "            tmp = self._um_path + \".tmp\"\n"
@@ -347,7 +348,7 @@ def apply_all() -> int:
             "                shm_ok = False\n"
             "            disk_edge = (bool(connected), bool(payload[\"in_minigame\"]),\n"
             "                         bool(payload[\"running\"]), str(payload[\"game_type\"]))\n"
-            "            need_disk = (not shm_ok) or (not connected) or (\n"
+            "            need_disk = (not shm_ok) or (\n"
             "                disk_edge != getattr(self, \"_um_last_disk_edge\", None))\n"
             "            if not need_disk:\n"
             "                return\n"
@@ -823,11 +824,28 @@ def apply_all() -> int:
     return changed
 
 
+def _ensure_pyside6_stub() -> None:
+    """無 GUI 依賴的 CI 環境補上最小 PySide6.QtCore 佔位，以便驗證 app.vitals。"""
+    try:
+        import PySide6.QtCore  # noqa: F401
+        return
+    except ImportError:
+        pass
+    ps6 = types.ModuleType("PySide6")
+    qtc = types.ModuleType("PySide6.QtCore")
+    qtc.QObject = object
+    qtc.Signal = lambda *a, **kw: None
+    ps6.QtCore = qtc
+    sys.modules["PySide6"] = ps6
+    sys.modules["PySide6.QtCore"] = qtc
+
+
 def run_verify() -> None:
     print("[VERIFY] Running examples/fullmap_motion.py ...")
     subprocess.run([sys.executable, str(ROOT / "examples" / "fullmap_motion.py")], check=True)
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(ROOT / "examples"))
+    _ensure_pyside6_stub()
     from app import live_results, minimap_state, shm_ipc, vitals
     import fullmap_p9
 
