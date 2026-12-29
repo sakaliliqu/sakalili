@@ -273,13 +273,13 @@ class _KeyboardAPI:
         ctrl_down = False
         a_down = False
         try:
-            ctrl_down = True
             core.key_down("ctrl")
+            ctrl_down = True
             self._api.sleep(0.025)
-            a_down = True
             if self._api.is_paused():
                 return
             self._api._core_or_stop().key_down("a")
+            a_down = True
             self._api.sleep(0.055)
         finally:
             if a_down:

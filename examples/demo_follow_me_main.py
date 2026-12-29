@@ -243,7 +243,7 @@ def main():
                 timed.release_due(state, force=True)
                 _release_inputs(state, "UM 测谎中，识别与挂机暂停")
                 _reset_jump_state(state, "UM 测谎中")
-                _reset_transient_combat_and_motion_state(state)
+                _reset_transient_combat_and_motion_state(state, reset_attack_stall=False)
                 state.pop("realme_still_since", None)
                 state.pop("realme_still_pos", None)
                 state.pop("ml_still_deadline", None)

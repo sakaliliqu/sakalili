@@ -347,6 +347,10 @@ def _um_set_suppress(state, on: bool) -> None:
         state["safety_pull_until"] = 0.0
     else:
         log("[抑制] 已解除（ESC 已按完）→ 恢复挂机")
+        # 测谎结束恢复挂机：同步重置停手计时与已告警标记，防止超 60s 告警后恢复首帧
+        # 立刻二次误报，同时保证后续真卡住时可重新触发告警。
+        state["last_attack_at"] = None
+        state["attack_stall_alerted"] = False
         # 小游戏期间走的是 UM 鼠标转发，退出后可能残留“按住”的鼠标键。
         # 在手机游戏里这等价于虚拟摇杆一直被按住，角色会自己朝一个方向走，
         # 最终走出平台边沿掉下去（日志实测：小游戏后 10 分钟起，2 小时内
@@ -1014,12 +1018,16 @@ def _z_release(state, reason="", immediate=False):
         state["ready_seq"] = None
 
 
-def _reset_transient_combat_and_motion_state(state) -> None:
+def _reset_transient_combat_and_motion_state(state, *, reset_attack_stall: bool = True) -> None:
     """P1-H5: 暂停/重连接管时清空追怪锁、瞬移待判、旧速度估计与追踪缓存，防止恢复首帧被旧状态拉扯。"""
     if not isinstance(state, dict):
         return
-    for _k in ("patrol_lock", "patrol_new", "patrol_tp_pending",
-               "speed_est", "plat_seq", "plat_me", "last_attack_at"):
+    keys = ["patrol_lock", "patrol_new", "patrol_tp_pending",
+            "speed_est", "plat_seq", "plat_me"]
+    if reset_attack_stall:
+        keys.append("last_attack_at")
+        state["attack_stall_alerted"] = False
+    for _k in keys:
         state[_k] = None
     for _k in ("attack_cadence", "combat_brain", "atk_break_at", "atk_break_until"):
         state.pop(_k, None)
@@ -2322,6 +2330,12 @@ def _fullmap_combat_motion(state, snap, mm, settings, decided) -> bool:
                 return True
         except Exception as exc:
             _log_once_platform("combat_tp_err", f"P8 瞬移预演不可用：{type(exc).__name__}: {exc}")
+    _fsm_cm = state.get("fullmap_fsm") if isinstance(state, dict) else None
+    if (_fsm_cm is not None and hasattr(_fsm_cm, "is_executing_async")
+            and _fsm_cm.is_executing_async()):
+        return False
+    if hasattr(mc, "clear_cancel"):
+        mc.clear_cancel()
     old_checker = mc.priority_interrupt_checker
     # 聚怪途中不能因“第一只怪刚进攻击圈”就停车；人工/测谎/外部接管仍然最高优先级。
     mc.priority_interrupt_checker = lambda: bool(
@@ -2425,6 +2439,15 @@ def _fullmap_jump_test_step(state, mm, now) -> None:
     if graph is None:
         return
     mc = _fullmap_get_motion(mm, state)
+    _fsm_jt = state.get("fullmap_fsm") if isinstance(state, dict) else None
+    if (_fsm_jt is not None and hasattr(_fsm_jt, "is_executing_async")
+            and _fsm_jt.is_executing_async()):
+        if hasattr(_fsm_jt, "cancel_async"):
+            _fsm_jt.cancel_async(timeout_s=0.3)
+        if _fsm_jt.is_executing_async():
+            return
+    if hasattr(mc, "clear_cancel"):
+        mc.clear_cancel()
     st = _FULLMAP_JUMP_TEST
 
     # 仍在绳上：先脱绳，不重复计成功
@@ -2749,6 +2772,15 @@ def _fullmap_jump_param_test_step(state, mm, now) -> None:
     st["lost_since"] = None
     bounds = (float(node.x_min), float(node.x_max))
     mc = _fullmap_get_motion(mm, state)
+    _fsm_jp = state.get("fullmap_fsm") if isinstance(state, dict) else None
+    if (_fsm_jp is not None and hasattr(_fsm_jp, "is_executing_async")
+            and _fsm_jp.is_executing_async()):
+        if hasattr(_fsm_jp, "cancel_async"):
+            _fsm_jp.cancel_async(timeout_s=0.3)
+        if _fsm_jp.is_executing_async():
+            return
+    if hasattr(mc, "clear_cancel"):
+        mc.clear_cancel()
     i = int(st["i"])
     mode = _FULLMAP_JUMP_PARAM_MODES[i % len(_FULLMAP_JUMP_PARAM_MODES)]
     log("[跳参测试] 试验 %d/%d 模式=%s（平台 P%d x[%.0f,%.0f]）"

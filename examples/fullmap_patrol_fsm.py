@@ -497,6 +497,11 @@ class PlatformPatrolFSM:
                 if _rs is None:
                     self._rope_stuck_since = now
                 elif now - float(_rs) >= ROPE_STUCK_S:
+                    if self.is_executing_async():
+                        self.phase = PatrolPhase.OBSERVE
+                        return
+                    if hasattr(self.motion, "clear_cancel"):
+                        self.motion.clear_cancel()
                     self._rope_stuck_since = now
                     if int(getattr(self, "_rope_escape_tries", 0)) < 1:
                         self._rope_escape_tries = 1
@@ -691,6 +696,10 @@ class PlatformPatrolFSM:
             self.edge = None
             self.stall_origin = None
             self._set_phase(PatrolPhase.OBSERVE, "取消后台非阻塞动作，保留路径待续")
+        # 仅当确认后台线程已彻底退出（含先前超时后自然退出）时复位取消标志，
+        # 防止后续战斗走位/安全位回位/跳抓测试被残留取消态截断；旧线程仍活时严禁清除。
+        if not self.is_executing_async() and hasattr(self.motion, "clear_cancel"):
+            self.motion.clear_cancel()
         return canceled
 
     def _finish_execute(self, edge, pid, ok: bool) -> None:
@@ -944,12 +953,20 @@ class PlatformPatrolFSM:
             # #15：回位点加 ±5px 随机抖动，不每次都回同一像素
             target = min(max(float(target) + random.uniform(-5.0, 5.0), lo), hi)
         self.log("· [安全位] P%d 重试前回到 x=%.1f" % (self.current_pid, float(target)))
+        if self.is_executing_async():
+            return False
+        if hasattr(self.motion, "clear_cancel"):
+            self.motion.clear_cancel()
         return bool(self.motion.walk_to_x(
             float(target), tolerance=ALIGN_TOL, timeout_sec=WALK_TIMEOUT,
             platform_bounds=(node.x_min, node.x_max), safe_margin=margin,
             speed_scale=0.5))
 
     def _recover(self) -> None:
+        if self.is_executing_async():
+            return
+        if hasattr(self.motion, "clear_cancel"):
+            self.motion.clear_cancel()
         edge = self.recovery_edge
         failures = int(self.failures.get(self._key(edge), 0)) if edge is not None else 0
         level = self.recovery_level + 1

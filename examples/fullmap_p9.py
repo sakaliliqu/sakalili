@@ -53,14 +53,11 @@ class P9Coordinator:
     # 切图与检测代次同步
     # ------------------------------------------------------------------ #
     def sync_generation(self, map_id: str = "", locator_gen: Optional[int] = None) -> int:
-        """同步地图 id 与宿主 locator generation，换图时自动推进代次并重置拾取目标。"""
+        """同步地图 id 与宿主 locator generation；宿主提供代次时以宿主为唯一权威源，避免本地多自增导致拒收新帧。"""
         mid = str(map_id or "").strip()
-        if mid and self._last_map_id and mid != self._last_map_id:
-            self.gen.bump(f"换图 {self._last_map_id}->{mid}")
+        map_changed = bool(mid and self._last_map_id and mid != self._last_map_id)
+        if map_changed:
             self._active_loot_id = None
-            self._log(f"[P9·代次] 切图 {self._last_map_id} → {mid}，generation={self.gen.value}")
-        if mid:
-            self._last_map_id = mid
         if locator_gen is not None:
             try:
                 g = int(locator_gen)
@@ -68,6 +65,12 @@ class P9Coordinator:
                     self.gen.value = g
             except (TypeError, ValueError):
                 pass
+        elif map_changed:
+            self.gen.bump(f"换图 {self._last_map_id}->{mid}")
+        if map_changed:
+            self._log(f"[P9·代次] 切图 {self._last_map_id} → {mid}，generation={self.gen.value}")
+        if mid:
+            self._last_map_id = mid
         return self.gen.value
 
     def is_stale_generation(self, batch_gen: Optional[int]) -> bool:

@@ -2493,6 +2493,24 @@ def _patrol_tick(state, snap, mm, settings) -> None:
         # 读到空 map_id 不能当成"换到无图"：否则标定步/统计每几秒重置一次
         # （实测 14:14~14:17 出现 20 条 "40000 → -" 抖动）。
         mid = str(state.get("fullmap_calibration_mid") or "").strip()
+    # 优先在 _patrol_tick 顶部同步宿主 generation 与 P9 代次（早于定位器更新与战斗探测）：
+    # 1) 切图首帧立刻淘汰旧图晚到 YOLO 检测批并清掉旧锚点/旧追踪缓存；
+    # 2) 避免战斗接管跳过 _fullmap_autopilot_step 时漏同步代次。
+    _loc_gen = loc.get("generation") if isinstance(loc, dict) else None
+    _old_gen = state.get("fullmap_generation")
+    _synced_gen = None
+    if _loc_gen is not None:
+        try:
+            _synced_gen = int(_loc_gen)
+        except (TypeError, ValueError):
+            _synced_gen = None
+    _p9_top = _fullmap_get_p9(state)
+    if _p9_top is not None and (mid or _synced_gen is not None):
+        _synced_gen = _p9_top.sync_generation(mid, _synced_gen)
+    if _synced_gen is not None:
+        if _old_gen is not None and _synced_gen > int(_old_gen):
+            _reset_after_teleport(state)
+        state["fullmap_generation"] = _synced_gen
     if state.get("fullmap_calibration_mid") != mid:
         previous_mid = state.get("fullmap_calibration_mid")
         state["fullmap_calibration_mid"] = mid
