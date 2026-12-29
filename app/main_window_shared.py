@@ -326,7 +326,7 @@ def zone_default_compressed(name: str, rect) -> bool:
 
 
 
-def apply_hud_mask(frame_rgb, rects, bottom_px: int = 0, fill: int = 114):
+def apply_hud_mask(frame_rgb, rects, bottom_px: int = 0, fill: int = 114, *, inplace: bool = False):
     """P3-H2：对送检外层帧副本遮挡 HUD 区域（小地图/血蓝条/底部快捷栏），避免误检。
 
     绝不原地修改调用方持有的 frame_rgb（预览/小地图/血蓝条仍读原始帧）。
@@ -350,7 +350,7 @@ def apply_hud_mask(frame_rgb, rects, bottom_px: int = 0, fill: int = 114):
         valid.append((0, fh - bp, fw, fh))
     if not valid:
         return frame_rgb
-    masked = frame_rgb.copy()
+    masked = frame_rgb if inplace else frame_rgb.copy()
     for x1, y1, x2, y2 in valid:
         masked[y1:y2, x1:x2] = fill
     return masked

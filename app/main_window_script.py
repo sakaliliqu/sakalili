@@ -367,12 +367,13 @@ class MainWindowScriptMixin:
             return
         self._vital_ocr_at = now
         self._vital_seq = int(getattr(self, "_vital_seq", 0)) + 1
+        need_bgr = (mode == "ocr")
         worker.submit({
             "seq": self._vital_seq,
             "mode": mode,
-            "color_order": "BGR",
-            "hp_crop": self._vital_zone_crop(frame, "hp_bar"),
-            "mp_crop": self._vital_zone_crop(frame, "mp_bar"),
+            "color_order": "BGR" if need_bgr else "RGB",
+            "hp_crop": self._vital_zone_crop(frame, "hp_bar", bgr=need_bgr),
+            "mp_crop": self._vital_zone_crop(frame, "mp_bar", bgr=need_bgr),
         })
 
     def _setup_vital_thread(self) -> None:

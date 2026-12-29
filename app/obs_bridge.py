@@ -31,6 +31,7 @@ from typing import Any
 from PySide6.QtCore import Signal
 
 from .coords import content_rect
+from .input_api import _rand_lognorm
 from .ugp1 import MSG_ENCRYPTED_DATA, MSG_HEARTBEAT
 from .ugp1_bridge import Ugp1Bridge, _human_mouse_cfg
 
@@ -540,14 +541,18 @@ class ObsBridge(Ugp1Bridge):
                 return
             self._esc_pending = True
         try:
-            delay = random.uniform(
-                float(cfg.get("bridge_esc_delay_s", [3.5, 6.5])[0]),
-                float(cfg.get("bridge_esc_delay_s", [3.5, 6.5])[1]))
-            hold_s = random.uniform(
-                float(cfg.get("bridge_esc_hold_ms", [30, 80])[0]),
-                float(cfg.get("bridge_esc_hold_ms", [30, 80])[1])) / 1000.0
+            _d_pair = cfg.get("bridge_esc_delay_s", [3.5, 6.5])
+            _d_lo, _d_hi = float(_d_pair[0]), float(_d_pair[1])
+            if _d_hi < _d_lo:
+                _d_lo, _d_hi = _d_hi, _d_lo
+            delay = _rand_lognorm((_d_lo + _d_hi) / 2.0, 0.35, _d_lo, _d_hi)
+            _h_pair = cfg.get("bridge_esc_hold_ms", [55, 110])
+            _h_lo, _h_hi = float(_h_pair[0]), float(_h_pair[1])
+            if _h_hi < _h_lo:
+                _h_lo, _h_hi = _h_hi, _h_lo
+            hold_s = _rand_lognorm((_h_lo + _h_hi) / 2.0, 0.35, _h_lo, _h_hi) / 1000.0
         except (TypeError, ValueError, IndexError):
-            delay, hold_s = 4.5, 0.05
+            delay, hold_s = 4.5, 0.075
         threading.Thread(target=self._esc_thread,
                          args=(delay, hold_s, reason),
                          daemon=True, name="ObsBridgeEsc").start()
@@ -580,8 +585,8 @@ class ObsBridge(Ugp1Bridge):
             return
         self.log.emit(f"[桥接] 租约结束（{reason}）→ 已按 ESC（物理串口，"
                       f"拟人化按住 {hold_s * 1000:.0f}ms）")
-        # 与脚本侧 UM 收尾一致：让弹窗先关闭再点，避免点到弹窗上
-        if self._stop.wait(random.uniform(0.10, 0.20)):
+        # 与脚本侧 UM 收尾一致：让弹窗先关闭再点，避免点到弹窗上（右偏对数正态）
+        if self._stop.wait(_rand_lognorm(0.145, 0.35, 0.10, 0.22)):
             return
         if not self._can_emit_input():
             return

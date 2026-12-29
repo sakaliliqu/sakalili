@@ -83,7 +83,7 @@ DEFAULT_KEY_CONFIG = {
     # 指令结束（end/断开/超时）后延迟随机时长按一次 ESC（拟人化按住）。
     "bridge_esc_enabled": True,
     "bridge_esc_delay_s": [3.5, 6.5],   # 结束→按 ESC 的等待时长（秒，随机）
-    "bridge_esc_hold_ms": [30, 80],     # ESC 按住时长（毫秒，随机）
+    "bridge_esc_hold_ms": [55, 110],    # ESC 按住时长（毫秒，右偏对数正态）
     # ESC 后点击（完全复刻脚本侧 UM 收尾）：识别区内随机走一段再点左键
     "bridge_esc_click_enabled": True,
     "bridge_esc_click_move_px": [30, 120],   # 随机移动距离（屏幕像素）
@@ -164,20 +164,20 @@ DEFAULT_KEY_CONFIG = {
     # 关闭即退回均匀分布与固定节拍。位置抖动/概率/相位不受影响。
     "human_lognorm_enabled": True,
     "realme_facing_ttl_s": 1.5,             # realme 后缀朝向有效期（秒）
-    # ---- 键盘节奏层（脚本读取；默认全部关闭，开启后仍单链路单次采样只做调制）----
-    "human_rhythm_enabled": False,          # 1/f 节奏慢漂移
+    # ---- 键盘节奏层（默认开启低风险高性价比项，burst 保持关闭防降效）----
+    "human_rhythm_enabled": True,           # 1/f 节奏慢漂移
     "human_rhythm_tau_s": 30.0,             # 漂移时间常数（秒）
-    "human_rhythm_range": [0.80, 1.25],     # 节奏因子波动范围
-    "human_burst_enabled": False,           # 爆发-停顿结构
+    "human_rhythm_range": [0.82, 1.22],     # 节奏因子波动范围
+    "human_burst_enabled": False,           # 爆发-停顿结构（默认关，避免拖慢效率）
     "human_burst_n": [3, 8],                # 爆发期操作次数
     "human_burst_pause_s": [0.5, 3.0],      # 长停顿时长（秒）
     "human_burst_prob": 0.65,               # 触发长停顿概率
-    "human_exgauss_enabled": False,         # 反应时 ex-Gaussian
-    "human_hick_enabled": False,            # Hick 律换目标犹豫
+    "human_exgauss_enabled": True,          # 反应时 ex-Gaussian
+    "human_hick_enabled": True,             # Hick 律换目标犹豫
     "human_hick_a_s": 0.12,
     "human_hick_b_s": 0.06,
-    "human_release_jitter_ms": 0,           # 松键时点抖动（0=关闭）
-    "human_combo_gap_ms": 0,                # 组合键内时差（0=关闭）
+    "human_release_jitter_ms": [10, 30],    # 松键时点抖动（0=关闭，或 [lo, hi]）
+    "human_combo_gap_ms": 0,                # 组合键内时差（0=关闭，或 [lo, hi]）
     # ---- 鼠标增强拟人化（能力层 move_to_screen；与默认曲线对齐）----
     "um_min_jerk": True,                    # min-jerk 钟形速度剖面
     "um_ballistic": False,                  # 两阶段瞄准（弹道+修正，按需开启）
@@ -373,7 +373,19 @@ def _coerce(data) -> dict:
             continue
         _def = DEFAULT_KEY_CONFIG[_name]
         _v = data[_name]
-        if isinstance(_def, list):
+        if _name in ("human_release_jitter_ms", "human_combo_gap_ms"):
+            if isinstance(_v, (list, tuple)) and len(_v) >= 2:
+                try:
+                    _a, _b = float(_v[0]), float(_v[1])
+                    if math.isfinite(_a) and math.isfinite(_b):
+                        _a, _b = max(0.0, min(500.0, _a)), max(0.0, min(500.0, _b))
+                        out[_name] = [_a, _b] if _a <= _b else [_b, _a]
+                except (TypeError, ValueError):
+                    pass
+            elif isinstance(_v, (int, float)) and not isinstance(_v, bool):
+                if math.isfinite(float(_v)):
+                    out[_name] = max(0.0, min(500.0, float(_v)))
+        elif isinstance(_def, list):
             if isinstance(_v, (list, tuple)):
                 _clean_list = []
                 _bad = False

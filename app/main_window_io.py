@@ -1553,6 +1553,11 @@ class MainWindowIOMixin:
     # ------------------------------------------------------------------ #
     def _update_coords(self) -> None:
         x, y = cursor_pos()
+        origin = self._outer_origin_screen() if self.region is not None else None
+        key = (x, y, self.region, origin)
+        if key == getattr(self, "_coord_last_key", None):
+            return
+        self._coord_last_key = key
         self.coord_abs.setText(f"绝对坐标   X {x:>5}   Y {y:>5}")
         if self.region is None:
             self.coord_rel.setText("区域内     X ----   Y ----   （未设置区域）")

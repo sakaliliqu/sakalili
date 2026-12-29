@@ -939,6 +939,9 @@ def _ptr_jitter(state, cx: float, cy: float, rect, frame, arrive_px: float) -> N
     else:
         period = max(0.03, float(_jspec) / 1000.0)
     now = time.monotonic()
+    # 静止休眠段：连续微抖 1~3 次后自然停手 1.5~5.0s，避免每 100ms 持续机械抖动
+    if now < float(state.get("ptr_jitter_rest_until") or 0.0):
+        return
     if now - float(state.get("ptr_jitter_at") or 0.0) < period:
         return
     state["ptr_jitter_at"] = now
@@ -951,6 +954,13 @@ def _ptr_jitter(state, cx: float, cy: float, rect, frame, arrive_px: float) -> N
         if mouse.move_to_screen(int(round(jx)), int(round(jy)), rect, frame,
                                 **_um_move_kwargs()):
             state["ptr_x"], state["ptr_y"] = jx, jy
+            _rem = int(state.get("ptr_jitter_burst_rem") or 0)
+            if _rem <= 0:
+                _rem = random.randint(1, 3)
+            _rem -= 1
+            state["ptr_jitter_burst_rem"] = _rem
+            if _rem <= 0:
+                state["ptr_jitter_rest_until"] = now + _rand_s((1.5, 5.0), 2.5)
     except Exception:
         pass
 

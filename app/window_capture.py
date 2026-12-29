@@ -308,21 +308,42 @@ def _is_black(rgb: np.ndarray) -> bool:
     return float(sample.mean()) < 3.0 and float(sample.std()) < 3.0
 
 
-def _capture_gdi(hwnd: int, w: int, h: int, use_printwindow: bool):
+def _release_gdi_cache(cache: dict | None) -> None:
+    if not isinstance(cache, dict):
+        return
+    bmp = cache.pop("bmp", 0)
+    mem = cache.pop("mem", 0)
+    cache.clear()
+    if bmp:
+        try:
+            gdi32.DeleteObject(bmp)
+        except Exception:
+            pass
+    if mem:
+        try:
+            gdi32.DeleteDC(mem)
+        except Exception:
+            pass
+
+
+def _bgra_to_rgb(arr: np.ndarray) -> np.ndarray:
+    try:
+        import cv2
+        return cv2.cvtColor(arr, cv2.COLOR_BGRA2RGB)
+    except Exception:
+        return np.ascontiguousarray(arr[:, :, [2, 1, 0]])
+
+
+def _capture_gdi(hwnd: int, w: int, h: int, use_printwindow: bool,
+                 cache: dict | None = None):
     """用 GDI 抓客户区，返回 (RGB ndarray, 后端调用是否成功)。
 
-    PrintWindow 画的是**整窗**（从窗口左上角起，含标题栏/边框），不是客户区；
-    若按客户区尺寸建位图，预览图会整体右/下移并裁掉底部。实测 Moonlight
-    客户区在整窗位图里的偏移是 (8,31)、底部 31 行被裁掉，绿圈与远端光标
-    因此整局恒定偏 (8,31)。所以 PrintWindow 先按窗口尺寸抓，再裁客户区。
-    BitBlt 用的是窗口 DC（客户区），保持原样。
+    支持按 (hwnd, cap_w, cap_h) 复用内存 DC、位图与像素缓冲，避免 60Hz 下
+    反复创建/销毁 GDI 对象；并用 cv2.cvtColor(BGRA2RGB) 替代慢速花式索引。
     """
     hdc_src = user32.GetDC(hwnd)
     if not hdc_src:
         raise WindowError("GetDC 失败")
-    mem = gdi32.CreateCompatibleDC(hdc_src)
-    bmp = 0
-    old = 0
     cap_w, cap_h = int(w), int(h)
     crop = None
     if use_printwindow:
@@ -337,14 +358,57 @@ def _capture_gdi(hwnd: int, w: int, h: int, use_printwindow: bool):
             if 0 <= ox and 0 <= oy and ox + w <= ww and oy + h <= wh:
                 cap_w, cap_h = ww, wh
                 crop = (ox, oy)
+    key = (int(hwnd), int(cap_w), int(cap_h))
+    owned = cache is None
+    mem = 0
+    bmp = 0
+    buf = None
+    info = None
+    old = 0
     try:
-        if not mem:
-            raise WindowError("CreateCompatibleDC 失败")
-        bmp = gdi32.CreateCompatibleBitmap(hdc_src, cap_w, cap_h)
-        if not bmp:
-            raise WindowError("CreateCompatibleBitmap 失败")
+        if not owned:
+            if cache.get("key") != key or not cache.get("mem") or not cache.get("bmp"):
+                _release_gdi_cache(cache)
+                mem = gdi32.CreateCompatibleDC(hdc_src)
+                if not mem:
+                    raise WindowError("CreateCompatibleDC 失败")
+                bmp = gdi32.CreateCompatibleBitmap(hdc_src, cap_w, cap_h)
+                if not bmp:
+                    gdi32.DeleteDC(mem)
+                    raise WindowError("CreateCompatibleBitmap 失败")
+                buf = ctypes.create_string_buffer(cap_w * cap_h * 4)
+                info = BITMAPINFO()
+                info.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+                info.bmiHeader.biWidth = int(cap_w)
+                info.bmiHeader.biHeight = -int(cap_h)
+                info.bmiHeader.biPlanes = 1
+                info.bmiHeader.biBitCount = 32
+                info.bmiHeader.biCompression = 0
+                cache.update(key=key, mem=mem, bmp=bmp, buf=buf, info=info)
+            else:
+                mem = cache["mem"]
+                bmp = cache["bmp"]
+                buf = cache["buf"]
+                info = cache["info"]
+        else:
+            mem = gdi32.CreateCompatibleDC(hdc_src)
+            if not mem:
+                raise WindowError("CreateCompatibleDC 失败")
+            bmp = gdi32.CreateCompatibleBitmap(hdc_src, cap_w, cap_h)
+            if not bmp:
+                raise WindowError("CreateCompatibleBitmap 失败")
+            buf = ctypes.create_string_buffer(cap_w * cap_h * 4)
+            info = BITMAPINFO()
+            info.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            info.bmiHeader.biWidth = int(cap_w)
+            info.bmiHeader.biHeight = -int(cap_h)
+            info.bmiHeader.biPlanes = 1
+            info.bmiHeader.biBitCount = 32
+            info.bmiHeader.biCompression = 0
         old = gdi32.SelectObject(mem, bmp)
         if not old:
+            if not owned:
+                _release_gdi_cache(cache)
             raise WindowError("SelectObject 失败")
         if use_printwindow:
             ok = bool(user32.PrintWindow(hwnd, mem, PW_RENDERFULLCONTENT))
@@ -353,30 +417,25 @@ def _capture_gdi(hwnd: int, w: int, h: int, use_printwindow: bool):
         # GetDIBits 要求位图不被选进 DC（部分驱动不遵守会直接返回 0），先摘出来
         gdi32.SelectObject(mem, old)
         old = 0
-        buf = ctypes.create_string_buffer(cap_w * cap_h * 4)
-        info = BITMAPINFO()
-        info.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        info.bmiHeader.biWidth = int(cap_w)
-        info.bmiHeader.biHeight = -int(cap_h)   # 负值 = 自上而下，行序与图像一致
-        info.bmiHeader.biPlanes = 1
-        info.bmiHeader.biBitCount = 32
-        info.bmiHeader.biCompression = 0    # BI_RGB
         got = int(gdi32.GetDIBits(mem, bmp, 0, cap_h, buf,
                                   ctypes.byref(info), DIB_RGB_COLORS))
         if got == 0:
+            if not owned:
+                _release_gdi_cache(cache)
             raise WindowError("GetDIBits 失败")
         arr = np.frombuffer(buf, dtype=np.uint8).reshape(cap_h, cap_w, 4)
         if crop is not None:
             ox, oy = crop
             arr = arr[oy:oy + h, ox:ox + w]
-        return np.ascontiguousarray(arr[:, :, [2, 1, 0]]), ok
+        return _bgra_to_rgb(arr), ok
     finally:
-        if old:
+        if old and mem:
             gdi32.SelectObject(mem, old)
-        if bmp:
-            gdi32.DeleteObject(bmp)
-        if mem:
-            gdi32.DeleteDC(mem)
+        if owned:
+            if bmp:
+                gdi32.DeleteObject(bmp)
+            if mem:
+                gdi32.DeleteDC(mem)
         user32.ReleaseDC(hwnd, hdc_src)
 
 
@@ -397,6 +456,7 @@ class WindowCapturer:
         self.title = str(title or "")
         self.backend = ""
         self._preferred = "printwindow"
+        self._gdi_cache: dict = {}
 
     # ------------------------------------------------------------------ #
     def resolve(self) -> int:
@@ -439,7 +499,8 @@ class WindowCapturer:
         errors: list[str] = []
         for name in order:
             try:
-                img, ok = _capture_gdi(hwnd, w, h, name == "printwindow")
+                img, ok = _capture_gdi(hwnd, w, h, name == "printwindow",
+                                       cache=self._gdi_cache)
             except WindowError as exc:
                 errors.append(f"{name}: {exc}")
                 continue
@@ -472,8 +533,15 @@ class WindowCapturer:
         return np.ascontiguousarray(img[y1 - cy:y2 - cy, x1 - cx:x2 - cx])
 
     def close(self) -> None:
-        """无持久资源（每帧临时创建 GDI 对象），保留接口。"""
+        """释放复用的 GDI 内存 DC / 位图句柄。"""
+        _release_gdi_cache(getattr(self, "_gdi_cache", None))
         self.hwnd = 0
+
+    def __del__(self) -> None:
+        try:
+            _release_gdi_cache(getattr(self, "_gdi_cache", None))
+        except Exception:
+            pass
 
 
 # --------------------------------------------------------------------------- #

@@ -1523,7 +1523,7 @@ def _attack_cycle(state, why: str, snap, mbox, rbox) -> None:
                                 log(f"换向松开 {_hk.upper()} 失败（忽略）：{exc}")
                             state["z_held"] = False
                             state["atk_key_held"] = None
-                            sleep(0.02)
+                            sleep(_human_hold_s(0.028, sigma=0.35, min_s=0.015, max_s=0.060))
                         # 拟人化：攻击换向枢轴 + 可选反按（连续过渡，不等识别帧）
                         if CONFIG["human_enabled"] and old_side:
                             gap = _rand_ms(CONFIG["human_atk_turn_windup_ms"])
@@ -2932,7 +2932,7 @@ def _potion_tick(state):
                   f"[吃药] {('加血键' if kind == 'hp' else '加蓝键')} {key.upper()} "
                   "与攻击/方向键冲突，已跳过；请在界面换一个药键")
         return
-    hold_s = random.uniform(0.06, 0.12)
+    hold_s = _rand_ms((60, 120))
     try:
         kb.down(key)
         state["potion_hold"] = {"key": key, "kind": kind,

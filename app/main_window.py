@@ -267,10 +267,10 @@ class MainWindow(MainWindowUIMixin, MainWindowCaptureMixin, MainWindowMinimapMix
         self.capture_timer.setTimerType(Qt.PreciseTimer)
         self.capture_timer.timeout.connect(self._on_tick)
 
-        # 鼠标坐标轮询：直接调 GetCursorPos，开销极小，30ms 一次（约 33Hz）
+        # 鼠标坐标轮询：100ms 一次（10Hz）并在坐标不变时跳过 setText，减少主线程 UI 重排
         self.coord_timer = QTimer(self)
         self.coord_timer.timeout.connect(self._update_coords)
-        self.coord_timer.start(30)
+        self.coord_timer.start(100)
 
         # 手动转发状态：500ms 刷新目标窗口客户区与状态文案
         self.forward_timer = QTimer(self)

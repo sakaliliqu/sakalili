@@ -19,6 +19,9 @@ from .paths import app_dir
 
 VITAL_STATE_NAME = "hpmp_state.json"
 OCR_UPSCALE = 2.0
+OCR_ALLOWLIST = "0123456789/HPMP[]"
+OCR_DIFF_THRESHOLD = 2.0
+OCR_RECHECK_MAX_S = 2.5
 
 
 def vital_state_path() -> str:
@@ -178,6 +181,7 @@ class VitalWorker(QObject):
         self._reader = None
         self._init_failed = False
         self._warned: set[str] = set()
+        self._ocr_cache: dict[str, dict] = {}
 
     def submit(self, payload: dict) -> None:
         self._pending = payload
@@ -227,18 +231,83 @@ class VitalWorker(QObject):
         return cv2.resize(img, None, fx=OCR_UPSCALE, fy=OCR_UPSCALE,
                           interpolation=cv2.INTER_CUBIC)
 
+    @staticmethod
+    def _crop_diff(prev_crop, cur_crop) -> float:
+        if prev_crop is None or cur_crop is None:
+            return 999.0
+        if getattr(prev_crop, "shape", None) != getattr(cur_crop, "shape", None):
+            return 999.0
+        if getattr(prev_crop, "dtype", None) != getattr(cur_crop, "dtype", None):
+            return 999.0
+        try:
+            import cv2
+            return float(cv2.absdiff(prev_crop, cur_crop).mean())
+        except Exception:
+            try:
+                import numpy as np
+                return float(np.abs(prev_crop.astype(np.int16) - cur_crop.astype(np.int16)).mean())
+            except Exception:
+                return 999.0
+
+    def _read_one_cached(self, key: str, reader, crop) -> dict:
+        """血蓝条像素未变化且未到保底复检间隔时直接复用上次成功 OCR 结果。"""
+        now = time.monotonic()
+        entry = self._ocr_cache.get(key)
+        if (entry is not None
+                and isinstance(entry.get("res"), dict)
+                and entry["res"].get("ok")
+                and (now - float(entry.get("at") or 0.0)) < OCR_RECHECK_MAX_S
+                and self._crop_diff(entry.get("crop"), crop) < OCR_DIFF_THRESHOLD):
+            return dict(entry["res"])
+        res = self._read_one(reader, crop)
+        if res.get("ok") and crop is not None:
+            try:
+                self._ocr_cache[key] = {"crop": crop.copy(), "res": dict(res), "at": now}
+            except Exception:
+                self._ocr_cache.pop(key, None)
+        else:
+            self._ocr_cache.pop(key, None)
+        return res
+
+    @staticmethod
+    def _extract_text(res) -> str:
+        parts = []
+        for item in (res or []):
+            if isinstance(item, (list, tuple)):
+                t = item[1] if len(item) >= 2 else (item[0] if item else "")
+            else:
+                t = item
+            s = str(t).strip()
+            if s:
+                parts.append(s)
+        return " ".join(parts)
+
     def _read_one(self, reader, crop) -> dict:
         img = self._prepare(crop)
         if img is None:
             return _empty_bar()
-        try:
-            res = reader.readtext(img, detail=1)
-        except Exception as exc:  # noqa: BLE001
-            self._warn_once(f"[吃药] OCR 识别失败：{type(exc).__name__}: {exc}")
-            return _empty_bar()
-        text = " ".join(str(t).strip() for _, t, _ in (res or [])
-                        if str(t).strip())
-        parsed = parse_bar_text(text)
+        text = ""
+        parsed = None
+        # 单行血蓝条数字区优先走 recognize（跳过最耗 CPU 的 CRAFT 文本检测网络），
+        # 未解析出 cur/max 时无缝回退完整 readtext，保证零识别精度损失。
+        if hasattr(reader, "recognize"):
+            try:
+                rec = reader.recognize(img, allowlist=OCR_ALLOWLIST, detail=1)
+                text = self._extract_text(rec)
+                parsed = parse_bar_text(text)
+            except Exception:
+                parsed = None
+        if parsed is None:
+            try:
+                try:
+                    res = reader.readtext(img, detail=1, allowlist=OCR_ALLOWLIST)
+                except TypeError:
+                    res = reader.readtext(img, detail=1)
+            except Exception as exc:  # noqa: BLE001
+                self._warn_once(f"[吃药] OCR 识别失败：{type(exc).__name__}: {exc}")
+                return _empty_bar()
+            text = self._extract_text(res)
+            parsed = parse_bar_text(text)
         if parsed is None:
             return {"ok": False, "cur": None, "max": None, "pct": None,
                     "text": text[:64]}
@@ -273,8 +342,8 @@ class VitalWorker(QObject):
                 reader = self._get_reader()
                 if reader is None:
                     continue
-                hp = self._read_one(reader, hp_crop) if hp_crop is not None else None
-                mp = self._read_one(reader, mp_crop) if mp_crop is not None else None
+                hp = self._read_one_cached("hp", reader, hp_crop) if hp_crop is not None else None
+                mp = self._read_one_cached("mp", reader, mp_crop) if mp_crop is not None else None
             else:
                 color_order = str(payload.get("color_order") or "RGB")
                 hp = (measure_color_bar(hp_crop, "hp", color_order)

@@ -1091,8 +1091,8 @@ class MainWindowCaptureMixin:
         self._refresh_patrol_overlay()
 
     # ---------------------- 自动吃药：血条/蓝条 OCR --------------------- #
-    def _vital_zone_crop(self, frame, name):
-        """从当前帧裁出命名区域（BGR 副本）；区域未设置或越界返回 None。"""
+    def _vital_zone_crop(self, frame, name, *, bgr: bool = True):
+        """从当前帧裁出命名区域（独立小副本）；区域未设置或越界返回 None。"""
         rect = self.zones.get(name)
         if not rect or frame is None:
             return None
@@ -1104,8 +1104,11 @@ class MainWindowCaptureMixin:
         y2 = max(y1 + 1, min(y + h, fh))
         if x2 - x1 < 4 or y2 - y1 < 4:
             return None
-        # 帧是 RGB，EasyOCR 按 BGR 处理：cv2 翻转并产出新数组，不拖住整帧内存
-        return cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_RGB2BGR)
+        sub = frame[y1:y2, x1:x2]
+        if not bgr:
+            return np.array(sub, copy=True, order="C")
+        # EasyOCR 按 BGR 处理：cv2 翻转并产出新数组，不拖住整帧内存
+        return cv2.cvtColor(sub, cv2.COLOR_RGB2BGR)
 
     def _apply_zone(self, name: str, rect, save: bool = True,
                     publish: bool = True, reason: str = "子区域已更新") -> None:

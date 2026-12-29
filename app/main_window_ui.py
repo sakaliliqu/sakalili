@@ -1656,9 +1656,13 @@ class MainWindowUIMixin:
             ry = max(0, min(ry, max(0, fh - 1)))
             rw = max(1, min(rw, fw - rx))
             rh = max(1, min(rh, fh - ry))
-            crop = np.ascontiguousarray(self.frame[ry:ry + rh, rx:rx + rw])
             if hud_mask_on:
-                crop = apply_hud_mask(crop, _hud_rects_in_crop(rx, ry), bottom_px=hud_bottom_px)
+                # 只拷贝一次独立连续副本，再原地打 HUD 遮罩（绝不修改 self.frame）
+                crop = np.array(self.frame[ry:ry + rh, rx:rx + rw], copy=True, order="C")
+                crop = apply_hud_mask(
+                    crop, _hud_rects_in_crop(rx, ry), bottom_px=hud_bottom_px, inplace=True)
+            else:
+                crop = np.ascontiguousarray(self.frame[ry:ry + rh, rx:rx + rw])
             jobs = [{
                 "zone": "outer",
                 "frame": crop,

@@ -168,9 +168,11 @@ def _components(mask: np.ndarray):
 
 
 def _shape_of(mask: np.ndarray, x: int, y: int, w: int, h: int) -> tuple[int, float]:
-    """返回 (approxPolyDP 顶点数, 圆度)。mask 是整幅小地图掩码。"""
-    sub = np.zeros_like(mask)
-    sub[y:y + h, x:x + w] = mask[y:y + h, x:x + w]
+    """返回 (approxPolyDP 顶点数, 圆度)。只裁局部 bbox + 1px 黑边，与整图拓扑等价且免整幅分配。"""
+    if w <= 0 or h <= 0:
+        return 0, 0.0
+    sub = np.zeros((h + 2, w + 2), dtype=mask.dtype)
+    sub[1:h + 1, 1:w + 1] = mask[y:y + h, x:x + w]
     contours, _ = cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return 0, 0.0
