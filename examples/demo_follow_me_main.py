@@ -651,3 +651,20 @@ def main():
             kb.release_all_keys()
         except BaseException:
             pass
+
+
+# ==== 入口 ====
+if __name__ in ("__main__", "__user_script__"):
+    _PhysicalOutputLost = globals().get("PhysicalOutputLost")
+    try:
+        main()
+    except BaseException as _exc:
+        if _PhysicalOutputLost is not None and isinstance(_exc, _PhysicalOutputLost):
+            log(f"⛔ 物理串口输出中断，已立即停机（禁止回退本机 SendInput）：{_exc}")
+            _notify_script_stopped(f"物理输出中断：{_exc}")
+            raise
+        if isinstance(_exc, Exception):
+            log("脚本异常终止：\n" + traceback.format_exc())
+            _notify_script_stopped("未捕获异常终止")
+        else:
+            raise
