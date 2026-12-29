@@ -395,6 +395,7 @@ class MainWindowUIMixin:
         self.preview_pause_check.setToolTip(
             "勾选后暂停主预览画面重绘，降低长时间挂机的 CPU/GPU 占用；\n"
             "YOLO 识别、小地图定位与自动吃药仍正常全速运行。")
+        self.preview_pause_check.toggled.connect(self._on_preview_pause_toggled)
         row.addWidget(self.btn_detect, 1)
         row.addWidget(self.detect_auto_check)
         row.addWidget(self.preview_pause_check)

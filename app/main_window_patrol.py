@@ -63,6 +63,9 @@ class FullmapPatrolMixin:
 
     def _feed_canvas_panel(self, frame, loc) -> None:
         """把定位结果喂给画布面板（失败静默，不影响巡路）。"""
+        if (getattr(self, "preview_pause_check", None) is not None
+                and self.preview_pause_check.isChecked()):
+            return
         panel = getattr(self, "_canvas_panel", None)
         if panel is None or not isinstance(loc, dict):
             return

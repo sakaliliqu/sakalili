@@ -178,15 +178,15 @@ DEFAULT_KEY_CONFIG = {
     "human_hick_b_s": 0.06,
     "human_release_jitter_ms": 0,           # 松键时点抖动（0=关闭）
     "human_combo_gap_ms": 0,                # 组合键内时差（0=关闭）
-    # ---- 鼠标增强拟人化（能力层 move_to_screen；默认全部关闭）----
-    "um_min_jerk": False,                   # min-jerk 钟形速度剖面
-    "um_ballistic": False,                  # 两阶段瞄准（弹道+修正）
-    "um_bezier": False,                     # 贝塞尔路径
+    # ---- 鼠标增强拟人化（能力层 move_to_screen；与默认曲线对齐）----
+    "um_min_jerk": True,                    # min-jerk 钟形速度剖面
+    "um_ballistic": False,                  # 两阶段瞄准（弹道+修正，按需开启）
+    "um_bezier": True,                      # 贝塞尔路径
     "um_curvature_slow": False,             # 曲率-速度耦合
-    "um_ou_noise": False,                   # OU 低频微颤
+    "um_ou_noise": True,                    # OU 低频微颤
     "um_ou_tau_s": 0.08,
     "um_ou_gain": 0.05,
-    "um_fitts": False,                      # Fitts 律时长模型
+    "um_fitts": True,                       # Fitts 律时长模型
     "um_fitts_a": 0.10,
     "um_fitts_b": 0.06,
     # 攻击范围：角色朝向前方的像素距离 + 上下各方向；矩形随朝向旋转

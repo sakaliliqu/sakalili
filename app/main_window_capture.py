@@ -3153,15 +3153,21 @@ class MainWindowCaptureMixin:
         show_payload = payload + [hold_add] if hold_add is not None else list(payload)
         if final_realme is not None:
             show_payload.append(final_realme)
-        self.display.set_detections(show_payload)
         # _last_payload 也包含 hold_add（realme 短时保持框），
         # 这样 _refresh_patrol_overlay 在 realme 未检出的短暂窗口还能画寻怪范围
         if hold_add is not None:
             self._last_payload = list(payload) + [hold_add]
         else:
             self._last_payload = list(payload)
-        self._refresh_attack_overlay()
-        self._refresh_patrol_overlay()
+        self._last_show_payload = show_payload
+        # 省电（暂停预览）时跳过所有检测框与范围重绘；未暂停时合并为单次 update()
+        if not self._is_preview_paused():
+            self.display.set_detections(show_payload, repaint=False)
+            self._refresh_attack_overlay(
+                final_realme=final_realme, _final_given=True, repaint=False)
+            self._refresh_patrol_overlay(
+                final_realme=final_realme, _final_given=True, repaint=False)
+            self.display.update()
         # 10 秒统计：检出比例 / 置信度 / 中心跳幅 / 最大连续丢帧
         if now - self._realme_stat_at >= 10.0:
             total = self._realme_total
@@ -3229,7 +3235,27 @@ class MainWindowCaptureMixin:
         else:
             self._log_verbose(line)
 
-    def _refresh_attack_overlay(self) -> None:
+    def _is_preview_paused(self) -> bool:
+        chk = getattr(self, "preview_pause_check", None)
+        return bool(chk is not None and chk.isChecked())
+
+    def _on_preview_pause_toggled(self, checked: bool) -> None:
+        """取消勾选省电模式时立即补刷一次最新画面与叠加框。"""
+        if checked or not hasattr(self, "display"):
+            return
+        frame = getattr(self, "frame", None)
+        if frame is not None:
+            self._display_paint_at = time.monotonic()
+            self.display.set_frame(frame, bgr=False)
+            self._apply_preview_region_lock()
+        last_show = getattr(self, "_last_show_payload", None)
+        if last_show is not None:
+            self.display.set_detections(last_show, repaint=False)
+        self._refresh_attack_overlay(repaint=False)
+        self._refresh_patrol_overlay(repaint=False)
+        self.display.update()
+
+    def _refresh_attack_overlay(self, final_realme=None, *, _final_given: bool = False, repaint: bool = True) -> None:
         """按 realme 框 + 实时朝向 + 上/下/前方像素，在预览图上画攻击范围。
 
         朝向优先取脚本回显的最终主角色框（realme_final_selection.json 的
@@ -3290,7 +3316,7 @@ class MainWindowCaptureMixin:
             return "right"
 
         # 首选：脚本最终主角色框 + 脚本攻击朝向，保证预览与实际攻击同向
-        final = self._final_realme_display_det()
+        final = final_realme if _final_given else self._final_realme_display_det()
         if final is not None:
             fx1, fy1, fx2, fy2 = (float(v) for v in final["xyxy"])
             fac = str(final.get("facing") or "")
@@ -3310,7 +3336,7 @@ class MainWindowCaptureMixin:
                         best = det_name
                 fac = _facing_for_det(best) if best else "right"
             _append((fx1 + fx2) / 2.0, (fy1 + fy2) / 2.0, fac)
-            self.display.set_attack_rects(rects)
+            self.display.set_attack_rects(rects, repaint=repaint)
             return
 
         for det in getattr(self, "_last_payload", ()):
@@ -3319,7 +3345,7 @@ class MainWindowCaptureMixin:
                 continue
             x1, y1, x2, y2 = det.get("xyxy", (0, 0, 0, 0))
             _append((x1 + x2) / 2.0, (y1 + y2) / 2.0, _facing_for_det(det_name))
-        self.display.set_attack_rects(rects)
+        self.display.set_attack_rects(rects, repaint=repaint)
 
     def _on_detect_failed(self, message: str) -> None:
         self._clear_stats()
@@ -3606,6 +3632,8 @@ class MainWindowCaptureMixin:
 
     def _refresh_um_cursor(self) -> None:
         """按最近一次坐标刷新红点；过期 / 未连接 / 区域外都不画。"""
+        if self._is_preview_paused():
+            return
         display = getattr(self, "display", None)
         if display is None:
             return
@@ -3625,6 +3653,8 @@ class MainWindowCaptureMixin:
         转成预览图像像素后直接 set_trajectory（_traj_points 同步为该路径）；
         文件过期（脚本停了/不动了）不清线，保留最后轨迹直到下一局重置。
         """
+        if self._is_preview_paused():
+            return
         display = getattr(self, "display", None)
         if display is None:
             return

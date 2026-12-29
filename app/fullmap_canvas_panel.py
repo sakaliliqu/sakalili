@@ -224,23 +224,26 @@ class FullmapCanvasPanel(QWidget):
                 if crop.size:
                     # 有参考图时不再累积拼接：参考图本身就是整幅美术，再叠历史帧
                     # 只会把重影糊上去（偏移有亚像素误差时尤其明显）。
-                    if not self._ref_ok():
+                    _has_ref = self._ref_ok()
+                    if not _has_ref:
                         self._paste(crop, scroll_off, now)
                     # 记录当前小地图窗口（canvas 坐标），作为「与底图对应」的视口
                     self._win_rect = (float(scroll_off[0]), float(scroll_off[1]),
                                       int(w), int(h))
-                    # 同时缓存当前窗口的原始底图（无参考图时视口直出）
-                    self._win_img = crop.copy()
+                    # 仅无参考图且临近重绘节拍时缓存原始窗口图，省掉 60Hz 无效整块 copy
+                    if not _has_ref and (self._win_img is None or now - self._last_draw_at >= _FEED_MIN_INTERVAL):
+                        self._win_img = crop.copy()
             except Exception:
                 pass
         _new_dot = (tuple(float(v) for v in canvas_pos) if canvas_pos else None)
         self._dot_canvas = _new_dot
-        # 状态行每帧更新（轻量），重绘限频
+        # 仅画布面板可见时刷新状态行与重绘，切到其他标签页时避免无意义 Qt 渲染
         self._cur_pid = platform_id
-        self._update_status(conf, world_pos, platform_id, on_rope, reason)
         if now - self._last_draw_at >= _FEED_MIN_INTERVAL:
             self._last_draw_at = now
-            self._redraw()
+            if self.isVisible():
+                self._update_status(conf, world_pos, platform_id, on_rope, reason)
+                self._redraw()
 
     # ------------------------------------------------------------------ #
     def _paste(self, crop_rgb, scroll_off, now) -> None:

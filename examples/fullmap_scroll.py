@@ -277,7 +277,8 @@ def _geometric_offset(local: float, visible: float, canvas_len: int) -> int:
 def local_to_world(meta: MinimapMeta | None,
                    local_x: float, local_y: float,
                    visible_wh: tuple[float, float],
-                   crop=None, stitched_off=None) -> dict:
+                   crop=None, stitched_off=None,
+                   prepared_crop=None) -> dict:
     """把黄点在可视窗口内的局部坐标换成世界坐标。"""
     out = {
         "ok": False, "world_x": None, "world_y": None,
@@ -326,7 +327,11 @@ def local_to_world(meta: MinimapMeta | None,
     if need_x or need_y:
         reason = REASON_GEOMETRIC
         gray_canvas = _to_gray(meta.canvas) if meta.has_canvas() else None
-        gray_crop, crop_mask = prepare_terrain(crop)
+        if (isinstance(prepared_crop, (tuple, list)) and len(prepared_crop) >= 2
+                and prepared_crop[0] is not None and prepared_crop[1] is not None):
+            gray_crop, crop_mask = prepared_crop[0], prepared_crop[1]
+        else:
+            gray_crop, crop_mask = prepare_terrain(crop)
         found = None
         if gray_canvas is not None and gray_crop is not None:
             found = _template_offset(gray_canvas, gray_crop, crop_mask)

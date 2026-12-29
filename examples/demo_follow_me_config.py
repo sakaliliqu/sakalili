@@ -365,12 +365,40 @@ def _apply_external_key_config():
                    "human_tap_hold_ms"):
         _pair_cfg(_field, 0.0, 2000.0)
     for _field, _hi in (("human_turn_overshoot_tap_ms", 200.0),
-                        ("realme_facing_ttl_s", 10.0)):
-        try:
-            CONFIG[_field] = max(
-                0.0, min(_hi, float(data.get(_field, CONFIG[_field]))))
-        except (TypeError, ValueError):
-            pass
+                        ("human_turn_overshoot_prob", 1.0),
+                        ("realme_facing_ttl_s", 10.0),
+                        ("human_rhythm_tau_s", 600.0),
+                        ("human_burst_prob", 1.0),
+                        ("human_hick_a_s", 2.0),
+                        ("human_hick_b_s", 2.0)):
+        if _field in data:
+            try:
+                _lo_v = 5.0 if _field == "human_rhythm_tau_s" else 0.0
+                CONFIG[_field] = max(
+                    _lo_v, min(_hi, float(data.get(_field, CONFIG[_field]))))
+            except (TypeError, ValueError):
+                pass
+    for _b_field in ("human_rhythm_enabled", "human_burst_enabled",
+                     "human_exgauss_enabled", "human_hick_enabled"):
+        if _b_field in data:
+            _bv = data.get(_b_field, CONFIG[_b_field])
+            if isinstance(_bv, str):
+                _bv = _bv.strip().lower() in ("1", "true", "yes", "on")
+            CONFIG[_b_field] = bool(_bv)
+    _pair_cfg("human_rhythm_range", 0.4, 2.0)
+    _pair_cfg("human_burst_n", 1.0, 100.0)
+    _pair_cfg("human_burst_pause_s", 0.0, 30.0)
+    for _sp_field in ("human_release_jitter_ms", "human_combo_gap_ms"):
+        if _sp_field not in data:
+            continue
+        _raw_sp = data.get(_sp_field)
+        if isinstance(_raw_sp, (list, tuple)) and len(_raw_sp) >= 2:
+            _pair_cfg(_sp_field, 0.0, 500.0)
+        elif isinstance(_raw_sp, (int, float)) and not isinstance(_raw_sp, bool):
+            try:
+                CONFIG[_sp_field] = max(0.0, min(500.0, float(_raw_sp)))
+            except (TypeError, ValueError):
+                pass
     for _suffix in ("l", "m", "r"):
         _field = "realme_facing_" + _suffix
         _facing = str(data.get(_field, CONFIG[_field]) or "none").strip().lower()
@@ -1295,7 +1323,10 @@ def _rand_ms(pair, sigma=0.40) -> float:
     if not (CONFIG.get("human_enabled", True)
             and CONFIG.get("human_lognorm_enabled", True)):
         return random.uniform(lo, hi) / 1000.0
-    med = _lognorm_median_for_mean((lo + hi) / 2.0, sigma)
+    mean_ms = (lo + hi) / 2.0
+    if CONFIG.get("human_rhythm_enabled", False):
+        mean_ms = min(hi, max(lo, mean_ms * _human_rhythm_tick()))
+    med = _lognorm_median_for_mean(mean_ms, sigma)
     return _rand_lognorm_ms(med, sigma, lo, hi) / 1000.0
 
 
@@ -1491,7 +1522,14 @@ def _human_burst_pause(now=None) -> float:
                 _b_lo, _b_hi = int(_bn[0]), int(_bn[1])
                 if _b_hi < _b_lo:
                     _b_lo, _b_hi = _b_hi, _b_lo
-                _RHY["burst_need"] = max(1, random.randint(max(1, _b_lo), max(1, _b_hi)))
+                _b_lo = max(1, _b_lo)
+                _b_hi = max(_b_lo, _b_hi)
+                if _b_hi == _b_lo:
+                    _RHY["burst_need"] = _b_lo
+                else:
+                    _b_med = _lognorm_median_for_mean((_b_lo + _b_hi) / 2.0, 0.35)
+                    _RHY["burst_need"] = max(_b_lo, min(_b_hi, int(round(
+                        _rand_lognorm_ms(_b_med, 0.35, float(_b_lo), float(_b_hi))))))
             else:
                 _RHY["burst_need"] = max(1, int(_bn))
         except Exception:
@@ -1658,7 +1696,10 @@ def _tap_hold_ms() -> float:
     lo, hi = max(1.0, lo), max(1.0, hi)
     if (CONFIG.get("human_enabled")
             and CONFIG.get("human_lognorm_enabled", True) and hi > lo):
-        med = _lognorm_median_for_mean((lo + hi) / 2.0, 0.35)
+        mean_ms = (lo + hi) / 2.0
+        if CONFIG.get("human_rhythm_enabled", False):
+            mean_ms = min(hi, max(lo, mean_ms * _human_rhythm_tick()))
+        med = _lognorm_median_for_mean(mean_ms, 0.35)
         return _rand_lognorm_ms(med, 0.35, lo, hi)
     return random.uniform(lo, hi)
 

@@ -157,7 +157,7 @@ class MinimapReference:
         return float(self.origin[1])
 
     # ------------------------------------------------------------------ #
-    def locate(self, crop_rgb, pred_x=None, pred_y=None, search=16):
+    def locate(self, crop_rgb, pred_x=None, pred_y=None, search=16, prepared=None):
         """当前窗口在参考图里的位置，返回 dict；不可用/得分过低返回 None。
 
         返回 {"score", "x", "y", "margin"}：
@@ -187,7 +187,16 @@ class MinimapReference:
             sub_rgb = crop_rgb[dy_crop:dy_crop + th, dx_crop:dx_crop + tw]
             h, w = th, tw
         try:
-            gray, mask = _terrain_pair(sub_rgb)
+            if (isinstance(prepared, (tuple, list)) and len(prepared) >= 2
+                    and prepared[0] is not None and prepared[1] is not None):
+                pg, pm = prepared[0], prepared[1]
+                if dx_crop or dy_crop:
+                    gray = pg[dy_crop:dy_crop + h, dx_crop:dx_crop + w]
+                    mask = pm[dy_crop:dy_crop + h, dx_crop:dx_crop + w]
+                else:
+                    gray, mask = pg, pm
+            else:
+                gray, mask = _terrain_pair(sub_rgb)
         except Exception:
             return None
         if gray is None or mask is None:

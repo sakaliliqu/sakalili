@@ -1016,7 +1016,23 @@ class MainWindowMinimapMixin:
         SNAP_ROPE_X_TOL = 32.0
         if auto:
             try:
-                stitch_off, scroll_conf = self._update_scroll_stitch(frame, auto)
+                # 同帧只做一次 prepare_terrain（HSV+连通域+inpaint），复用于拼接/参考图/世界逆解
+                _terrain_pair = None
+                try:
+                    _ax0, _ay0, _aw0, _ah0 = (int(v) for v in auto)
+                    _acrop = frame[_ay0:_ay0 + _ah0, _ax0:_ax0 + _aw0]
+                    if getattr(_acrop, "size", 0):
+                        import sys as _sys
+                        _ex_dir = resource("examples")
+                        if _ex_dir and _ex_dir not in _sys.path:
+                            _sys.path.insert(0, _ex_dir)
+                        import fullmap_scroll as _fs_prep
+                        _terrain_pair = _fs_prep.prepare_terrain(
+                            np.ascontiguousarray(_acrop), color_order="RGB")
+                except Exception:
+                    _terrain_pair = None
+                stitch_off, scroll_conf = self._update_scroll_stitch(
+                    frame, auto, prepared=_terrain_pair)
                 scroll_off = list(stitch_off)
                 # 参考图定位（首选）：整幅小地图美术里做一次模板匹配，直接给出
                 # 绝对偏移——每帧都是绝对定位，不累计漂移，比贴边锚点可靠得多。
@@ -1029,7 +1045,8 @@ class MainWindowMinimapMixin:
                         self._ref_hold[1]
                         + (float(stitch_off[1]) - self._ref_hold[3]),
                     )
-                ref_loc = self._locate_reference(frame, auto, now, pred=_pred)
+                ref_loc = self._locate_reference(
+                    frame, auto, now, pred=_pred, prepared=_terrain_pair)
                 for m in markers or []:
                     if str(m.get("kind") or "") != "me":
                         continue
@@ -1100,28 +1117,34 @@ class MainWindowMinimapMixin:
                                 off_cy = float(scroll_off[1]) * k if scroll_off else 0.0
                                 # 有整幅 canvas 图时才做模板匹配层（frame 是 RGB，转 BGR 并按 k 缩放到 canvas 尺度）
                                 crop_bgr = None
+                                _prepared_for_world = None
                                 try:
                                     if meta.has_canvas() and frame is not None:
-                                        _crop = frame[int(auto[1]):int(auto[1]) + vh,
-                                                      int(auto[0]):int(auto[0]) + vw]
-                                        if getattr(_crop, "size", 0):
-                                            crop_bgr = cv2.cvtColor(
-                                                _crop, cv2.COLOR_RGB2BGR)
-                                            if abs(k - 1.0) > 1e-3:
-                                                _tw = max(1, int(round(vw * k)))
-                                                _th = max(1, int(round(vh * k)))
-                                                _interp = (cv2.INTER_LINEAR if k > 1.0
-                                                           else cv2.INTER_AREA)
-                                                crop_bgr = cv2.resize(
-                                                    crop_bgr, (_tw, _th),
-                                                    interpolation=_interp)
+                                        if abs(k - 1.0) <= 1e-3 and _terrain_pair is not None:
+                                            _prepared_for_world = _terrain_pair
+                                        else:
+                                            _crop = frame[int(auto[1]):int(auto[1]) + vh,
+                                                          int(auto[0]):int(auto[0]) + vw]
+                                            if getattr(_crop, "size", 0):
+                                                crop_bgr = cv2.cvtColor(
+                                                    _crop, cv2.COLOR_RGB2BGR)
+                                                if abs(k - 1.0) > 1e-3:
+                                                    _tw = max(1, int(round(vw * k)))
+                                                    _th = max(1, int(round(vh * k)))
+                                                    _interp = (cv2.INTER_LINEAR if k > 1.0
+                                                               else cv2.INTER_AREA)
+                                                    crop_bgr = cv2.resize(
+                                                        crop_bgr, (_tw, _th),
+                                                        interpolation=_interp)
                                 except Exception:
                                     crop_bgr = None
+                                    _prepared_for_world = None
                                 res = _fs.local_to_world(
                                     meta, cx * k, cy * k,
                                     (vw * k, vh * k),
                                     crop=crop_bgr,
-                                    stitched_off=(off_cx, off_cy))
+                                    stitched_off=(off_cx, off_cy),
+                                    prepared_crop=_prepared_for_world)
                                 world_res = dict(res)
                                 world_reason = str(res.get("reason") or "-")
                                 if res.get("ok"):
@@ -1530,7 +1553,7 @@ class MainWindowMinimapMixin:
                 max(1, int(rw * minimap_autoframe.ROI_W_RATIO)),
                 max(1, int(rh * minimap_autoframe.ROI_H_RATIO)))
 
-    def _update_scroll_stitch(self, frame, box):
+    def _update_scroll_stitch(self, frame, box, prepared=None):
         """每帧更新画布累积偏移，返回 (offset, conf)。
 
         画布框变化（换图/改分辨率）时重置，避免旧偏移污染新图。
@@ -1548,6 +1571,10 @@ class MainWindowMinimapMixin:
             self._reset_canvas_panel()
         if getattr(self, "_scroll_stitch", None) is None:
             self._scroll_stitch = minimap_autoframe.CanvasStitcher()
+        if (isinstance(prepared, (tuple, list)) and len(prepared) >= 2
+                and prepared[0] is not None and prepared[1] is not None):
+            gray, terrain = prepared[0], prepared[1]
+            return self._scroll_stitch.update(gray, terrain)
         crop = frame[y:y + h, x:x + w]
         if crop.size == 0:
             st = self._scroll_stitch
@@ -1562,7 +1589,7 @@ class MainWindowMinimapMixin:
         gray, terrain = _fs.prepare_terrain(crop, color_order="RGB")
         return self._scroll_stitch.update(gray, terrain)
 
-    def _locate_reference(self, frame, box, now, pred=None):
+    def _locate_reference(self, frame, box, now, pred=None, prepared=None):
         """参考图定位：把当前小地图窗口在整幅小地图美术里搜出绝对位置。
 
         返回值 (canvas_x, canvas_y, score)。两者是窗口左上角在「canvas 面板坐标」
@@ -1604,17 +1631,23 @@ class MainWindowMinimapMixin:
             origin_x = float(ref.origin_x())
             origin_y = float(ref.origin_y())
             got = None
+            if prepared is None:
+                try:
+                    prepared = minimap_reference._terrain_pair(crop)
+                except Exception:
+                    prepared = None
             if pred is not None:
                 # locate 的搜索中心是参考图坐标，预测值要先加回 origin
                 got = ref.locate(crop,
                                  pred_x=float(pred[0]) + origin_x,
                                  pred_y=float(pred[1]) + origin_y,
-                                 search=16)
+                                 search=16,
+                                 prepared=prepared)
                 if (got and got["x"] is not None
                         and got["score"] >= 0.70 and got["margin"] >= 0.02):
                     self._ref_pending = None
                     return self._accept_reference(got, origin_x, origin_y, now)
-            got = ref.locate(crop)
+            got = ref.locate(crop, prepared=prepared)
             if (not got or got["x"] is None
                     or got["score"] < 0.85 or got["margin"] < 0.03):
                 return None
@@ -2092,7 +2125,7 @@ class MainWindowMinimapMixin:
         if self.detect_auto_check.isChecked():
             self._maybe_auto_detect()
 
-    def _refresh_patrol_overlay(self) -> None:
+    def _refresh_patrol_overlay(self, final_realme=None, *, _final_given: bool = False, repaint: bool = True) -> None:
         """以 realme 当前位置为中心画蓝色长方形（长宽=寻怪范围）。
 
         与攻击范围完全分开，走独立的 set_patrol_rects；
@@ -2102,18 +2135,18 @@ class MainWindowMinimapMixin:
         try:
             if (hasattr(self, "mode_combo")
                     and str(self.mode_combo.currentData() or "") == "patrol"):
-                self.display.set_patrol_rects([])
+                self.display.set_patrol_rects([], repaint=repaint)
                 return
         except Exception:
             pass
         if not hasattr(self, "patrol_range_w_spin") \
                 or not hasattr(self, "patrol_range_h_spin"):
-            self.display.set_patrol_rects([])
+            self.display.set_patrol_rects([], repaint=repaint)
             return
         width = float(self.patrol_range_w_spin.value())
         height = float(self.patrol_range_h_spin.value())
         if width <= 0 or height <= 0:
-            self.display.set_patrol_rects([])
+            self.display.set_patrol_rects([], repaint=repaint)
             return
         rects = []
 
@@ -2121,11 +2154,11 @@ class MainWindowMinimapMixin:
             rects.append((cx - width / 2.0, cy - height / 2.0, width, height))
 
         # 首选脚本回显的最终主角色框中心（与预览主角色框/攻击范围同源）
-        final = self._final_realme_display_det()
+        final = final_realme if _final_given else self._final_realme_display_det()
         if final is not None:
             fx1, fy1, fx2, fy2 = (float(v) for v in final["xyxy"])
             _append((fx1 + fx2) / 2.0, (fy1 + fy2) / 2.0)
-            self.display.set_patrol_rects(rects)
+            self.display.set_patrol_rects(rects, repaint=repaint)
             return
 
         name = str(self.realme_class or "realme").lower().rstrip("*")
@@ -2134,4 +2167,4 @@ class MainWindowMinimapMixin:
                 continue
             x1, y1, x2, y2 = (float(v) for v in det.get("xyxy", (0, 0, 0, 0)))
             _append((x1 + x2) / 2.0, (y1 + y2) / 2.0)
-        self.display.set_patrol_rects(rects)
+        self.display.set_patrol_rects(rects, repaint=repaint)

@@ -1152,9 +1152,12 @@ class InputCore:
                         if sum(weights) <= 0.0:
                             weights = [1.0] * n
                 wsum = sum(weights)
-                # OU 低频噪声（默认关）：垂直方向微颤，均值回归 0 避免漂移
+                # OU 低频噪声：沿轨迹逐段推进均值回归过程，配合 sin(pi*t) 包络保证起终点精确
+                ou_on = bool(ou_noise)
                 ou_off = 0.0
-                if bool(ou_noise):
+                _ou_decay = 1.0
+                _ou_sigma = 0.0
+                if ou_on:
                     try:
                         ou_off = float(getattr(self, "_ou_offset", 0.0) or 0.0)
                     except (TypeError, ValueError):
@@ -1163,18 +1166,17 @@ class InputCore:
                     _gain = max(0.0, float(ou_gain))
                     _dt = max(0.004, ((float(gap_ms[0]) + float(gap_ms[1]))
                                       / 2.0) / 1000.0)
-                    ou_off = ou_off * (1.0 - _dt / _tau)
-                    ou_off += (_gain * step_px * random.gauss(0.0, 1.0)
-                               * math.sqrt(_dt / _tau))
-                    self._ou_offset = ou_off
+                    _ratio = min(1.0, _dt / _tau)
+                    _ou_decay = 1.0 - _ratio
+                    _ou_sigma = _gain * step_px * math.sqrt(_ratio)
+                # 曲率耦合系数每条轨迹采样一次，避免循环内重抽导致参数 t 局部抖动/倒退
+                _kc = random.uniform(0.45, 0.75) if bool(curvature_slow) else 0.0
                 acc = 0.0
                 for i in range(n):
                     acc += weights[i]
                     t = acc / wsum
                     if bez:
-                        # 曲率耦合（默认关）：贝塞尔中部曲率最大，参数点向中部聚拢
-                        if bool(curvature_slow):
-                            _kc = random.uniform(0.45, 0.75)
+                        if _kc > 0.0:
                             t = t + (_kc / (2.0 * math.pi)) * math.sin(
                                 2.0 * math.pi * t)
                             t = min(max(t, 0.0), 1.0)
@@ -1194,11 +1196,13 @@ class InputCore:
                             _s = math.sin(math.pi * t)
                             wx += (-e_dy / e_dist) * arc_amp * _s
                             wy += (e_dx / e_dist) * arc_amp * _s
-                    if ou_off:
-                        # 微颤包络 (1−t) 在终点归零，保证落点精确
-                        _env = max(0.0, 1.0 - t)
+                    if ou_on:
+                        ou_off = ou_off * _ou_decay + _ou_sigma * random.gauss(0.0, 1.0)
+                        _env = math.sin(math.pi * t)
                         wx += (-e_dy / e_dist) * ou_off * _env
                         wy += (e_dx / e_dist) * ou_off * _env
+                if ou_on:
+                    self._ou_offset = ou_off
                     if callable(path_sink):
                         try:
                             path_sink(float(wx), float(wy))
