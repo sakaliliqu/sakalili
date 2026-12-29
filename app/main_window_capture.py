@@ -622,20 +622,6 @@ class MainWindowCaptureMixin:
                 if hasattr(self, "mp_potion_spin")
                 else int(self.key_config.get("mp_potion_pct", 0))),
             "input_backend": str(self.backend_combo.currentData() or "serial"),
-            "reconnect_enabled": (bool(self.reconnect_check.isChecked())
-                                  if hasattr(self, "reconnect_check")
-                                  else bool(self.key_config.get("reconnect_enabled", False))),
-            "reconnect_login_mode": (str(self.reconnect_mode_combo.currentData() or "auto")
-                                     if hasattr(self, "reconnect_mode_combo")
-                                     else str(self.key_config.get("reconnect_login_mode", "auto"))),
-            "reconnect_account": (self.reconnect_account_edit.text().strip()
-                                  if hasattr(self, "reconnect_account_edit")
-                                  else str(self.key_config.get("reconnect_account", ""))),
-            "reconnect_password_dpapi": self._reconnect_password_token(),
-            "reconnect_template_dir": str(
-                self.key_config.get("reconnect_template_dir") or ""),
-            "reconnect_match_threshold": float(
-                self.key_config.get("reconnect_match_threshold", 0.78)),
             "serial_port": self._serial_port_value(),
             "manual_forward_window_hwnd": int(
                 getattr(self, "forward_hwnd", 0) or 0),
@@ -673,24 +659,6 @@ class MainWindowCaptureMixin:
                 self.patrol_teleport_order_combo.currentData()
                 or "dir_then_key"),
             "platform_center": dict(self.platform_center or {}),
-            "rest_enabled": (bool(self.rest_enabled_check.isChecked())
-                             if hasattr(self, "rest_enabled_check")
-                             else bool(self.key_config.get("rest_enabled", False))),
-            "rest_point": dict(self.rest_point or {}),
-            "rest_grind_s": (int(self.rest_grind_spin.value())
-                             if hasattr(self, "rest_grind_spin")
-                             else int(self.key_config.get("rest_grind_s", 300))),
-            "rest_rest_s": (int(self.rest_rest_spin.value())
-                            if hasattr(self, "rest_rest_spin")
-                            else int(self.key_config.get("rest_rest_s", 60))),
-            "rest_radius_px": (
-                float(self.rest_radius_spin.value())
-                if hasattr(self, "rest_radius_spin")
-                else float(self.key_config.get("rest_radius_px", 6.0))),
-            "rest_jump_start_px": (
-                float(self.rest_jump_spin.value())
-                if hasattr(self, "rest_jump_spin")
-                else float(self.key_config.get("rest_jump_start_px", 40.0))),
             # 三个输入框已从界面移除：沿用当前配置值（文件中已有值继续生效）
             "realme_class": (str(self.realme_class).strip() or "realme"),
             "monster_prefix": (str(self.monster_prefix).strip().rstrip("*").strip()
@@ -710,7 +678,9 @@ class MainWindowCaptureMixin:
             "fullmap_platform_whitelist": self._platform_whitelist_map(),
             "fullmap_ladder_whitelist": self._ladder_whitelist_map(),
             "fullmap_platform_blacklist": self._blacklist_map(),
-            "vital_mode": str(self.key_config.get("vital_mode") or "color"),
+            "vital_mode": (str(self.vital_mode_combo.currentData() or "color")
+                           if hasattr(self, "vital_mode_combo")
+                           else str(self.key_config.get("vital_mode") or "color")),
             "fullmap_enable_jump_grab": (
                 bool(self.fullmap_jump_grab_check.isChecked())
                 if hasattr(self, "fullmap_jump_grab_check")
@@ -723,20 +693,73 @@ class MainWindowCaptureMixin:
                 bool(self.fullmap_long_drop_check.isChecked())
                 if hasattr(self, "fullmap_long_drop_check")
                 else bool(self.key_config.get("fullmap_enable_long_drop", True))),
+            "fullmap_scroll_capture": (
+                bool(self.fullmap_scroll_capture_check.isChecked())
+                if hasattr(self, "fullmap_scroll_capture_check")
+                else bool(self.key_config.get("fullmap_scroll_capture", False))),
+            "attack_stall_warn_s": (
+                float(self.attack_stall_spin.value())
+                if hasattr(self, "attack_stall_spin")
+                else float(self.key_config.get("attack_stall_warn_s", 60.0))),
+            "away_alert_enabled": (
+                bool(self.away_alert_check.isChecked())
+                if hasattr(self, "away_alert_check")
+                else bool(self.key_config.get("away_alert_enabled", True))),
+            "away_alert_after_s": (
+                float(self.away_alert_spin.value())
+                if hasattr(self, "away_alert_spin")
+                else float(self.key_config.get("away_alert_after_s", 300.0))),
+            "jz_alert_enabled": (
+                bool(self.jz_alert_check.isChecked())
+                if hasattr(self, "jz_alert_check")
+                else bool(self.key_config.get("jz_alert_enabled", True))),
+            "jc_rec_enabled": (
+                bool(self.jc_rec_enabled_check.isChecked())
+                if hasattr(self, "jc_rec_enabled_check")
+                else bool(self.key_config.get("jc_rec_enabled", True))),
+            "jc_rec_dir": (
+                self.jc_rec_dir_edit.text().strip()
+                if hasattr(self, "jc_rec_dir_edit")
+                else str(self.key_config.get("jc_rec_dir") or r"E:\w11\自动\测谎截图")),
             "hud_mask_enabled": bool(self.key_config.get("hud_mask_enabled", True)),
             "hud_mask_bottom_px": int(self.key_config.get("hud_mask_bottom_px", 0) or 0),
             "teleport_points": list(self.key_config.get("teleport_points") or []),
             "drop_points": list(self.key_config.get("drop_points") or []),
             "safe_zones": list(self.key_config.get("safe_zones") or []),
             "combat_fence": dict(self.key_config.get("combat_fence") or {}) or None,
-            # 拟人化参数：界面暂无控件，按字段透传已加载/外部编辑的值，
-            # 避免界面上改个按键就把这些参数重置成默认值。
             **{name: self.key_config.get(name, DEFAULT_KEY_CONFIG[name])
                for name in HUMAN_CFG_FIELDS},
+            "human_enabled": (
+                bool(self.human_enabled_check.isChecked())
+                if hasattr(self, "human_enabled_check")
+                else bool(self.key_config.get("human_enabled", True))),
+            "human_rhythm_enabled": (
+                bool(self.human_rhythm_check.isChecked())
+                if hasattr(self, "human_rhythm_check")
+                else bool(self.key_config.get("human_rhythm_enabled", True))),
+            "human_exgauss_enabled": (
+                bool(self.human_exgauss_check.isChecked())
+                if hasattr(self, "human_exgauss_check")
+                else bool(self.key_config.get("human_exgauss_enabled", True))),
+            "human_hick_enabled": (
+                bool(self.human_hick_check.isChecked())
+                if hasattr(self, "human_hick_check")
+                else bool(self.key_config.get("human_hick_enabled", True))),
+            "human_burst_enabled": (
+                bool(self.human_burst_check.isChecked())
+                if hasattr(self, "human_burst_check")
+                else bool(self.key_config.get("human_burst_enabled", False))),
             "ui_verbose_log": self._is_verbose_log_enabled(),
-            # 全图巡路驻留点拟人化（A+B）：同样透传，避免界面保存把外部改值重置
             **{name: self.key_config.get(name, DEFAULT_KEY_CONFIG[name])
                for name in FULLMAP_DWELL_CFG_FIELDS},
+            "fullmap_dwell_point_mode": (
+                str(self.fullmap_dwell_mode_combo.currentData() or "arrival_bias")
+                if hasattr(self, "fullmap_dwell_mode_combo")
+                else str(self.key_config.get("fullmap_dwell_point_mode", "arrival_bias"))),
+            "fullmap_roam_prob": (
+                float(self.fullmap_roam_prob_spin.value()) / 100.0
+                if hasattr(self, "fullmap_roam_prob_spin")
+                else float(self.key_config.get("fullmap_roam_prob", 0.75))),
         }
 
     def _on_export_key_attack_config(self) -> None:
@@ -866,9 +889,7 @@ class MainWindowCaptureMixin:
                    self.patrol_teleport_enable_check,
                    self.patrol_teleport_dist_spin,
                    self.patrol_teleport_order_combo,
-                   self.rest_enabled_check, self.rest_grind_spin,
-                   self.rest_rest_spin, self.rest_radius_spin,
-                   self.rest_jump_spin]
+                   self.vital_mode_combo]
         widgets += list(self.realme_facing_combos.values())
         widgets += list(self.range_spins.values())
         widgets += self.timed_enabled + self.timed_key_edit
@@ -923,6 +944,9 @@ class MainWindowCaptureMixin:
                     _chk.blockSignals(False)
             self.potion_enabled_check.setChecked(
                 bool(data.get("potion_enabled", False)))
+            _vm_idx = self.vital_mode_combo.findData(
+                str(data.get("vital_mode") or "color").strip().lower())
+            self.vital_mode_combo.setCurrentIndex(_vm_idx if _vm_idx >= 0 else 0)
             self.heal_key_edit.setText(str(data.get("heal_key") or "1"))
             self.mana_key_edit.setText(str(data.get("mana_key") or "2"))
             self.hp_potion_spin.setValue(int(data.get("hp_potion_pct", 0)))
@@ -950,16 +974,8 @@ class MainWindowCaptureMixin:
                 0, self.patrol_teleport_order_combo.findData(
                     str(data.get("patrol_teleport_order") or "dir_then_key"))))
             self.platform_center = dict(data.get("platform_center") or {})
-            self.rest_point = dict(data.get("rest_point") or {})
-            self.rest_enabled_check.setChecked(
-                bool(data.get("rest_enabled", False)))
             self.group_enemy_check.setChecked(
                 bool(data.get("group_enemy_enabled", False)))
-            self.rest_grind_spin.setValue(int(data.get("rest_grind_s", 300)))
-            self.rest_rest_spin.setValue(int(data.get("rest_rest_s", 60)))
-            self.rest_radius_spin.setValue(float(data.get("rest_radius_px", 6.0)))
-            self.rest_jump_spin.setValue(
-                float(data.get("rest_jump_start_px", 40.0)))
             rng = data.get("attack_range") or {}
             for side, box in self.range_spins.items():
                 box.setValue(int(rng.get(side, box.value())))
@@ -975,7 +991,6 @@ class MainWindowCaptureMixin:
             for widget in widgets:
                 widget.blockSignals(False)
         self._sync_patrol_teleport_enabled()
-        self._refresh_rest_marker()
         self._refresh_dual_info_label()
         self._sync_potion_enabled_state(log=False)
 
@@ -1045,12 +1060,6 @@ class MainWindowCaptureMixin:
             self._log_script(f"[按键] 保存 key_config.json 失败：{exc}")
             return
         self.key_config = data
-        if hasattr(self, "reconnect_password_edit"):
-            self.reconnect_password_edit.clear()
-            self.reconnect_password_edit.setPlaceholderText(
-                "已保存 DPAPI 密文；留空保持不变"
-                if data.get("reconnect_password_dpapi") else
-                "输入后仅保存当前 Windows 用户的 DPAPI 密文")
         # 每次保存都确认绳子/安全区是否落盘（持久化验证）
         has_rope = bool(data.get("rope_line"))
         has_safe = bool(data.get("safe_zones"))
@@ -1061,9 +1070,7 @@ class MainWindowCaptureMixin:
         self.jz_prefix = data["jz_prefix"]
         self._attack_range = dict(data["attack_range"])
         self.platform_center = dict(data.get("platform_center") or {})
-        self.rest_point = dict(data.get("rest_point") or {})
         self._refresh_platform_marker()
-        self._refresh_rest_marker()
         self._publish_minimap()
         rng = data["attack_range"]
         slots = "，".join(
@@ -3536,9 +3543,9 @@ class MainWindowCaptureMixin:
         self._update_ugp1_buttons()
         self._handle_ugp1_notify_state(state, detail)
 
-    # ---- UGP1 断线提醒（企业微信） ---- #
+    # ---- UGP1 断线提醒（企业微信，持续断开 2 分钟后通知） ---- #
     def _handle_ugp1_notify_state(self, state: str, detail: str) -> None:
-        """只在“连过之后又断开且持续 3s 未恢复”时提醒，避免自动重连抖动刷屏。"""
+        """已连接后若退回 listening 或 disconnected 且持续 2 分钟未恢复，发企业微信提醒。"""
         if state == "connected":
             was_alerted = self._ugp1_alert_sent
             self._ugp1_down_timer.stop()
@@ -3546,10 +3553,10 @@ class MainWindowCaptureMixin:
             self._ugp1_alert_sent = False
             self._ugp1_was_connected = True
             if was_alerted:
-                self._notify_ugp1_async("OBS 脚本桥接已恢复", "[桥接恢复]")
+                self._notify_ugp1_async("OBS 脚本桥接已恢复连接", "[桥接恢复]")
             return
-        if state != "disconnected":
-            return                    # connecting：重连中，不改变上面的判定
+        if state not in ("disconnected", "listening"):
+            return                    # connecting：握手中，不改变上面的判定
         if self._ugp1_mute_notify:
             # 手动断开 / 停止脚本 / F12 / 关窗 / start 内部重连：主动停止，不提醒
             self._ugp1_down_timer.stop()
@@ -3558,14 +3565,17 @@ class MainWindowCaptureMixin:
             self._ugp1_was_connected = False
             return
         if not self._ugp1_was_connected:
-            return                    # 从未连上过：初次连接失败不提醒
+            return                    # 从未连上过：初次等待连接不提醒
+        if self._ugp1_alert_pending:
+            self._ugp1_down_detail = str(detail or self._ugp1_down_detail or "")
+            return                    # 已在 2 分钟倒计时中，不重置计时器
         self._ugp1_was_connected = False
         self._ugp1_alert_pending = True
         self._ugp1_down_detail = str(detail or "")
         self._ugp1_down_timer.start(UGP1_DOWN_DEBOUNCE_MS)
 
     def _on_ugp1_down_timeout(self) -> None:
-        """断开已持续 3s：仍然没连上才发一条；60s 内不重复发。"""
+        """断开已持续 2 分钟：仍然没连上才发一条；60s 内不重复发。"""
         if not self._ugp1_alert_pending:
             return
         self._ugp1_alert_pending = False
@@ -3573,12 +3583,12 @@ class MainWindowCaptureMixin:
             return
         now = time.monotonic()
         if now - self._ugp1_last_alert_at < UGP1_ALERT_COOLDOWN_S:
-            self._log_script("[UGP1] 断线已持续 3s，但距上次提醒不足 60s，本次不重复发送")
+            self._log_script("[桥接] 断线已持续 2 分钟，但距上次提醒不足 60s，本次不重复发送")
             return
         self._ugp1_last_alert_at = now
         self._ugp1_alert_sent = True
         detail = f"（{self._ugp1_down_detail}）" if self._ugp1_down_detail else ""
-        self._notify_ugp1_async(f"OBS 脚本桥接已断开{detail}", "[桥接]")
+        self._notify_ugp1_async(f"OBS 脚本桥接已断开超过 2 分钟{detail}", "[桥接]")
     def _notify_ugp1_async(self, text: str, tag: str) -> None:
         """企业微信发送丢到守护线程，HTTP 超时不阻塞界面。"""
         notifier = self.notifier

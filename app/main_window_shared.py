@@ -167,7 +167,7 @@ from .minimap_state import (publish as publish_minimap,
                             read_minimap_hz as _read_minimap_hz,
                             read_realme_gate as _read_realme_gate)
 from .minimap_zoom import MinimapZoomDialog, frame_to_qimage
-from .notify import WeChatNotifier
+from .notify import WEBHOOK_NAME, WeChatNotifier, resolve_webhook
 from .paths import app_dir, resource, resource_dirs
 from .region_state import publish_region, union_rect
 from .region_selector import select_region
@@ -213,7 +213,7 @@ UM_CURSOR_TTL_S = 10.0
 
 # UGP1 桥接断线提醒：断开后要持续这么久仍未恢复才算「真断」，避免自动重连
 # 的短暂抖动反复发消息；两次断线提醒之间至少间隔这么久。
-UGP1_DOWN_DEBOUNCE_MS = 3000
+UGP1_DOWN_DEBOUNCE_MS = 120000
 UGP1_ALERT_COOLDOWN_S = 60.0
 
 # 分域检测：整块外层区域跑 monster / realme（攻击判定用）。

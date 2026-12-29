@@ -55,22 +55,6 @@ def _apply_external_key_config():
         return None
 
     # 全图巡路：阶段3 开关 / 地图 id / VERIFY 参数（key_config 可覆盖）
-    reconnect_on = data.get("reconnect_enabled", CONFIG["reconnect_enabled"])
-    if isinstance(reconnect_on, str):
-        reconnect_on = reconnect_on.strip().lower() in ("1", "true", "yes", "on")
-    CONFIG["reconnect_enabled"] = bool(reconnect_on)
-    login_mode = str(data.get("reconnect_login_mode") or "auto").strip().lower()
-    if login_mode in ("auto", "official", "classic"):
-        CONFIG["reconnect_login_mode"] = login_mode
-    CONFIG["reconnect_account"] = str(data.get("reconnect_account") or "")
-    token = str(data.get("reconnect_password_dpapi") or "")
-    CONFIG["reconnect_password_dpapi"] = token if token.startswith("dpapi1:") else ""
-    CONFIG["reconnect_template_dir"] = str(data.get("reconnect_template_dir") or "")
-    try:
-        CONFIG["reconnect_match_threshold"] = max(
-            0.30, min(0.99, float(data.get("reconnect_match_threshold", 0.78))))
-    except (TypeError, ValueError):
-        pass
     if "fullmap_autopilot" in data:
         CONFIG["fullmap_autopilot"] = bool(data.get("fullmap_autopilot"))
     if "fullmap_map_id" in data:
@@ -248,59 +232,23 @@ def _apply_external_key_config():
             "zone_w": int(center.get("zone_w") or 0),
             "zone_h": int(center.get("zone_h") or 0),
         }
-    # 休息点：开关 / 坐标（仿平台中心写法）/ 两个时长基准
-    rest_on = data.get("rest_enabled", CONFIG["rest_enabled"])
-    if isinstance(rest_on, str):
-        rest_on = rest_on.strip().lower() in ("1", "true", "yes", "on")
-    CONFIG["rest_enabled"] = bool(rest_on)
-    rest_pt = data.get("rest_point")
-    if isinstance(rest_pt, dict):
-        def _rnum(name):
+    # 告警开关与阈值 + 测谎录像配置（主界面可配）
+    for _af, _lo, _hi in (("attack_stall_warn_s", 5.0, 3600.0),
+                          ("away_alert_after_s", 5.0, 86400.0)):
+        if _af in data:
             try:
-                val = rest_pt.get(name)
-                return None if val is None else float(val)
+                CONFIG[_af] = max(_lo, min(_hi, float(data.get(_af))))
             except (TypeError, ValueError):
-                return None
-        try:
-            rzw = max(0, int(rest_pt.get("zone_w") or 0))
-            rzh = max(0, int(rest_pt.get("zone_h") or 0))
-        except (TypeError, ValueError):
-            rzw = rzh = 0
-        CONFIG["rest_point"] = {
-            "x": _rnum("x"), "y": _rnum("y"),
-            "nx": _rnum("nx"), "ny": _rnum("ny"),
-            "zone_w": rzw, "zone_h": rzh,
-        }
-    for field in ("rest_grind_s", "rest_rest_s"):
-        try:
-            CONFIG[field] = max(
-                1.0, min(86400.0, float(data.get(field, CONFIG[field]))))
-        except (TypeError, ValueError):
-            pass
-    try:
-        CONFIG["rest_arrive_px"] = max(
-            0.5, min(200.0, float(data.get("rest_arrive_px",
-                                           CONFIG["rest_arrive_px"]))))
-    except (TypeError, ValueError):
-        pass
-    try:
-        CONFIG["rest_radius_px"] = max(
-            0.5, min(100.0, float(data.get("rest_radius_px",
-                                           CONFIG["rest_radius_px"]))))
-    except (TypeError, ValueError):
-        pass
-    try:
-        CONFIG["rest_jump_start_px"] = max(
-            0.0, min(1000.0, float(data.get("rest_jump_start_px",
-                                            CONFIG["rest_jump_start_px"]))))
-    except (TypeError, ValueError):
-        pass
-    try:
-        CONFIG["rest_jitter_pct"] = max(
-            0.0, min(0.9, float(data.get("rest_jitter_pct",
-                                         CONFIG["rest_jitter_pct"]))))
-    except (TypeError, ValueError):
-        pass
+                pass
+    for _abf in ("away_alert_enabled", "jz_alert_enabled", "jc_rec_enabled"):
+        if _abf in data:
+            _abv = data.get(_abf)
+            if isinstance(_abv, str):
+                _abv = _abv.strip().lower() in ("1", "true", "yes", "on")
+            CONFIG[_abf] = bool(_abv)
+    _jdir = str(data.get("jc_rec_dir") or "").strip()
+    if _jdir:
+        CONFIG["jc_rec_dir"] = _jdir
     name = str(data.get("realme_class") or "").strip()
     if name:
         CONFIG["realme_name"] = name

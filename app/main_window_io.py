@@ -211,23 +211,6 @@ class MainWindowIOMixin:
         """兼容旧方法名。"""
         self._refresh_zone_label()
 
-    def _refresh_rest_label(self) -> None:
-        if not hasattr(self, "rest_label"):
-            return
-        point = self._rest_local_point()
-        if point is None:
-            self.rest_label.setText("休息点：未设置")
-            return
-        self.rest_label.setText(
-            f"休息点：({point[0]:.0f}, {point[1]:.0f})（小地图像素）")
-
-    def _refresh_rest_marker(self) -> None:
-        """刷新休息点文字；放大窗口正在选休息点时同时画十字（radius=0）。"""
-        self._refresh_rest_label()
-        dialog = self._zoom_dialog
-        if (dialog is not None
-                and getattr(self, "_zoom_pick_target", "center") == "rest"):
-            dialog.canvas.set_marker(self._rest_local_point(), 0.0)
 
     def _on_clear_rope(self) -> None:
         self._rope_pick_p1 = None
@@ -764,18 +747,6 @@ class MainWindowIOMixin:
             self.btn_detect.setText("识别当前画面")
 
     def _fill_stats(self, stats: list, total: int, speed: dict) -> None:
-        self.stats_table.setRowCount(len(stats))
-        for row, item in enumerate(stats):
-            color = class_color(item["cls_id"])
-            name_item = QTableWidgetItem(item["name"])
-            name_item.setForeground(color)
-            font = QFont()
-            font.setBold(True)
-            name_item.setFont(font)
-            self.stats_table.setItem(row, 0, name_item)
-            self.stats_table.setItem(row, 1, QTableWidgetItem(str(item["count"])))
-            self.stats_table.setItem(row, 2, QTableWidgetItem(f"{item['max_conf']:.3f}"))
-        self.stats_table.resizeColumnsToContents()
         infer = speed.get("infer_ms", 0.0)
         live = self.detect_auto_check.isChecked()
         tail = f" · {'实时' if live else '按需'} · CPU 推理 {infer:.1f} ms"
@@ -796,7 +767,6 @@ class MainWindowIOMixin:
             self.summary_label.setText(f"检测到 {total} 个目标：{names}" + tail)
 
     def _clear_stats(self) -> None:
-        self.stats_table.setRowCount(0)
         self.display.clear_detections()
         self.summary_label.setText("等待图像…")
         # 预览短时保持/统计复位，停止后重新开始不沿用旧框

@@ -47,22 +47,6 @@ class MainWindowMinimapMixin:
         sh = int(center.get("zone_h") or zh) or zh
         return float(px) * zw / sw, float(py) * zh / sh
 
-    def _rest_local_point(self):
-        """休息点换算成当前小地图区域的局部像素 (lx, ly)；未设置返回 None。"""
-        point = self.rest_point or {}
-        zone = self.zones.get("me")
-        if not zone:
-            return None
-        zw, zh = int(zone[2]), int(zone[3])
-        nx, ny = point.get("nx"), point.get("ny")
-        if nx is not None and ny is not None:
-            return float(nx) * zw, float(ny) * zh
-        px, py = point.get("x"), point.get("y")
-        if px is None or py is None:
-            return None
-        sw = int(point.get("zone_w") or zw) or zw
-        sh = int(point.get("zone_h") or zh) or zh
-        return float(px) * zw / sw, float(py) * zh / sh
 
     def _refresh_platform_marker(self) -> None:
         zone = self.zones.get("me")
@@ -131,29 +115,6 @@ class MainWindowMinimapMixin:
             f"[平台挂机] 平台中心已设为小地图局部 ({lx:.1f},{ly:.1f})，"
             f"容错半径 {self.tolerance_spin.value()} px")
 
-    def _set_rest_point_from_local(self, lx: float, ly: float,
-                                   zw: int, zh: int) -> None:
-        """休息点统一入口：允许在平台容错圈外，只按小地图边界裁剪。"""
-        zw, zh = max(1, int(zw)), max(1, int(zh))
-        lx = min(max(float(lx), 0.0), max(0.0, zw - 1.0))
-        ly = min(max(float(ly), 0.0), max(0.0, zh - 1.0))
-        point = {"x": round(lx, 2), "y": round(ly, 2),
-                 "nx": round(lx / zw, 5), "ny": round(ly / zh, 5),
-                 "zone_w": zw, "zone_h": zh}
-        self.rest_point = point
-        self.key_config["rest_point"] = point
-        self._save_key_config_now()
-        self._refresh_rest_marker()
-        self._publish_minimap()
-        self._log_script(
-            f"[休息] 休息点已设为小地图局部 ({lx:.1f},{ly:.1f})"
-            "（允许在平台容错圈外）")
-
-    def _on_rest_enabled_toggled(self, checked: bool) -> None:
-        self.key_config["rest_enabled"] = bool(checked)
-        self._save_key_config_now()
-        self._publish_minimap()
-        self._log_script(f"[休息] 休息点{'已启用' if checked else '已关闭'}")
 
     def _on_clear_safe_zones(self) -> None:
         if hasattr(self, "display"):
@@ -353,12 +314,12 @@ class MainWindowMinimapMixin:
 
     def _open_zoom_picker(self, target: str = "center") -> None:
         target = str(target or "center")
-        if target not in ("center", "rest", "rope", "safe", "tp", "drop"):
+        if target not in ("center", "rope", "safe", "tp", "drop"):
             target = "center"
         self._zoom_pick_target = target
         zone = self.zones.get("me")
         if not zone:
-            hint = ("先画好小地图区域，再用放大选点" if target in ("center", "rest")
+            hint = ("先画好小地图区域，再用放大选点" if target == "center"
                     else "先画好小地图区域，再用放大窗口画绳子/瞬移点/安全区")
             self._log_script(hint)
             return
@@ -406,10 +367,7 @@ class MainWindowMinimapMixin:
             self._zoom_dialog.canvas.set_safe_list(local_safes)
         # 设置交互模式（只影响鼠标行为，不影响渲染）
         self._zoom_dialog.set_mode(target)
-        if target == "rest":
-            self._zoom_dialog.hint.setText(
-                "在小地图上点一下设定休息点（不含容错圈）")
-        elif target == "rope":
+        if target == "rope":
             self._zoom_dialog.hint.setText(
                 "左键点两次画一根绳子（垂直，X 锁定第一次点击）；右键取消第一个端点/撤销上一条")
         elif target == "tp":
@@ -548,10 +506,6 @@ class MainWindowMinimapMixin:
         zone = self.zones.get("me")
         if not zone:
             return
-        if getattr(self, "_zoom_pick_target", "center") == "rest":
-            self._set_rest_point_from_local(lx, ly,
-                                            int(zone[2]), int(zone[3]))
-            return
         self._set_platform_center_from_local(lx, ly, int(zone[2]), int(zone[3]))
 
     def _refresh_zoom_source(self) -> None:
@@ -568,12 +522,8 @@ class MainWindowMinimapMixin:
         lx, ly = max(0, lx), max(0, ly)
         zw, zh = min(zw, fw - lx), min(zh, fh - ly)
         crop = frame[ly:ly + zh, lx:lx + zw]
-        if getattr(self, "_zoom_pick_target", "center") == "rest":
-            point = self._rest_local_point()
-            radius = 0.0
-        else:
-            point = self._platform_local_point()
-            radius = float(self.tolerance_spin.value())
+        point = self._platform_local_point()
+        radius = float(self.tolerance_spin.value())
         dialog.set_source(frame_to_qimage(crop), point, radius)
 
     def _active_minimap_image_rect(self):
@@ -610,24 +560,6 @@ class MainWindowMinimapMixin:
                 if hasattr(self, "patrol_teleport_order_combo")
                 else "dir_then_key"),
             "center": dict(self.platform_center or {}),
-            "rest_enabled": (bool(self.rest_enabled_check.isChecked())
-                             if hasattr(self, "rest_enabled_check")
-                             else bool(self.key_config.get("rest_enabled", False))),
-            "rest_point": dict(self.rest_point or {}),
-            "rest_grind_s": (int(self.rest_grind_spin.value())
-                             if hasattr(self, "rest_grind_spin")
-                             else int(self.key_config.get("rest_grind_s", 300))),
-            "rest_rest_s": (int(self.rest_rest_spin.value())
-                            if hasattr(self, "rest_rest_spin")
-                            else int(self.key_config.get("rest_rest_s", 60))),
-            "rest_radius_px": (
-                float(self.rest_radius_spin.value())
-                if hasattr(self, "rest_radius_spin")
-                else float(self.key_config.get("rest_radius_px", 6.0))),
-            "rest_jump_start_px": (
-                float(self.rest_jump_spin.value())
-                if hasattr(self, "rest_jump_spin")
-                else float(self.key_config.get("rest_jump_start_px", 40.0))),
             "jump_key": (self.jump_key_edit.text().strip().lower()
                          if hasattr(self, "jump_key_edit") else "c"),
             "teleport_key": (self.teleport_key_edit.text().strip().lower()
@@ -1758,7 +1690,10 @@ class MainWindowMinimapMixin:
         对齐。每次运行写一个独立时间戳子目录，避免多次采集混在一起；
         限频约 10fps，采够素材后把 FULLMAP_SCROLL_CAPTURE 改为 False 即可停。
         """
-        if not FULLMAP_SCROLL_CAPTURE or frame is None or box is None:
+        cap_on = (bool(self.fullmap_scroll_capture_check.isChecked())
+                  if hasattr(self, "fullmap_scroll_capture_check")
+                  else bool(self.key_config.get("fullmap_scroll_capture", FULLMAP_SCROLL_CAPTURE)))
+        if not cap_on or frame is None or box is None:
             return
         now = time.monotonic()
         if now - float(getattr(self, "_scroll_cap_at", 0.0)) \

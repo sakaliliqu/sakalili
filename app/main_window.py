@@ -93,7 +93,6 @@ class MainWindow(MainWindowUIMixin, MainWindowCaptureMixin, MainWindowMinimapMix
         # 跨线程安全布尔缓存：供 _log_verbose 在后台线程读取，不直接访问 Qt 控件
         self._ui_verbose_log = bool(self.key_config.get("ui_verbose_log", False))
         self.platform_center = dict(self.key_config.get("platform_center") or {})
-        self.rest_point = dict(self.key_config.get("rest_point") or {})
         self._minimap_seq = 0
         self._minimap_error_logged = False
         self._minimap_empty_sig = None
@@ -342,7 +341,6 @@ class MainWindow(MainWindowUIMixin, MainWindowCaptureMixin, MainWindowMinimapMix
         self._restore_overlay()
         self._restore_last_session()
         self._refresh_platform_marker()
-        self._refresh_rest_marker()
         self._log_script(
             "[输入] 当前输入后端="
             f"{self._backend_label(str(self.key_config.get('input_backend') or 'serial'))}"
@@ -358,7 +356,7 @@ class MainWindow(MainWindowUIMixin, MainWindowCaptureMixin, MainWindowMinimapMix
         "group_attack_direction",
         "group_enemy_enabled",
         "jump_key", "teleport_key", "loot_enabled", "loot_key",
-        "potion_enabled",
+        "potion_enabled", "vital_mode",
         "heal_key", "mana_key", "hp_potion_pct", "mp_potion_pct",
         "input_backend", "serial_port", "grind_mode",
         "tolerance_px", "patrol_range_w_px", "patrol_range_h_px",

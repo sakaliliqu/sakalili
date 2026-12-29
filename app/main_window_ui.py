@@ -141,9 +141,6 @@ class MainWindowUIMixin:
         g_canvas_rope = QGroupBox("绳子 / 安全区 / 瞬移点 / 下跳点")
         v_canvas_rope = QVBoxLayout(g_canvas_rope)
         lay_canvas.addWidget(g_canvas_rope)
-        g_canvas_rest = QGroupBox("休息区")
-        v_canvas_rest = QVBoxLayout(g_canvas_rest)
-        lay_canvas.addWidget(g_canvas_rest)
 
         # ---------------- 屏幕区域 ----------------
         g_region = QGroupBox("1 · 屏幕区域")
@@ -424,19 +421,6 @@ class MainWindowUIMixin:
         v.addWidget(self.model_status)
         lay_screen.addWidget(g_model)
 
-        # ---------------- 统计 ----------------
-        g_stats = QGroupBox("3 · 检测统计")
-        v = QVBoxLayout(g_stats)
-        self.stats_table = QTableWidget(0, 3)
-        self.stats_table.setHorizontalHeaderLabels(["类别", "数量", "最高置信度"])
-        self.stats_table.verticalHeader().setVisible(False)
-        self.stats_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.stats_table.setSelectionMode(QTableWidget.NoSelection)
-        self.stats_table.horizontalHeader().setStretchLastSection(True)
-        self.stats_table.setMinimumHeight(130)
-        v.addWidget(self.stats_table)
-
-        lay_screen.addWidget(g_stats)
 
         # ---------------- 按键与攻击 ----------------
         g_keys = QGroupBox("4 · 按键与攻击（脚本）")
@@ -606,6 +590,19 @@ class MainWindowUIMixin:
             "不勾选 = 完全关闭（不做 OCR、脚本不按药键），默认不勾选。")
         self.potion_enabled_check.toggled.connect(self._on_potion_enabled_toggled)
         key_form.addRow("", self.potion_enabled_check)
+
+        self.vital_mode_combo = QComboBox()
+        self.vital_mode_combo.addItem("像素色条（极速，推荐）", "color")
+        self.vital_mode_combo.addItem("EasyOCR（数字识别）", "ocr")
+        _vmode_idx = self.vital_mode_combo.findData(
+            str(self.key_config.get("vital_mode") or "color").strip().lower())
+        self.vital_mode_combo.setCurrentIndex(_vmode_idx if _vmode_idx >= 0 else 0)
+        self.vital_mode_combo.setToolTip(
+            "像素色条：直接测量血条/蓝条颜色填充比例，耗时 <0.2ms；\n"
+            "EasyOCR：识别血蓝条数字（已加画面变化门控与单行快路径）。")
+        self.vital_mode_combo.currentIndexChanged.connect(self._on_vital_mode_changed)
+        self._wheel_safe(self.vital_mode_combo)
+        key_form.addRow("血蓝识别", self.vital_mode_combo)
 
         self.heal_key_edit = QLineEdit(str(self.key_config.get("heal_key", "1")))
         self.heal_key_edit.setMaxLength(16)
@@ -784,6 +781,45 @@ class MainWindowUIMixin:
         edge_row.addWidget(self.fullmap_long_drop_check)
         edge_row.addStretch(1)
         canvas_form.addRow("巡路动作", edge_row)
+
+        # 全图巡路行为微调（驻留模式 + 顺路漫游概率）与卷轴素材采集开关
+        roam_row = QHBoxLayout()
+        roam_row.setContentsMargins(0, 0, 0, 0)
+        roam_row.setSpacing(6)
+        self.fullmap_dwell_mode_combo = QComboBox()
+        self.fullmap_dwell_mode_combo.addItem("偏置+前瞻(拟人)", "arrival_bias")
+        self.fullmap_dwell_mode_combo.addItem("平台中心", "center")
+        _dm_idx = self.fullmap_dwell_mode_combo.findData(
+            str(self.key_config.get("fullmap_dwell_point_mode") or "arrival_bias"))
+        self.fullmap_dwell_mode_combo.setCurrentIndex(_dm_idx if _dm_idx >= 0 else 0)
+        self.fullmap_dwell_mode_combo.setToolTip(
+            "全图巡路到达平台后的停点策略：\n"
+            "偏置+前瞻：按朝向随机偏移并朝下一动作提前站位；\n"
+            "平台中心：固定停在平台几何中心。")
+        self.fullmap_dwell_mode_combo.currentIndexChanged.connect(self._save_key_config_now)
+        self.fullmap_roam_prob_spin = QSpinBox()
+        self.fullmap_roam_prob_spin.setRange(0, 100)
+        self.fullmap_roam_prob_spin.setSingleStep(5)
+        self.fullmap_roam_prob_spin.setSuffix(" %")
+        self.fullmap_roam_prob_spin.setFixedWidth(68)
+        self.fullmap_roam_prob_spin.setValue(
+            int(round(float(self.key_config.get("fullmap_roam_prob", 0.75)) * 100)))
+        self.fullmap_roam_prob_spin.setToolTip("顺路往平台较宽一侧多走半段的概率（0~100%）")
+        self.fullmap_roam_prob_spin.valueChanged.connect(self._save_key_config_now)
+        self._wheel_safe(self.fullmap_dwell_mode_combo, self.fullmap_roam_prob_spin)
+        roam_row.addWidget(self.fullmap_dwell_mode_combo, 1)
+        roam_row.addWidget(QLabel("漫游"))
+        roam_row.addWidget(self.fullmap_roam_prob_spin)
+        canvas_form.addRow("巡路行为", roam_row)
+
+        self.fullmap_scroll_capture_check = QCheckBox("采集卷轴拼接素材（落盘截图）")
+        self.fullmap_scroll_capture_check.setChecked(
+            bool(self.key_config.get("fullmap_scroll_capture", False)))
+        self.fullmap_scroll_capture_check.setToolTip(
+            "勾选后（全图巡路时）以 ~10fps 将小地图画布逐帧保存到 outputs/fullmap_scroll_seq/；\n"
+            "日常挂机请保持取消，避免持续写盘。切换立即生效。")
+        self.fullmap_scroll_capture_check.toggled.connect(self._save_key_config_now)
+        canvas_form.addRow("卷轴采集", self.fullmap_scroll_capture_check)
 
         self._init_map_selection()
         # 延后到事件循环：拓扑构建可能耗时，不阻塞界面搭建
@@ -981,85 +1017,6 @@ class MainWindowUIMixin:
         self.dual_info_label.setWordWrap(True)
         v_canvas_rope.addWidget(self.dual_info_label)
 
-        # 休息点：挂机时长到 → 走到休息点 X → 按一次跳跃 → 休息倒计时 → 回到挂机；
-        # 关闭即完全恢复原纯挂机，不影响原有巡逻 / 攻击逻辑。
-        rest_row = QHBoxLayout()
-        self.rest_enabled_check = QCheckBox("启用休息点")
-        self.rest_enabled_check.setChecked(
-            bool(self.key_config.get("rest_enabled", False)))
-        self.rest_enabled_check.setToolTip(
-            "开启后：挂机时长到了先普通走位接近，进入「跳跃起点」距离后持续跳跃"
-            "到休息点范围内，休息一段时间后返回，如此循环。\n"
-            "关闭 = 完全恢复原来的纯挂机。")
-        self.rest_enabled_check.toggled.connect(self._on_rest_enabled_toggled)
-        self.btn_zoom_pick_rest = QPushButton("放大选休息点…")
-        self.btn_zoom_pick_rest.setToolTip(
-            "把小地图区域放大后点一下设定休息点；允许选在平台容错圈之外。\n"
-            "坐标保存到 key_config.json，供脚本前往/返回。")
-        self.btn_zoom_pick_rest.clicked.connect(
-            lambda: self._open_zoom_picker("rest"))
-        rest_row.addWidget(self.rest_enabled_check)
-        rest_row.addWidget(self.btn_zoom_pick_rest)
-        v_canvas_rest.addLayout(rest_row)
-
-        rest_time_row = QHBoxLayout()
-        self.rest_grind_spin = QSpinBox()
-        self.rest_grind_spin.setRange(1, 86400)
-        self.rest_grind_spin.setSuffix(" s")
-        self.rest_grind_spin.setValue(
-            int(self.key_config.get("rest_grind_s", 300)))
-        self.rest_grind_spin.setToolTip(
-            "每次挂机多久去休息一次（基准值，脚本每次按 ±15% 随机）。")
-        self.rest_grind_spin.valueChanged.connect(self._save_key_config_now)
-        self.rest_rest_spin = QSpinBox()
-        self.rest_rest_spin.setRange(1, 86400)
-        self.rest_rest_spin.setSuffix(" s")
-        self.rest_rest_spin.setValue(
-            int(self.key_config.get("rest_rest_s", 60)))
-        self.rest_rest_spin.setToolTip(
-            "每次休息多久（基准值，脚本每次按 ±15% 随机）。")
-        self.rest_rest_spin.valueChanged.connect(self._save_key_config_now)
-        self._wheel_safe(self.rest_grind_spin, self.rest_rest_spin)
-        rest_time_row.addWidget(QLabel("挂机时长"))
-        rest_time_row.addWidget(self.rest_grind_spin, 1)
-        rest_time_row.addWidget(QLabel("休息时长"))
-        rest_time_row.addWidget(self.rest_rest_spin, 1)
-        v_canvas_rest.addLayout(rest_time_row)
-
-        rest_area_row = QHBoxLayout()
-        self.rest_radius_spin = QDoubleSpinBox()
-        self.rest_radius_spin.setRange(0.5, 50.0)
-        self.rest_radius_spin.setSingleStep(0.5)
-        self.rest_radius_spin.setDecimals(1)
-        self.rest_radius_spin.setSuffix(" px")
-        self.rest_radius_spin.setValue(
-            float(self.key_config.get("rest_radius_px", 6.0)))
-        self.rest_radius_spin.setToolTip(
-            "休息点范围半径（小地图像素）：dx²+dy² 在圆内才算到达；"
-            "休息期间离开会自动走回。默认 6px。")
-        self.rest_radius_spin.valueChanged.connect(self._save_key_config_now)
-        self._wheel_safe(self.rest_radius_spin)
-        rest_area_row.addWidget(QLabel("范围半径"))
-        rest_area_row.addWidget(self.rest_radius_spin, 1)
-        self.rest_jump_spin = QDoubleSpinBox()
-        self.rest_jump_spin.setRange(0.0, 500.0)
-        self.rest_jump_spin.setSingleStep(5.0)
-        self.rest_jump_spin.setDecimals(0)
-        self.rest_jump_spin.setSuffix(" px")
-        self.rest_jump_spin.setValue(
-            float(self.key_config.get("rest_jump_start_px", 40.0)))
-        self.rest_jump_spin.setToolTip(
-            "水平距离小于它才进入「持续跳跃靠近」；之前只普通走位。默认 40px。")
-        self.rest_jump_spin.valueChanged.connect(self._save_key_config_now)
-        self._wheel_safe(self.rest_jump_spin)
-        rest_area_row.addWidget(QLabel("跳跃起点"))
-        rest_area_row.addWidget(self.rest_jump_spin, 1)
-        v_canvas_rest.addLayout(rest_area_row)
-
-        self.rest_label = QLabel("休息点：未设置")
-        self.rest_label.setObjectName("Hint")
-        self.rest_label.setWordWrap(True)
-        v_canvas_rest.addWidget(self.rest_label)
 
         v.addLayout(key_form)
 
@@ -1203,6 +1160,85 @@ class MainWindowUIMixin:
         v.addLayout(key_io_row)
         lay_keys.addWidget(g_keys)
 
+        # ---------------- 拟人化与告警 ----------------
+        g_human = QGroupBox("拟人化与告警阈值（脚本启动生效）")
+        v_hum = QVBoxLayout(g_human)
+        self.human_enabled_check = QCheckBox("启用拟人化总开关")
+        self.human_enabled_check.setChecked(
+            bool(self.key_config.get("human_enabled", True)))
+        self.human_enabled_check.toggled.connect(self._save_key_config_now)
+        v_hum.addWidget(self.human_enabled_check)
+
+        rhy_row1 = QHBoxLayout()
+        self.human_rhythm_check = QCheckBox("节奏慢漂移")
+        self.human_rhythm_check.setChecked(
+            bool(self.key_config.get("human_rhythm_enabled", True)))
+        self.human_rhythm_check.setToolTip("1/f 慢漂移，让操作节奏随时间自然起伏")
+        self.human_rhythm_check.toggled.connect(self._save_key_config_now)
+        self.human_exgauss_check = QCheckBox("ex-Gaussian 反应")
+        self.human_exgauss_check.setChecked(
+            bool(self.key_config.get("human_exgauss_enabled", True)))
+        self.human_exgauss_check.setToolTip("高斯主体 + 指数尾，更贴合真人反应时间分布")
+        self.human_exgauss_check.toggled.connect(self._save_key_config_now)
+        rhy_row1.addWidget(self.human_rhythm_check)
+        rhy_row1.addWidget(self.human_exgauss_check)
+        rhy_row1.addStretch(1)
+        v_hum.addLayout(rhy_row1)
+
+        rhy_row2 = QHBoxLayout()
+        self.human_hick_check = QCheckBox("Hick 律犹豫")
+        self.human_hick_check.setChecked(
+            bool(self.key_config.get("human_hick_enabled", True)))
+        self.human_hick_check.setToolTip("怪物越多，切换目标的微停顿按对数略增")
+        self.human_hick_check.toggled.connect(self._save_key_config_now)
+        self.human_burst_check = QCheckBox("爆发-停顿（降效）")
+        self.human_burst_check.setChecked(
+            bool(self.key_config.get("human_burst_enabled", False)))
+        self.human_burst_check.setToolTip("连续操作后随机长停顿 0.5~3s，会降低刷图效率，默认关")
+        self.human_burst_check.toggled.connect(self._save_key_config_now)
+        rhy_row2.addWidget(self.human_hick_check)
+        rhy_row2.addWidget(self.human_burst_check)
+        rhy_row2.addStretch(1)
+        v_hum.addLayout(rhy_row2)
+
+        alert_form = QFormLayout()
+        self.attack_stall_spin = QSpinBox()
+        self.attack_stall_spin.setRange(5, 3600)
+        self.attack_stall_spin.setSingleStep(10)
+        self.attack_stall_spin.setSuffix(" s")
+        self.attack_stall_spin.setValue(
+            int(round(float(self.key_config.get("attack_stall_warn_s", 60.0)))))
+        self.attack_stall_spin.setToolTip("连续这么久未攻击时通过企业微信告警")
+        self.attack_stall_spin.valueChanged.connect(self._save_key_config_now)
+        alert_form.addRow("停手看门狗", self.attack_stall_spin)
+
+        away_row = QHBoxLayout()
+        self.away_alert_check = QCheckBox("启用离区提醒")
+        self.away_alert_check.setChecked(
+            bool(self.key_config.get("away_alert_enabled", True)))
+        self.away_alert_check.toggled.connect(self._save_key_config_now)
+        self.away_alert_spin = QSpinBox()
+        self.away_alert_spin.setRange(5, 86400)
+        self.away_alert_spin.setSingleStep(30)
+        self.away_alert_spin.setSuffix(" s")
+        self.away_alert_spin.setValue(
+            int(round(float(self.key_config.get("away_alert_after_s", 300.0)))))
+        self.away_alert_spin.setToolTip("离开挂机区域超过该秒数发企业微信提醒")
+        self.away_alert_spin.valueChanged.connect(self._save_key_config_now)
+        away_row.addWidget(self.away_alert_check)
+        away_row.addWidget(self.away_alert_spin)
+        away_row.addStretch(1)
+        alert_form.addRow("离区提醒", away_row)
+
+        self.jz_alert_check = QCheckBox("启用卷轴出现企业微信提醒（jz*）")
+        self.jz_alert_check.setChecked(
+            bool(self.key_config.get("jz_alert_enabled", True)))
+        self.jz_alert_check.toggled.connect(self._save_key_config_now)
+        alert_form.addRow("", self.jz_alert_check)
+        self._wheel_safe(self.attack_stall_spin, self.away_alert_spin)
+        v_hum.addLayout(alert_form)
+        lay_keys.addWidget(g_human)
+
         # ---------------- 脚本 ----------------
         g_script = QGroupBox("5 · 键鼠自动化脚本")
         v = QVBoxLayout(g_script)
@@ -1237,39 +1273,6 @@ class MainWindowUIMixin:
         self.auto_check.toggled.connect(self._on_auto_toggle)
         v.addWidget(self.auto_check)
 
-        self.reconnect_check = QCheckBox("断线后自动重连（仅挂机脚本运行时）")
-        self.reconnect_check.setChecked(bool(self.key_config.get("reconnect_enabled", False)))
-        self.reconnect_check.setToolTip(
-            "参考图连续两个新鲜帧确认后才接管；先释放全部按键并停止战斗，"
-            "地图就绪两帧后恢复。F12/停止始终优先。参考图目录可在 key_config.json 配置。")
-        self.reconnect_check.toggled.connect(self._save_key_config_now)
-        v.addWidget(self.reconnect_check)
-        reconnect_form = QFormLayout()
-        self.reconnect_mode_combo = QComboBox()
-        self.reconnect_mode_combo.addItem("自动识别官方/经典登录页", "auto")
-        self.reconnect_mode_combo.addItem("官方登录页", "official")
-        self.reconnect_mode_combo.addItem("经典登录页", "classic")
-        idx = self.reconnect_mode_combo.findData(
-            str(self.key_config.get("reconnect_login_mode", "auto")))
-        self.reconnect_mode_combo.setCurrentIndex(max(0, idx))
-        self.reconnect_mode_combo.currentIndexChanged.connect(self._save_key_config_now)
-        self._wheel_safe(self.reconnect_mode_combo)
-        reconnect_form.addRow("登录页", self.reconnect_mode_combo)
-        self.reconnect_account_edit = QLineEdit(
-            str(self.key_config.get("reconnect_account", "")))
-        self.reconnect_account_edit.setMaxLength(256)
-        self.reconnect_account_edit.editingFinished.connect(self._save_key_config_now)
-        reconnect_form.addRow("账号", self.reconnect_account_edit)
-        self.reconnect_password_edit = QLineEdit()
-        self.reconnect_password_edit.setEchoMode(QLineEdit.Password)
-        self.reconnect_password_edit.setMaxLength(512)
-        self.reconnect_password_edit.setPlaceholderText(
-            "已保存 DPAPI 密文；留空保持不变"
-            if self.key_config.get("reconnect_password_dpapi") else
-            "输入后仅保存当前 Windows 用户的 DPAPI 密文")
-        self.reconnect_password_edit.editingFinished.connect(self._save_key_config_now)
-        reconnect_form.addRow("密码", self.reconnect_password_edit)
-        v.addLayout(reconnect_form)
 
         row = QHBoxLayout()
         self.btn_run = QPushButton("运行")
@@ -1461,6 +1464,41 @@ class MainWindowUIMixin:
         ugp1_hint.setWordWrap(True)
         v.addWidget(ugp1_hint)
         lay_auto.addWidget(g_ugp1)
+
+        # ---------------- 企业微信通知与测谎录像 ----------------
+        g_notify = QGroupBox("8 · 企业微信通知与测谎录像")
+        v_ntf = QVBoxLayout(g_notify)
+        ntf_form = QFormLayout()
+        wh_row = QHBoxLayout()
+        self.wechat_webhook_edit = QLineEdit(str(resolve_webhook().get("url") or ""))
+        self.wechat_webhook_edit.setPlaceholderText("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...")
+        self.wechat_webhook_edit.setToolTip("保存到程序目录 wechat_webhook.txt，主程序与挂机脚本共用")
+        self.btn_webhook_save = QPushButton("保存")
+        self.btn_webhook_save.clicked.connect(self._save_wechat_webhook)
+        self.btn_webhook_test = QPushButton("测试")
+        self.btn_webhook_test.clicked.connect(self._test_wechat_webhook)
+        wh_row.addWidget(self.wechat_webhook_edit, 1)
+        wh_row.addWidget(self.btn_webhook_save)
+        wh_row.addWidget(self.btn_webhook_test)
+        ntf_form.addRow("企业微信链接", wh_row)
+
+        self.jc_rec_enabled_check = QCheckBox("测谎小游戏自动录像（shapes 期间）")
+        self.jc_rec_enabled_check.setChecked(
+            bool(self.key_config.get("jc_rec_enabled", True)))
+        self.jc_rec_enabled_check.toggled.connect(self._save_key_config_now)
+        ntf_form.addRow("", self.jc_rec_enabled_check)
+
+        rec_row = QHBoxLayout()
+        self.jc_rec_dir_edit = QLineEdit(
+            str(self.key_config.get("jc_rec_dir") or r"E:\w11\自动\测谎截图"))
+        self.jc_rec_dir_edit.editingFinished.connect(self._save_key_config_now)
+        self.btn_jc_rec_browse = QPushButton("浏览…")
+        self.btn_jc_rec_browse.clicked.connect(self._browse_jc_rec_dir)
+        rec_row.addWidget(self.jc_rec_dir_edit, 1)
+        rec_row.addWidget(self.btn_jc_rec_browse)
+        ntf_form.addRow("录像保存目录", rec_row)
+        v_ntf.addLayout(ntf_form)
+        lay_auto.addWidget(g_notify)
 
         # ---------------- 发布 LKVM（原独立 lkvm_publisher.py 集成进主程序） ----------------
         g_pub = QGroupBox("发布 LKVM（采集卡 → 共享内存）")

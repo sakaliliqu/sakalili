@@ -135,51 +135,6 @@ def main():
              "attack_stall_alerted": False}
     # 定时槽位整组关闭时，poll() 立即返回，行为和以前完全一致
     timed = _TimedKeys(CONFIG["timed_keys"], ATTACK_KEY)
-    reconnect = None
-    reconnect_live = {"snap": None, "mm": None}
-    if CONFIG.get("reconnect_enabled"):
-        try:
-            from reconnect_fsm import ReconnectController
-
-            def _reconnect_map_ready():
-                snap = reconnect_live.get("snap")
-                mm = reconnect_live.get("mm")
-                if snap is None or mm is None or getattr(mm, "me", None) is None:
-                    return False
-                return any(
-                    str(getattr(d, "name", "") or "").lower().startswith(REALME)
-                    and float(getattr(d, "conf", 0.0) or 0.0) >= MIN_CONF
-                    for d in (getattr(snap, "detections", None) or ()))
-
-            template_dir = str(CONFIG.get("reconnect_template_dir") or "").strip()
-            if not template_dir:
-                base = (os.path.dirname(_KEY_CONFIG_PATH) if _KEY_CONFIG_PATH
-                        else os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-                template_dir = os.path.join(base, "reconnect_templates")
-            grabber = getattr(_scr_api, "grab_recognized", None) if _scr_api else None
-
-            def _reconnect_frame_origin():
-                info = _scr_api.info() if _scr_api else {}
-                client = info.get("client")
-                roi = _scr_api.recognized_rect() if _scr_api else None
-                if info.get("mode") == "window" and client and roi:
-                    return int(roi[0]) - int(client[0]), int(roi[1]) - int(client[1])
-                return (0, 0)
-
-            def _reconnect_release(reason):
-                _release_inputs(state, reason)
-                motion = globals().get("_FULLMAP_MOTION")
-                driver = getattr(motion, "driver", None)
-                if driver is not None and hasattr(driver, "_held"):
-                    driver._held = None
-
-            reconnect = ReconnectController(
-                CONFIG, kb, ms, grabber or (lambda: None),
-                _reconnect_release, log,
-                map_ready=_reconnect_map_ready, frame_origin=_reconnect_frame_origin,
-                sleep_fn=sleep)
-        except Exception as exc:
-            log(f"[重连] 初始化失败，本次不自动重连：{type(exc).__name__}: {exc}")
     try:
         while True:
             # 优雅停止：F12 / 停止按钮后置位，尽快跳出主循环，让 finally 释放键鼠并关 COM4
@@ -270,21 +225,6 @@ def main():
                     if mm is not None else None
                 )
             )
-            reconnect_live["snap"] = snap
-            reconnect_live["mm"] = mm
-            if reconnect is not None and reconnect.tick():
-                timed.release_due(state, force=True)
-                _release_inputs(state, "断线重连接管：停止战斗/巡路")
-                _reset_jump_state(state, "断线重连接管")
-                _reset_transient_combat_and_motion_state(state)
-                state.pop("realme_still_since", None)
-                state.pop("realme_still_pos", None)
-                state.pop("ml_still_deadline", None)
-                state["away_since"] = None
-                state["away_alerted"] = False
-                state["away_inside_since"] = None
-                _poll_sleep()
-                continue
             # 卷轴提醒：外层 YOLO 的 jz* → 企业微信（连续出现只提醒一次）
             _jz_alert_scan(snap, state)
 
@@ -589,14 +529,6 @@ def main():
                 except (TypeError, ValueError):
                     pass
 
-            # 休息点状态机：启用且处于「前往/休息中」时接管本帧；
-            # 关闭或仍处挂机阶段返回 False，完全走下面的原有分支。
-            # 全图巡路阶段1 不接管（休息点会按键，阶段1 禁止）。
-            if mode != "patrol" and _rest_tick(state, snap, mm, settings):
-                timed.poll(state["z_held"], state.get("jc_suppress", False),
-                           state.get("atk_key_held"), state=state)
-                _poll_sleep()
-                continue
             if mode != "patrol":
                 # 切出全图巡路：先松掉标定步按住的方向键
                 _fullmap_walk_abort(state, "已切出全图巡路")

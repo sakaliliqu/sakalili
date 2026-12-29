@@ -263,17 +263,48 @@ class MainWindowScriptMixin:
     # —— 画布视图（全图巡路累积小地图 + 黄点，内嵌在「画布视图」标签页顶部） —— #
     # 全图巡路画布面板、平台/绳多选、闭环校验与拉黑方法已拆至 app/main_window_patrol.py (FullmapPatrolMixin)
 
-    def _reconnect_password_token(self) -> str:
-        old = str(self.key_config.get("reconnect_password_dpapi") or "")
-        edit = getattr(self, "reconnect_password_edit", None)
-        raw = edit.text() if edit is not None else ""
-        if not raw:
-            return old
+    def _on_vital_mode_changed(self, _index: int = -1) -> None:
+        self._save_key_config_now()
+        self._vital_result = {"hp": None, "mp": None, "ts": 0.0}
+        self._vital_ocr_at = 0.0
+        self._refresh_vital_label()
+        mode = str(self.key_config.get("vital_mode") or "color")
+        self._log_script(f"[吃药] 血蓝条识别模式切换为：{mode}（立即生效）")
+
+    def _save_wechat_webhook(self) -> None:
+        url = (self.wechat_webhook_edit.text().strip()
+               if hasattr(self, "wechat_webhook_edit") else "")
+        path = os.path.join(app_dir(), WEBHOOK_NAME)
         try:
-            return protect_password(raw)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write((url + "\n") if url else "")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            self._log_script(
+                f"[通知] 企业微信 Webhook 已保存到 {path}"
+                if url else f"[通知] 企业微信 Webhook 已清空（{path}）")
         except OSError as exc:
-            self._log_script(f"[重连] DPAPI 加密失败，保留旧密文：{exc}")
-            return old
+            self._log_script(f"[通知] 保存企业微信 Webhook 失败：{exc}")
+            QMessageBox.warning(self, "保存失败", str(exc))
+
+    def _test_wechat_webhook(self) -> None:
+        self._save_wechat_webhook()
+        url = (self.wechat_webhook_edit.text().strip()
+               if hasattr(self, "wechat_webhook_edit") else "")
+        if not url:
+            QMessageBox.information(self, "测试通知", "请先填写企业微信 Webhook 链接。")
+            return
+        self._notify_ugp1_async("【测试】sakalili 企业微信通知通道正常", "[通知测试]")
+
+    def _browse_jc_rec_dir(self) -> None:
+        cur = (self.jc_rec_dir_edit.text().strip()
+               if hasattr(self, "jc_rec_dir_edit") else "") or app_dir()
+        picked = QFileDialog.getExistingDirectory(self, "选择测谎录像保存目录", cur)
+        if picked and hasattr(self, "jc_rec_dir_edit"):
+            self.jc_rec_dir_edit.setText(picked)
+            self._save_key_config_now()
 
     def _vital_zone_ratios(self) -> dict:
         """血条/蓝条区域相对当前画面尺寸的比例；未设置返回 None。"""
