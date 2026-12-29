@@ -243,12 +243,15 @@ class ManualForwarder:
         self._inactive_since = 0.0  # 门控宽限期起点（0 表示未进入宽限）
         self._state_text = "未启用"
 
-    def _log_once(self, text: str) -> None:
-        """同一次启用期间，完全相同的日志只输出一次。"""
+    def _log_once(self, text: str, key: object = None) -> None:
+        """同一次启用期间，同一去重键（默认整行文本）只输出一次，并限制集合上限防内存泄漏。"""
+        dedup_key = text if key is None else key
         with self._lock:
-            if text in self._seen_logs:
+            if dedup_key in self._seen_logs:
                 return
-            self._seen_logs.add(text)
+            if len(self._seen_logs) >= 512:
+                self._seen_logs.clear()
+            self._seen_logs.add(dedup_key)
         self._log(text)
 
     # ------------------------------------------------------------------ 生命周期
@@ -476,7 +479,8 @@ class ManualForwarder:
                     self._last_sent_sig = sig
                     self._log_once(
                         f"[转发·发] S帧  btn=0x{btn:02X}  mod=0x{mod:02X}  "
-                        f"keys={[hex(u) for u in usages]}  wheel={wheel}  xy={xy}")
+                        f"keys={[hex(u) for u in usages]}  wheel={wheel}  xy={xy}",
+                        key=("S", btn, mod, usages))
                 if not self._core.manual_forward_state(
                         xy[0], xy[1], btn, mod, usages, wheel):
                     self._state_text = "串口不可用"
@@ -779,7 +783,8 @@ class ManualForwarder:
                 self._btn_hold.pop(bit, None)
                 self._log_once(
                     f"[转发·钩] {name}按下  btn=0x{self._btn:02X}  "
-                    f"down_at={now:.3f}")
+                    f"down_at={now:.3f}",
+                    key=("btn_down", bit, self._btn))
             else:
                 pressed_at = self._btn_down_at.pop(bit, None)
                 due = (pressed_at + MIN_PRESS_S) if pressed_at is not None else 0.0
@@ -789,12 +794,14 @@ class ManualForwarder:
                     self._btn_hold[bit] = due
                     self._log_once(
                         f"[转发·钩] {name}抬起  保持{hold_ms:.0f}ms  "
-                        f"btn=0x{self._btn:02X}(hold中)")
+                        f"btn=0x{self._btn:02X}(hold中)",
+                        key=("btn_up_hold", bit, self._btn))
                 else:
                     self._btn &= ~bit
                     self._log_once(
                         f"[转发·钩] {name}抬起  长按直接释放  "
-                        f"btn=0x{self._btn:02X}")
+                        f"btn=0x{self._btn:02X}",
+                        key=("btn_up", bit, self._btn))
             self._dirty.set()
 
 

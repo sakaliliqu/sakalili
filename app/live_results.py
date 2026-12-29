@@ -251,6 +251,11 @@ class Snapshot:
     def __init__(self, raw: dict) -> None:
         self.seq = int(raw.get("seq", -1))
         self.ts = float(raw.get("ts", 0.0))
+        _gen = raw.get("generation")
+        try:
+            self.generation = int(_gen) if _gen is not None else None
+        except (TypeError, ValueError):
+            self.generation = None
         self.source = str(raw.get("source", "none"))
         self.reason = str(raw.get("reason", ""))
         region = raw.get("region")

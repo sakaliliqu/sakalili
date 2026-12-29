@@ -86,22 +86,36 @@ class P9Coordinator:
             return []
         drops: list[dict] = []
         for idx, det in enumerate(detections or ()):
+            _zone = getattr(det, "zone", None)
+            if _zone is None and isinstance(det, dict):
+                _zone = det.get("zone")
+            if _zone is not None and str(_zone).strip().lower() == "outer_zoom":
+                continue
             name = str(getattr(det, "name", None)
                        or (det.get("name") if isinstance(det, dict) else "")).strip().lower()
             if not name or not any(name.startswith(p) for p in prefs):
                 continue
-            cx = getattr(det, "cx", None)
-            if cx is None and isinstance(det, dict):
-                cx = det.get("cx")
+            sc = getattr(det, "screen_center", None)
+            if sc is None and isinstance(det, dict):
+                sc = det.get("screen_center")
+            sv = getattr(det, "screen_valid", None)
+            if sv is None and isinstance(det, dict):
+                sv = det.get("screen_valid")
+            if sc is not None and sv is not False and len(sc) >= 2:
+                cx, cy = sc[0], sc[1]
+            else:
+                cx = getattr(det, "cx", None)
+                if cx is None and isinstance(det, dict):
+                    cx = det.get("cx")
+                cy = getattr(det, "cy", None)
+                if cy is None and isinstance(det, dict):
+                    cy = det.get("cy")
             if cx is None:
                 continue
             try:
                 x = float(cx)
             except (TypeError, ValueError):
                 continue
-            cy = getattr(det, "cy", None)
-            if cy is None and isinstance(det, dict):
-                cy = det.get("cy")
             try:
                 y = float(cy) if cy is not None else None
             except (TypeError, ValueError):
@@ -197,12 +211,11 @@ def filter_action_types(graph, allow_jump_grab: bool,
     new_edges = [e for e in getattr(graph, "edges", ())
                  if str(getattr(e, "action", "")) not in disallowed]
     return PlatformGraph(
-        dict(graph.nodes), new_edges,
+        str(getattr(graph, "map_id", "") or ""),
+        dict(graph.nodes),
         list(getattr(graph, "ladders", ())),
-        list(getattr(graph, "portals", ())),
-        map_id=getattr(graph, "map_id", ""),
-        foothold_count=getattr(graph, "foothold_count", 0),
-        metadata=dict(getattr(graph, "metadata", {}) or {}),
+        new_edges,
+        portals=list(getattr(graph, "portals", ())),
     )
 
 

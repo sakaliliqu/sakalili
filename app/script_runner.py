@@ -125,7 +125,10 @@ class _MouseAPI:
 
     def move_to(self, x: int, y: int) -> None:
         """绝对移动到 (x, y)。"""
-        self._api._core_or_stop().move_to(x, y)
+        core = self._api._core_or_stop()
+        if self._api.is_paused():
+            return
+        core.move_to(x, y)
 
     def move_to_screen(self, x: int, y: int, client_rect,
                        frame_size=None, **kwargs) -> bool:
@@ -135,15 +138,24 @@ class _MouseAPI:
         是画面尺寸 ``[w, h]``（可空）。支持 human/lognorm 等拟人化参数透传。
         返回 False 表示客户区无效、本帧未发送。
         """
-        return self._api._core_or_stop().move_to_screen(
+        core = self._api._core_or_stop()
+        if self._api.is_paused():
+            return False
+        return core.move_to_screen(
             x, y, client_rect, frame_size, **kwargs)
 
     def move(self, dx: int, dy: int) -> None:
         """相对移动 (dx, dy)，受系统指针加速度影响。"""
-        self._api._core_or_stop().move_by(dx, dy)
+        core = self._api._core_or_stop()
+        if self._api.is_paused():
+            return
+        core.move_by(dx, dy)
 
     def down(self, button: str = "left") -> None:
-        self._api._core_or_stop().mouse_down(button)
+        core = self._api._core_or_stop()
+        if self._api.is_paused():
+            return
+        core.mouse_down(button)
 
     def up(self, button: str = "left") -> None:
         # H2: 释放操作不经过 _core_or_stop，保证停止标志置位后 finally 里的抬键仍能执行
@@ -151,33 +163,52 @@ class _MouseAPI:
 
     def click(self, button: str = "left", count: int = 1,
               interval: float = 0.08, **kwargs) -> None:
-        self._api._core_or_stop().click(button, count, interval, **kwargs)
+        core = self._api._core_or_stop()
+        if self._api.is_paused():
+            return
+        core.click(button, count, interval, **kwargs)
 
     def double_click(self, button: str = "left", **kwargs) -> None:
-        self._api._core_or_stop().double_click(button, **kwargs)
+        core = self._api._core_or_stop()
+        if self._api.is_paused():
+            return
+        core.double_click(button, **kwargs)
 
     def click_client(self, x: int, y: int, button: str = "left", count: int = 1,
                      interval: float = 0.08, **kwargs) -> None:
-        self._api._core_or_stop().click_client(
+        core = self._api._core_or_stop()
+        if self._api.is_paused():
+            return
+        core.click_client(
             x, y, button, count, interval, **kwargs)
 
     def wheel_client(self, x: int, y: int, clicks: float,
                      horizontal: bool = False, **kwargs) -> None:
-        self._api._core_or_stop().mouse_wheel_client(
+        core = self._api._core_or_stop()
+        if self._api.is_paused():
+            return
+        core.mouse_wheel_client(
             x, y, clicks, horizontal, **kwargs)
 
     def scroll(self, clicks: float, horizontal: bool = False) -> None:
         """clicks > 0 向上/向左滚动。"""
-        self._api._core_or_stop().scroll(clicks, horizontal)
+        core = self._api._core_or_stop()
+        if self._api.is_paused():
+            return
+        core.scroll(clicks, horizontal)
 
     def drag_to(self, x: int, y: int, button: str = "left", duration: float = 0.2) -> None:
         """按住按钮拖拽到绝对坐标。"""
         core = self._api._core_or_stop()
+        if self._api.is_paused():
+            return
         start_x, start_y = self._api._monitor.mouse_position
         core.mouse_down(button)
         try:
             steps = max(1, int(duration / 0.02))
             for i in range(1, steps + 1):
+                if self._api.stop_requested() or self._api.is_paused():
+                    break
                 core.move_to(
                     int(start_x + (x - start_x) * i / steps),
                     int(start_y + (y - start_y) * i / steps),
@@ -195,33 +226,50 @@ class _KeyboardAPI:
         self._api = api
 
     def down(self, key: str) -> None:
-        self._api._core_or_stop().key_down(key)
+        core = self._api._core_or_stop()
+        if self._api.is_paused():
+            return
+        core.key_down(key)
 
     def up(self, key: str) -> None:
         # H2: 释放操作不经过 _core_or_stop，保证停止标志置位后 finally 里的抬键仍能执行
         self._api._core.key_up(key)
 
     def press(self, *keys: str) -> None:
-        self._api._core_or_stop().press(*keys)
+        core = self._api._core_or_stop()
+        if self._api.is_paused():
+            return
+        core.press(*keys)
 
     def release(self, *keys: str) -> None:
         # H2: 同上，释放类操作始终放行
         self._api._core.release(*keys)
 
     def tap(self, key: str, times: int = 1, interval: float = 0.08, **kwargs) -> None:
-        self._api._core_or_stop().tap(key, times, interval, **kwargs)
+        core = self._api._core_or_stop()
+        if self._api.is_paused():
+            return
+        core.tap(key, times, interval, **kwargs)
 
     def hotkey(self, *keys: str, **kwargs) -> None:
         """组合键，例如 hotkey('ctrl', 'c')。"""
-        self._api._core_or_stop().hotkey(*keys, **kwargs)
+        core = self._api._core_or_stop()
+        if self._api.is_paused():
+            return
+        core.hotkey(*keys, **kwargs)
 
     def type_text(self, text: str, interval: float = 0.085, **kwargs) -> None:
         """输入文本 (Unicode，支持中文)。"""
-        self._api._core_or_stop().type_text(text, interval, **kwargs)
+        core = self._api._core_or_stop()
+        if self._api.is_paused():
+            return
+        core.type_text(text, interval, **kwargs)
 
     def replace_text(self, text: str, interval: float = 0.045) -> None:
         """全选并逐字替换文本；每字符前检查停止信号并使用可中断 sleep，F12 可在单字符内中止。"""
         core = self._api._core_or_stop()
+        if self._api.is_paused():
+            return
         ctrl_down = False
         a_down = False
         try:
@@ -229,6 +277,8 @@ class _KeyboardAPI:
             core.key_down("ctrl")
             self._api.sleep(0.025)
             a_down = True
+            if self._api.is_paused():
+                return
             self._api._core_or_stop().key_down("a")
             self._api.sleep(0.055)
         finally:
@@ -246,6 +296,8 @@ class _KeyboardAPI:
         iv = max(0.0, float(interval))
         for ch in str(text):
             self._api.check_stop()
+            if self._api.is_paused():
+                return
             self._api._core_or_stop().type_text(ch, interval=0)
             if iv > 0.0:
                 self._api.sleep(iv)

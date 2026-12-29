@@ -708,7 +708,9 @@ class YoloDetector:
         st["static_u8"].copy_(torch.from_numpy(canvas).unsqueeze(0))
         st["x"].copy_(st["static_u8"].permute(0, 3, 1, 2))
         st["x"].div_(255.0)
+        torch.cuda.current_stream().synchronize()
         st["sess"].run_with_iobinding(st["io"])
+        st["io"].synchronize_outputs()
         detections = self._postprocess(st["out"], conf, iou, classes,
                                        h, w, r, left, top)
         ms = (time.perf_counter() - t0) * 1000.0
@@ -728,8 +730,11 @@ class YoloDetector:
             canvas.transpose(2, 0, 1)[None].astype(st["np_dtype"]) / 255.0
         )
         out_np = st["sess"].run(None, {st["inp_name"]: x_np})[0]
+        out_t = torch.from_numpy(out_np)
+        if out_t.dtype == torch.float16:
+            out_t = out_t.float()
         detections = self._postprocess(
-            torch.from_numpy(out_np), conf, iou, classes, h, w, r, left, top)
+            out_t, conf, iou, classes, h, w, r, left, top)
         ms = (time.perf_counter() - t0) * 1000.0
         return detections, {"infer_ms": ms, "total_ms": ms}
 

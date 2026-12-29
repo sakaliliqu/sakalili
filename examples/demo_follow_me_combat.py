@@ -385,10 +385,22 @@ def _tracked_monsters(snap, state):
     tracker = state.get("monster_tracker")
     if tracker is None:
         from fullmap_tracking import MonsterTracker
+        _cfg_buf_s = float(CONFIG.get("monster_tracker_buffer_ms", 120)) / 1000.0
+        _det_fps = max(5.0, float(CONFIG.get("detect_fps", 12) or 12))
+        _eff_buf_s = min(0.50, max(_cfg_buf_s, 3.0 / _det_fps))
         tracker = MonsterTracker(
-            buffer_s=float(CONFIG.get("monster_tracker_buffer_ms", 120)) / 1000.0,
+            buffer_s=_eff_buf_s,
             assoc_px=float(CONFIG.get("monster_tracker_assoc_px", 65.0)))
         state["monster_tracker"] = tracker
+    _snap_gen = getattr(snap, "generation", None)
+    _cur_gen = state.get("fullmap_generation")
+    if _snap_gen is not None and _cur_gen is not None:
+        try:
+            if int(_snap_gen) < int(_cur_gen):
+                # 旧图晚到的 YOLO 检测批直接忽略，绝不污染新图轨迹
+                return []
+        except (TypeError, ValueError):
+            pass
     if state.get("monster_tracker_stamp") != stamp:
         detections = []
         for det in raw:
@@ -396,10 +408,13 @@ def _tracked_monsters(snap, state):
                 x1, y1, x2, y2 = [float(v) for v in det.screen_xyxy]
             except (TypeError, ValueError):
                 continue
-            detections.append({"bbox": (x1, y1, x2 - x1, y2 - y1),
-                               "score": float(getattr(det, "conf", 0.0)),
-                               "name": str(getattr(det, "name", MONSTER))})
-        _gen = state.get("fullmap_generation")
+            item = {"bbox": (x1, y1, x2 - x1, y2 - y1),
+                    "score": float(getattr(det, "conf", 0.0)),
+                    "name": str(getattr(det, "name", MONSTER))}
+            if _snap_gen is not None:
+                item["generation"] = int(_snap_gen)
+            detections.append(item)
+        _gen = int(_snap_gen) if _snap_gen is not None else _cur_gen
         state["monster_tracker_tracks"] = tracker.update(
             detections, now, generation=_gen)
         state["monster_tracker_stamp"] = stamp
@@ -1004,8 +1019,10 @@ def _reset_transient_combat_and_motion_state(state) -> None:
     if not isinstance(state, dict):
         return
     for _k in ("patrol_lock", "patrol_new", "patrol_tp_pending",
-               "speed_est", "plat_seq", "plat_me"):
+               "speed_est", "plat_seq", "plat_me", "last_attack_at"):
         state[_k] = None
+    for _k in ("attack_cadence", "combat_brain", "atk_break_at", "atk_break_until"):
+        state.pop(_k, None)
     _hist = state.get("dl_cx_hist")
     if isinstance(_hist, list):
         _hist.clear()
@@ -1014,6 +1031,15 @@ def _reset_transient_combat_and_motion_state(state) -> None:
             _hist.clear()
         except Exception:
             pass
+    _mm_cache = globals().get("_MM_SNAPSHOT_CACHE")
+    if isinstance(_mm_cache, dict):
+        _mm_cache["at"] = 0.0
+        _mm_cache["snap"] = None
+    _v_cache = globals().get("_VITAL_CACHE")
+    if isinstance(_v_cache, dict):
+        _v_cache["key"] = None
+        _v_cache["data"] = None
+        _v_cache.pop("shm_seq", None)
     _reset_after_teleport(state)
 
 
@@ -1112,8 +1138,9 @@ def _nearest_monster_dy(snap, state, mm):
         return None
     rx, ry = _box_center(box)
     try:
-        reach = max(float(ATTACK_RANGE.get("left", 0.0)),
-                    float(ATTACK_RANGE.get("right", 0.0)))
+        _fwd_dy = float(ATTACK_RANGE.get("forward", 0.0) or 0.0)
+        reach = max(float(ATTACK_RANGE.get("left", _fwd_dy) or 0.0),
+                    float(ATTACK_RANGE.get("right", _fwd_dy) or 0.0))
     except (TypeError, ValueError):
         reach = 0.0
     reach = max(1.0, reach)
@@ -1179,8 +1206,13 @@ def _find_locked_monster(snap, box, rbox, band_margin=None, state=None, track_id
     if margin is None and CONFIG.get("attack_band_enabled", False):
         margin = max(0.0, float(CONFIG.get("attack_keep_margin_px", 30)))
     if margin:
-        rng = {side: max(0.0, float(ATTACK_RANGE.get(side, 0)) - float(margin))
-               for side in ("up", "down", "left", "right")}
+        _fwd = float(ATTACK_RANGE.get("forward", 0) or 0)
+        rng = {
+            "up": max(0.0, float(ATTACK_RANGE.get("up", 0) or 0) - float(margin)),
+            "down": max(0.0, float(ATTACK_RANGE.get("down", 0) or 0) - float(margin)),
+            "left": max(0.0, float(ATTACK_RANGE.get("left", _fwd) or 0) - float(margin)),
+            "right": max(0.0, float(ATTACK_RANGE.get("right", _fwd) or 0) - float(margin)),
+        }
     zone = _expand_box(rbox, rng) if rbox is not None else None
     best, best_d = None, None
     monsters = (_tracked_monsters(snap, state) if state is not None
@@ -1242,18 +1274,18 @@ def _attack_key_hold(state) -> None:
             return
         _bnxt = state.get("atk_break_at")
         if _bnxt is None:
-            state["atk_break_at"] = _bnow + _rand_ms(
-                CONFIG.get("human_attack_break_interval_s", (12.0, 35.0)))
+            state["atk_break_at"] = _bnow + _rand_s(
+                CONFIG.get("human_attack_break_interval_s", (12.0, 35.0)), 20.0)
         elif _bnow >= float(_bnxt):
             if random.random() < float(CONFIG.get("human_attack_break_prob", 0.5)):
-                _bd = _rand_ms(CONFIG.get("human_attack_break_s", (0.15, 0.45)))
+                _bd = _rand_s(CONFIG.get("human_attack_break_s", (0.15, 0.45)), 0.30)
                 state["atk_break_until"] = _bnow + _bd
-                state["atk_break_at"] = _bnow + _bd + _rand_ms(
-                    CONFIG.get("human_attack_break_interval_s", (12.0, 35.0)))
+                state["atk_break_at"] = _bnow + _bd + _rand_s(
+                    CONFIG.get("human_attack_break_interval_s", (12.0, 35.0)), 20.0)
                 _z_release(state, f"拟人化：攻击休息 {_bd:.2f}s")
                 return
-            state["atk_break_at"] = _bnow + _rand_ms(
-                CONFIG.get("human_attack_break_interval_s", (12.0, 35.0)))
+            state["atk_break_at"] = _bnow + _rand_s(
+                CONFIG.get("human_attack_break_interval_s", (12.0, 35.0)), 20.0)
     _lock_attack_facing(state)
     state["last_attack_at"] = time.monotonic()
     if state.get("attack_stall_alerted"):
@@ -1316,8 +1348,6 @@ def _predict_attack_point(lock, mb, seq, now):
         hist.append((seq, now, cx, cy))
         while len(hist) > frames:
             hist.pop(0)
-    else:
-        hist[-1] = (seq, now, cx, cy)
     vx = vy = 0.0
     if len(hist) >= 2:
         t0, x0, y0 = hist[0][1], hist[0][2], hist[0][3]
@@ -1330,7 +1360,7 @@ def _predict_attack_point(lock, mb, seq, now):
     if "lead_s" not in lock:
         raw = CONFIG.get("attack_predict_lead_s", (0.06, 0.16))
         if isinstance(raw, (tuple, list)):
-            lock["lead_s"] = 0.0 if random.random() < 0.15 else _rand_ms(raw)
+            lock["lead_s"] = 0.0 if random.random() < 0.15 else _rand_s(raw, 0.10)
         else:
             lock["lead_s"] = max(0.0, float(raw))
     lead = max(0.0, min(0.30, float(lock.get("lead_s") or 0.0)))
@@ -1986,8 +2016,9 @@ def _combat_screen_group_delta(state, delta, meta):
                      if abs(float(c["center"][1]) - ry) <= dy_max]
             if not cands:
                 return delta
-        radius = max(1.0, min(float(ATTACK_RANGE.get("left", 240)),
-                              float(ATTACK_RANGE.get("right", 240))))
+        _fwd_r = float(ATTACK_RANGE.get("forward", 240) or 240)
+        radius = max(1.0, min(float(ATTACK_RANGE.get("left", _fwd_r) or _fwd_r),
+                              float(ATTACK_RANGE.get("right", _fwd_r) or _fwd_r)))
         plan = scanline_stand([float(c["center"][0]) for c in cands], radius,
                               current_x=rx,
                               center_bias=float(CONFIG.get("combat_center_bias", 0.35)))
@@ -2123,30 +2154,32 @@ def _fullmap_combat_decide(state, snap, mm, settings, now):
         fence_raw = settings.get("combat_fence")
         fence_configured = isinstance(fence_raw, dict) and bool(fence_raw)
         fence = WorldRect.from_dict(settings.get("combat_fence_world"))
-        if fence_configured:
+        if fence_configured or pid is not None:
             allowed = set()
-            if fence is not None:
-                for monster in world_monsters:
-                    if fence.contains(monster["x"], monster["y"]):
-                        if monster.get("track_id") is not None:
-                            allowed.add(("track", int(monster["track_id"])))
-                        if monster.get("box") is not None:
-                            allowed.add(("box", tuple(round(float(v), 1)
-                                                     for v in monster["box"])))
+            for monster in world_monsters:
+                if fence_configured and (fence is None or not fence.contains(monster["x"], monster["y"])):
+                    continue
+                if monster.get("track_id") is not None:
+                    allowed.add(("track", int(monster["track_id"])))
+                if monster.get("box") is not None:
+                    allowed.add(("box", tuple(round(float(v), 1)
+                                             for v in monster["box"])))
             state["combat_probe_filter"] = lambda det: _combat_monster_key(det) in allowed
-            state["combat_probe_filter_key"] = ("fence", getattr(snap, "seq", None),
-                                                getattr(mm, "seq", None), len(allowed))
-            lock = state.get("attack_lock") or {}
-            lock_track = lock.get("track_id")
-            lock_box = lock.get("box")
-            lock_keys = set()
-            if lock_track is not None:
-                lock_keys.add(("track", int(lock_track)))
-            if lock_box is not None:
-                lock_keys.add(("box", tuple(round(float(v), 1) for v in lock_box)))
-            if lock and not (lock_keys & allowed):
-                state["attack_lock"] = None
-                _schedule_z_release(state, "电子围栏排除栏外锁定目标")
+            state["combat_probe_filter_key"] = (
+                "fence" if fence_configured else "same_plat",
+                getattr(snap, "seq", None), getattr(mm, "seq", None), pid, len(allowed))
+            if fence_configured:
+                lock = state.get("attack_lock") or {}
+                lock_track = lock.get("track_id")
+                lock_box = lock.get("box")
+                lock_keys = set()
+                if lock_track is not None:
+                    lock_keys.add(("track", int(lock_track)))
+                if lock_box is not None:
+                    lock_keys.add(("box", tuple(round(float(v), 1) for v in lock_box)))
+                if lock and not (lock_keys & allowed):
+                    state["attack_lock"] = None
+                    _schedule_z_release(state, "电子围栏排除栏外锁定目标")
         brain = state.get("combat_brain")
         if brain is None:
             brain = CombatBrain(

@@ -485,17 +485,19 @@ class FullmapPatrolMixin:
                     if str(getattr(e, "action", "")) not in disallowed
                     and (getattr(e, "ladder_id", None) is None
                          or int(getattr(e, "ladder_id")) not in blk_set)
+                    and (getattr(e, "target_ladder_id", None) is None
+                         or int(getattr(e, "target_ladder_id")) not in blk_set)
                 ]
                 new_ladders = [
                     ld for ld in getattr(graph, "ladders", ())
                     if int(getattr(ld, "id", -1)) not in blk_set
                 ]
                 eff_graph = type(graph)(
-                    dict(graph.nodes), new_edges, new_ladders,
-                    list(getattr(graph, "portals", ())),
-                    map_id=getattr(graph, "map_id", ""),
-                    foothold_count=getattr(graph, "foothold_count", 0),
-                    metadata=dict(getattr(graph, "metadata", {}) or {}),
+                    str(getattr(graph, "map_id", "") or ""),
+                    dict(graph.nodes),
+                    new_ladders,
+                    new_edges,
+                    portals=list(getattr(graph, "portals", ())),
                 )
         except Exception:
             eff_graph = graph

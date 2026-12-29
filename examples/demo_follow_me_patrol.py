@@ -459,6 +459,13 @@ def _hard_release_move_keys(state, reason=""):
     现在全图 MotionDriver 自己追踪物理按住的键（held_keys/release_held），
     只对真实按住的键补发 up；不再每帧无条件对四个方向键发空 up（25Hz×4 条输入帧）。
     """
+    _fsm_hr = state.get("fullmap_fsm") if isinstance(state, dict) else None
+    if (_fsm_hr is not None and hasattr(_fsm_hr, "cancel_async")
+            and threading.current_thread().name != "fullmap-motion-exec"):
+        try:
+            _fsm_hr.cancel_async(timeout_s=0.3)
+        except Exception:
+            pass
     _z_release(state, reason, immediate=True)
     try:
         _release_rest_jump(state, reason)
@@ -1588,7 +1595,7 @@ def _do_patrol_teleport(state, key, order, reason) -> bool:
     if _combo:
         try:
             _combo_s = (_rand_ms(_combo) if isinstance(_combo, (list, tuple))
-                        else max(0.0, float(_combo)))
+                        else max(0.0, float(_combo)) / 1000.0)
         except (TypeError, ValueError):
             _combo_s = 0.0
         gap = max(gap, _combo_s)
@@ -2344,29 +2351,32 @@ def _fullmap_autopilot_step(state, mm, now):
         return
     _p9 = _fullmap_get_p9(state)
     if _p9 is not None:
-        state["fullmap_generation"] = _p9.sync_generation(mid, state.get("fullmap_generation"))
+        state["fullmap_generation"] = _p9.sync_generation(mid, loc.get("generation"))
     _base_graph = _fullmap_get_graph({"map_id": mid})
-    graph = _fullmap_filtered_graph(_base_graph, _blk_lids)
+    _filt_graph = _fullmap_filtered_graph(_base_graph, _blk_lids)
+    graph = _filt_graph
     if graph is None:
         return
+    _edge_toggles = _fullmap_edge_toggles(mm)
     # 若勾选了特定平台或绳子，进一步构建受限子图（按所选平台与绳子严格规划）
     _wl_sig = (tuple(sorted(set(_wl_pids))), tuple(sorted(set(_wl_lids))))
     if _wl_sig[0] or _wl_sig[1]:
-        _sub_key = (id(graph), _wl_sig)
+        _sub_key = (id(graph), _wl_sig, _edge_toggles)
         _cached_sub = state.get("_fullmap_wl_sub_cache")
         if _cached_sub and _cached_sub[0] == _sub_key:
             graph = _cached_sub[1]
         else:
+            _loop_graph = (_fullmap_filter_action_types(_filt_graph, *_edge_toggles)
+                           if not all(_edge_toggles) else _filt_graph)
             if hasattr(graph, "filter_subgraph"):
                 graph = graph.filter_subgraph(_wl_sig[0], _wl_sig[1])
             state["_fullmap_wl_sub_cache"] = (_sub_key, graph)
-            if hasattr(_base_graph, "check_closed_loop"):
-                _loop = _base_graph.check_closed_loop(_wl_sig[0], _wl_sig[1])
+            if hasattr(_loop_graph, "check_closed_loop"):
+                _loop = _loop_graph.check_closed_loop(_wl_sig[0], _wl_sig[1])
                 log("[全图·闭环校验] %s（平台=%s 绳=%s）" % (
                     "可以闭环" if _loop.get("ok") else str(_loop.get("reason") or "巡路无法闭环"),
                     ",".join("P%d" % p for p in _wl_sig[0]) or "全部",
                     ",".join("R%d" % l for l in _wl_sig[1]) or "全部"))
-    _edge_toggles = _fullmap_edge_toggles(mm)
     if not all(_edge_toggles):
         _et_key = (id(graph), _edge_toggles)
         _cached_et = state.get("_fullmap_et_sub_cache")
@@ -2847,9 +2857,15 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                       and float(now) >= float(state.get("combat_motion_cooldown_until") or 0.0)):
                     _z_release(state, "战斗走位先松攻击键")
                     _fsm_pre = state.get("fullmap_fsm")
+                    _async_still_alive = False
                     if _fsm_pre is not None and hasattr(_fsm_pre, "cancel_async"):
-                        _fsm_pre.cancel_async()
-                    if _fullmap_combat_motion(state, snap, mm, settings, decided):
+                        _fsm_pre.cancel_async(timeout_s=0.3)
+                        _async_still_alive = bool(
+                            hasattr(_fsm_pre, "is_executing_async")
+                            and _fsm_pre.is_executing_async())
+                    if _async_still_alive:
+                        _combat_takeover = True
+                    elif _fullmap_combat_motion(state, snap, mm, settings, decided):
                         if not state.get("fullmap_combat_yield"):
                             state["combat_yield_since"] = float(now)
                             try:
@@ -2905,7 +2921,7 @@ def _patrol_tick(state, snap, mm, settings) -> None:
         if _p9 is not None:
             try:
                 _dets_p9 = getattr(snap, "detections", None) if snap else None
-                # 与 extract_drops 使用同一屏幕检测坐标系（det.cx / det.cy），避免世界坐标混算与跨层误拾
+                # 与 extract_drops 统一使用屏幕绝对坐标（screen_center），避免 outer_zoom 与 outer 局部坐标混算
                 _px_p9 = None
                 _py_p9 = None
                 _rc_pref = str(CONFIG.get("realme_class") or "realme").strip().lower()
@@ -2913,18 +2929,30 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                 for _d in (_dets_p9 or ()):
                     _dn = str(getattr(_d, "name", "") or "").strip().lower()
                     if _dn == _rc_pref or _dn.startswith(_rc_pref + "_"):
+                        _sc = getattr(_d, "screen_center", None)
+                        _sv = getattr(_d, "screen_valid", False)
+                        _dz = str(getattr(_d, "zone", "") or "").strip().lower()
+                        if _sc is not None and _sv and len(_sc) >= 2:
+                            _rx_cand, _ry_cand = float(_sc[0]), float(_sc[1])
+                        elif _dz != "outer_zoom" and getattr(_d, "cx", None) is not None:
+                            _rx_cand = float(getattr(_d, "cx", 0.0))
+                            _dcy = getattr(_d, "cy", None)
+                            _ry_cand = float(_dcy) if _dcy is not None else None
+                        else:
+                            continue
                         _cf = float(getattr(_d, "conf", 0.0) or 0.0)
                         if _cf > _best_r_conf:
                             _best_r_conf = _cf
-                            _px_p9 = float(getattr(_d, "cx", 0.0))
-                            _dcy = getattr(_d, "cy", None)
-                            _py_p9 = float(_dcy) if _dcy is not None else None
+                            _px_p9 = _rx_cand
+                            _py_p9 = _ry_cand
                 if _px_p9 is None:
-                    _lb = state.get("realme_last_box")
-                    _la = float(state.get("realme_last_at") or 0.0)
-                    if _lb is not None and (float(now) - _la) <= 0.5:
-                        _px_p9 = 0.5 * (float(_lb[0]) + float(_lb[2]))
-                        _py_p9 = 0.5 * (float(_lb[1]) + float(_lb[3]))
+                    _rmem = state.get("realme_mem")
+                    if isinstance(_rmem, dict) and _rmem.get("box") is not None:
+                        _ra = float(_rmem.get("at") or _rmem.get("ts") or 0.0)
+                        if (float(now) - _ra) <= 0.5:
+                            _lb = _rmem["box"]
+                            _px_p9 = 0.5 * (float(_lb[0]) + float(_lb[2]))
+                            _py_p9 = 0.5 * (float(_lb[1]) + float(_lb[3]))
                 _loot_on = bool(
                     settings.get(
                         "loot_enabled",
@@ -2960,31 +2988,35 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                     now=now,
                 )
                 state["fullmap_bot_state"] = _p9_res["state_name"]
-                if (not _combat_takeover and _loot_on
+                _loot_blocked = bool(_rope_or_grabbing)
+                if (not _combat_takeover and not _loot_blocked and _loot_on
                         and _p9_res["state_name"] == "拾取物品"):
                     _lp = _p9_res["loot_plan"]
                     if _lp["action"] in ("pickup", "walk"):
                         _fsm_loot = state.get("fullmap_fsm")
                         if _fsm_loot is not None and hasattr(_fsm_loot, "cancel_async"):
-                            _fsm_loot.cancel_async()
-                    if _lp["action"] == "pickup" and _lp["press"] is not None:
+                            _fsm_loot.cancel_async(timeout_s=0.3)
+                            if (hasattr(_fsm_loot, "is_executing_async")
+                                    and _fsm_loot.is_executing_async()):
+                                _loot_takeover = True
+                    if not _loot_takeover and _lp["action"] == "pickup" and _lp["press"] is not None:
                         _lkey = str(
                             (settings.get("loot_key") if isinstance(settings, dict) else None)
                             or CONFIG.get("loot_key")
                             or CONFIG.get("fullmap_loot_key")
                             or "z"
                         ).strip().lower()
-                        _kb_tap(_lkey, _human_hold_s(0.05, sigma=0.22, min_s=0.03))
+                        _tap_key(_lkey, "P9 拾取", _human_hold_s(0.05, sigma=0.22, min_s=0.03) * 1000.0)
                         _p9.note_loot_attempt(_lp["press"], now=now)
                         _loot_takeover = True
-                    elif (_lp["action"] == "walk"
+                    elif (not _loot_takeover and _lp["action"] == "walk"
                           and _lp["walk_to"] is not None
                           and _px_p9 is not None):
                         _wdir = "right" if float(_lp["walk_to"]) > _px_p9 else "left"
-                        _kb_tap(_wdir, _human_hold_s(0.08, sigma=0.22, min_s=0.04))
+                        _tap_key(_wdir, "P9 拾取走位", _human_hold_s(0.08, sigma=0.22, min_s=0.04) * 1000.0)
                         _loot_takeover = True
-            except Exception:
-                pass
+            except Exception as _p9_exc:
+                _log_once_platform("fullmap_p9_err", f"[P9·拾取] 异常：{type(_p9_exc).__name__}: {_p9_exc}")
         if not _combat_takeover and not _loot_takeover:
             try:
                 _fullmap_autopilot_step(state, mm, now)

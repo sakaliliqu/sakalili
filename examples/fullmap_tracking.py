@@ -195,7 +195,7 @@ class MonsterTracker:
             return list(self.tracks)
         if self.last_ts is not None and ts < self.last_ts:
             return list(self.tracks)
-        dt = 0.0 if self.last_ts is None else max(0.0, ts - self.last_ts)
+        dt = 0.0 if self.last_ts is None else min(0.5, max(0.0, ts - self.last_ts))
         for track in self.tracks:
             track.predict(dt, ts)
         pairs = []

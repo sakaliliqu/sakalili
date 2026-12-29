@@ -713,10 +713,12 @@ class MotionController:
                         _restore_rope_critical: bool = False) -> bool:
         if safe_margin is None:
             safe_margin = effective_safe_margin(self.speed_pct)
+        _clamp_bounds = None
         if platform_bounds:
             lo = platform_bounds[0] + safe_margin
             hi = platform_bounds[1] - safe_margin
             if hi > lo:
+                _clamp_bounds = (lo, hi)
                 target_x = min(max(target_x, lo), hi)
         # 量化放宽（文档 f36）：16px 小地图上 |dx|≤3 永远不成立，控制器会左点右点
         # 变成"小碎步"。档内绝不回调，只要求落进 ±0.7 档。
@@ -726,6 +728,8 @@ class MotionController:
         if arrive_jitter_px and float(arrive_jitter_px) > 0.0:
             _j = abs(float(arrive_jitter_px))
             target_x = float(target_x) + random.uniform(-_j, _j)
+            if _clamp_bounds is not None:
+                target_x = min(max(target_x, _clamp_bounds[0]), _clamp_bounds[1])
         t0 = self._clock()
         self._stat_t0 = t0
         deadline = t0 + max(0.0, float(timeout_sec))
@@ -2371,7 +2375,8 @@ class MotionController:
             "landing_seen": False, "drop_seen": False, "rope_seen": False,
         }
         try:
-            self.clear_cancel()
+            if self.is_canceled():
+                return False
             ok = bool(self._execute_edge_impl(edge, from_bounds, to_bounds, from_y))
             self.last_execution["ok"] = ok
             return ok

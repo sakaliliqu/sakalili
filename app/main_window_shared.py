@@ -53,7 +53,7 @@ from .camera_capture import CameraCapturer
 from .detector import DetectorUnavailable, YoloDetector, default_model_candidates, summarize
 from .display import DisplayWidget, class_color
 from .dpapi import protect_password
-from .input_api import InputCore, cursor_pos, get_monitor, virtual_screen_rect
+from .input_api import InputCore, PhysicalOutputLost, cursor_pos, get_monitor, virtual_screen_rect
 from .serial_input import available_ports as serial_available_ports
 from .serial_input import pick_port as pick_serial_port
 from .obs_bridge import DEFAULT_HOST as BRIDGE_DEFAULT_HOST
@@ -546,6 +546,7 @@ class DetectWorker(QObject):
         publish({
             "seq": self._seq,
             "ts": time.time(),
+            "generation": meta.get("generation"),
             "source": meta.get("source", "screen"),
             "reason": meta.get("reason", ""),
             "region": meta.get("region"),

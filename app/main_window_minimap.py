@@ -713,8 +713,11 @@ class MainWindowMinimapMixin:
                 # 首帧先算一次框：否则进入全图巡路后的头几帧会发布空标记，
                 # 脚本侧会误判成"黄点丢失"。检测失败就保持 None 走空标记。
                 try:
+                    _af_frame = (cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                                 if cv2 is not None and getattr(frame, "ndim", 0) == 3
+                                 else frame)
                     res = minimap_autoframe.find_inner_box(
-                        frame, self._autoframe_roi())
+                        _af_frame, self._autoframe_roi())
                     if res.get("ok"):
                         auto_zone = [int(res["x"]), int(res["y"]),
                                      int(res["w"]), int(res["h"])]
@@ -906,8 +909,11 @@ class MainWindowMinimapMixin:
                 reason = "cv_unavailable"
             else:
                 try:
+                    _af_frame2 = (cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                                  if cv2 is not None and getattr(frame, "ndim", 0) == 3
+                                  else frame)
                     res = minimap_autoframe.find_inner_box(
-                        frame, self._autoframe_roi())
+                        _af_frame2, self._autoframe_roi())
                 except Exception as exc:      # 保护主线程：检测失败只记原因
                     res = {"ok": False, "reason": type(exc).__name__}
                 if res.get("ok"):
@@ -1092,7 +1098,7 @@ class MainWindowMinimapMixin:
                                 # 拼接层 offset 是面板像素，换算成 canvas 像素再参与逆解
                                 off_cx = float(scroll_off[0]) * k if scroll_off else 0.0
                                 off_cy = float(scroll_off[1]) * k if scroll_off else 0.0
-                                # 有整幅 canvas 图时才做模板匹配层（frame 是 RGB，转 BGR）
+                                # 有整幅 canvas 图时才做模板匹配层（frame 是 RGB，转 BGR 并按 k 缩放到 canvas 尺度）
                                 crop_bgr = None
                                 try:
                                     if meta.has_canvas() and frame is not None:
@@ -1101,6 +1107,14 @@ class MainWindowMinimapMixin:
                                         if getattr(_crop, "size", 0):
                                             crop_bgr = cv2.cvtColor(
                                                 _crop, cv2.COLOR_RGB2BGR)
+                                            if abs(k - 1.0) > 1e-3:
+                                                _tw = max(1, int(round(vw * k)))
+                                                _th = max(1, int(round(vh * k)))
+                                                _interp = (cv2.INTER_LINEAR if k > 1.0
+                                                           else cv2.INTER_AREA)
+                                                crop_bgr = cv2.resize(
+                                                    crop_bgr, (_tw, _th),
+                                                    interpolation=_interp)
                                 except Exception:
                                     crop_bgr = None
                                 res = _fs.local_to_world(
@@ -1425,6 +1439,9 @@ class MainWindowMinimapMixin:
         mm = j.get("minimap") if isinstance(j, dict) else None
         if not isinstance(mm, dict):
             return None
+        mm = dict(mm)
+        if "footholds" not in mm and isinstance(j.get("footholds"), list):
+            mm["footholds"] = j["footholds"]
         self._map_meta_cache = mm
         return mm
 

@@ -715,11 +715,23 @@ class MainWindowIOMixin:
             self._tick_camera()
         elif self.capture_source == "window":
             if self.window_capturer is not None and self._tick_window():
-                pass
-            elif self._window_client is not None:
-                pass
-            else:
                 return
+            if self._window_client is None:
+                return
+            # 窗口抓取失败且已知上次客户区坐标：真正回退到外层区域的全屏裁切
+            if self.region is None or self.capturer is None:
+                return
+            outer = self._outer_screen_rect()
+            if outer is None:
+                return
+            try:
+                x, y, w, h = outer
+                frame = self.capturer.grab({"left": x, "top": y, "width": w, "height": h})
+            except Exception as exc:
+                self.capture_timer.stop()
+                self.statusBar().showMessage(f"抓取失败: {exc}")
+                return
+            self._push_frame(frame)
         else:
             if self.region is None or self.capturer is None:
                 return
@@ -817,9 +829,15 @@ class MainWindowIOMixin:
         """脚本停止/退出后：把转发交回主程序（若桥接仍在监听/连接）。
 
         「停止」按钮与 F12 共用同一条彻底停止路径，都会把 _stop_all_active 置位，
-        此时不恢复转发。
+        此时不恢复转发。若脚本仍在运行或后台清键线程尚未退出，严禁宿主抢回 COM4。
         """
         if getattr(self, "_stop_all_active", False):
+            return
+        if self.script_runner.running:
+            return
+        wait_idle = getattr(self.script_runner, "wait_release_idle", None)
+        if (callable(wait_idle) and not wait_idle(0.0)) or self._is_release_active():
+            QTimer.singleShot(200, self._resume_main_forward)
             return
         if not hasattr(self, "ugp1"):
             return
@@ -1262,7 +1280,7 @@ class MainWindowIOMixin:
                     keys.append(_k)
         try:
             info = self.core.force_release_all(extra_keys=keys)
-        except Exception as exc:  # noqa: BLE001 - 停止流程不因补发失败中断
+        except (Exception, PhysicalOutputLost) as exc:  # noqa: BLE001 - 停止流程不因补发失败中断
             self._log_script(
                 f"[释放] {reason}：补发释放失败：{type(exc).__name__}: {exc}")
             return
@@ -1276,6 +1294,34 @@ class MainWindowIOMixin:
             self._log_script(f"[释放] {reason}：串口不可用，未能补发释放")
         if close_after:
             self.core.close_serial("补发释放后关闭")
+
+    def _is_release_active(self) -> bool:
+        with self._release_lock:
+            t = self._release_thread
+            return bool(self._release_req is not None or (t is not None and t.is_alive()))
+
+    def _wait_release_done(self, timeout: float = 3.0, cancel_pending: bool = False) -> bool:
+        """等待脚本侧与宿主侧后台补发线程全部退出，避免重启脚本时与旧释放线程抢 COM4。"""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        if cancel_pending:
+            with self._release_lock:
+                self._release_req = None
+        wait_idle = getattr(self.script_runner, "wait_release_idle", None)
+        ok = True
+        if callable(wait_idle):
+            rem = max(0.0, deadline - time.monotonic())
+            try:
+                ok = bool(wait_idle(rem)) and ok
+            except Exception:
+                pass
+        with self._release_lock:
+            t = self._release_thread
+        if t is not None and t is not threading.current_thread() and t.is_alive():
+            rem = max(0.0, deadline - time.monotonic())
+            t.join(timeout=rem)
+            if t.is_alive():
+                ok = False
+        return ok
 
     def _release_input_later(self, reason: str, close_after: bool = False,
                              delay_ms: int = 0) -> None:
@@ -1315,6 +1361,9 @@ class MainWindowIOMixin:
                 close_when_done = close_when_done or close_after
                 if delay_ms > 0:
                     time.sleep(delay_ms / 1000.0)
+                if self.script_runner.running:
+                    close_when_done = False
+                    break
                 # 脚本停止会自己后台补发（串口/Moonlight）。等它写完再补，
                 # 这样复用同一个已打开句柄，不会出现"关掉后又被它重新打开"。
                 wait_idle = getattr(self.script_runner, "wait_release_idle", None)
@@ -1325,16 +1374,19 @@ class MainWindowIOMixin:
                                 f"[释放] {reason}：等待脚本侧补发超时，继续补发")
                     except Exception:
                         pass
+                if self.script_runner.running:
+                    close_when_done = False
+                    break
                 try:
                     self._force_release_input(reason, close_after=False)  # 只补发
-                except Exception as exc:  # noqa: BLE001 - 停止流程不因补发失败中断
+                except (Exception, PhysicalOutputLost) as exc:  # noqa: BLE001 - 停止流程不因补发失败中断
                     self._log_script(
                         f"[释放] {reason}：后台补发异常：{type(exc).__name__}: {exc}")
             # 全部补发做完，最后只关一次串口（停止/急停 close_after=True）
-            if close_when_done:
+            if close_when_done and not self.script_runner.running:
                 try:
                     self.core.close_serial("停止流程：补发完成后关闭")
-                except Exception as exc:  # noqa: BLE001
+                except (Exception, PhysicalOutputLost) as exc:  # noqa: BLE001
                     self._log_script(
                         f"[释放] 关闭串口失败：{type(exc).__name__}: {exc}")
             with self._release_lock:
@@ -1580,9 +1632,12 @@ class MainWindowIOMixin:
             if self.script_runner.running:
                 # 退出时阻塞等一小会儿，确保子进程已被回收
                 self.script_runner.stop(wait=2.0)
-            self.core.release_all()
+            try:
+                self.core.release_all()
+            except (Exception, PhysicalOutputLost):
+                pass
             self.core.close()
-        except Exception:
+        except (Exception, PhysicalOutputLost):
             pass
         try:
             self.monitor.stop()

@@ -142,7 +142,7 @@ class AsyncMotionRunner:
                 motion.stop()
         except Exception:
             pass
-        if t is not None and t.is_alive():
+        if t is not None and t is not threading.current_thread() and t.is_alive():
             t.join(timeout=max(0.01, float(timeout_s)))
         with self._lock:
             if t is not None and t.is_alive():
@@ -573,11 +573,15 @@ class PlatformPatrolFSM:
             _saved_t = self.saved_target_pid
             if (_saved_t is not None and int(_saved_t) != pid
                     and int(_saved_t) in pool and int(_saved_t) not in self.visited):
-                # 1) 仍在原路径某个节点上 → 直接切出剩余边链，无需重新挑目标
+                # 1) 仍在原路径某个节点上 → 校验剩余边未拉黑/未超罚/无动态平台后再切出续走
                 for _idx, _e in enumerate(self.saved_path or ()):
                     if int(_e.from_id) == pid and int(_e.to_id) in self.graph.nodes:
                         _cand = list(self.saved_path[_idx:])
-                        if _cand and int(_cand[-1].to_id) == int(_saved_t):
+                        if (_cand and int(_cand[-1].to_id) == int(_saved_t)
+                                and all(int(e.to_id) in self.graph.nodes
+                                        and int(e.to_id) not in self.dynamic_nodes
+                                        and self._penalty(e) < 100.0
+                                        for e in _cand)):
                             resumed_path = _cand
                             break
                 # 2) 战斗中被打落到路径外 → 仍朝原目标就近重规划
@@ -736,6 +740,8 @@ class PlatformPatrolFSM:
         to_bounds = ((to_node.x_min, to_node.x_max) if to_node else None)
         self._set_phase(PatrolPhase.EXECUTE,
                         "P%d → %s → P%d" % (pid, edge.action, edge.to_id))
+        if hasattr(self.motion, "clear_cancel"):
+            self.motion.clear_cancel()
         if self._async_runner is not None:
             self._async_edge_ctx = (edge, pid)
             from_y = from_node.y if from_node else None
@@ -1201,12 +1207,14 @@ class PlatformPatrolFSM:
             target_x = self._dwell_target_x(pid, node)
             if self.dwell_point_mode == DWELL_POINT_MODE_ARRIVAL_BIAS:
                 self.log("· [驻留点] P%d 目标 x=%.1f（到达偏置/前瞻）" % (pid, target_x))
+        if hasattr(self.motion, "clear_cancel"):
+            self.motion.clear_cancel()
         if self._async_runner is not None:
             self._async_pos_ctx = int(pid)
             bounds = (node.x_min, node.x_max)
             def _run_pos():
-                if hasattr(self.motion, "clear_cancel"):
-                    self.motion.clear_cancel()
+                if hasattr(self.motion, "is_canceled") and self.motion.is_canceled():
+                    return False
                 return self.motion.walk_to_x(
                     target_x, tolerance=WALK_TOL, timeout_sec=WALK_TIMEOUT,
                     platform_bounds=bounds, arrive_jitter_px=3.0)

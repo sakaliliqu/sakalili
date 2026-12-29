@@ -520,7 +520,7 @@ class Ugp1Bridge(QObject):
                 client.close()      # 让阻塞中的 read_frame 尽快退出
             except Exception:
                 pass
-        if release:
+        if release and self.main_forward_enabled() and not getattr(self.core, "_manual_forward", False):
             try:
                 self.core.release_all()
             except Exception:

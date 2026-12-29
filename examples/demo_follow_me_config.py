@@ -430,12 +430,16 @@ def _apply_external_key_config():
             ("attack_observation_max_age_ms", 50, 2000),
             ("attack_track_max_age_ms", 50, 1000),
             ("attack_observation_max_misses", 0, 100),
-            ("monster_tracker_buffer_ms", 0, 400)):
+            ("monster_tracker_buffer_ms", 0, 1000)):
         try:
             CONFIG[_name] = max(
                 _lo, min(_hi, int(data.get(_name, CONFIG[_name]))))
         except (TypeError, ValueError):
             pass
+    try:
+        CONFIG["detect_fps"] = max(5, min(60, int(data.get("detect_fps", CONFIG.get("detect_fps", 12)) or 12)))
+    except (TypeError, ValueError):
+        CONFIG["detect_fps"] = 12
     slots = data.get("timed_keys")
     if isinstance(slots, list):
         merged = []
@@ -1482,8 +1486,14 @@ def _human_burst_pause(now=None) -> float:
         return pause_until - now
     if float(_RHY.get("burst_need") or 0.0) <= 0.0:
         try:
-            _RHY["burst_need"] = max(1, int(_rand_ms(
-                CONFIG.get("human_burst_n", (3, 8)))))
+            _bn = CONFIG.get("human_burst_n", (3, 8))
+            if isinstance(_bn, (list, tuple)) and len(_bn) >= 2:
+                _b_lo, _b_hi = int(_bn[0]), int(_bn[1])
+                if _b_hi < _b_lo:
+                    _b_lo, _b_hi = _b_hi, _b_lo
+                _RHY["burst_need"] = max(1, random.randint(max(1, _b_lo), max(1, _b_hi)))
+            else:
+                _RHY["burst_need"] = max(1, int(_bn))
         except Exception:
             _RHY["burst_need"] = 5
     _RHY["burst_n"] = int(_RHY.get("burst_n") or 0) + 1
@@ -1502,7 +1512,7 @@ def _human_burst_pause(now=None) -> float:
 
 
 def _rand_exgauss_ms(spec, tau_frac=0.45, sigma_frac=0.18) -> float:
-    """反应时 ex-Gaussian：高斯主体 + 指数长尾（偶尔走神），均值保持区间中点。
+    """反应时 ex-Gaussian（返回毫秒）：高斯主体 + 指数长尾（偶尔走神），均值保持区间中点。
 
     tau = mean·tau_frac 给指数尾，mu = mean − tau（tau_frac<1 保证 mu>0）；
     截断到 spec 的 [lo, hi]（8 次重试后夹取）。
@@ -1510,7 +1520,7 @@ def _rand_exgauss_ms(spec, tau_frac=0.45, sigma_frac=0.18) -> float:
     try:
         lo, hi = float(spec[0]), float(spec[1])
     except (TypeError, ValueError, IndexError):
-        return float(_rand_ms(spec))
+        return float(_rand_ms(spec)) * 1000.0
     if hi < lo:
         lo, hi = hi, lo
     mean = 0.5 * (lo + hi)
@@ -1526,32 +1536,32 @@ def _rand_exgauss_ms(spec, tau_frac=0.45, sigma_frac=0.18) -> float:
 
 
 def _human_reaction_s(spec) -> float:
-    """反应时采样：默认右偏对数正态；human_exgauss_enabled 时走 ex-Gaussian。"""
+    """反应时采样（返回秒）：默认右偏对数正态；human_exgauss_enabled 时走 ex-Gaussian。"""
     if CONFIG.get("human_exgauss_enabled", False):
         try:
-            return _rand_exgauss_ms(spec)
+            return _rand_exgauss_ms(spec) / 1000.0
         except Exception:
             pass
     return _rand_ms(spec)
 
 
 def _human_switch_s(spec, n_targets=0) -> float:
-    """换目标犹豫：Hick 律（决策时长随候选目标数对数增长）+ ex-Gaussian 兜底。"""
+    """换目标犹豫（返回秒）：Hick 律（决策时长随候选目标数对数增长）+ ex-Gaussian 兜底。"""
     if (CONFIG.get("human_hick_enabled", False) and n_targets
             and int(n_targets) > 0):
         try:
             a = float(CONFIG.get("human_hick_a_s", 0.12))
             b = float(CONFIG.get("human_hick_b_s", 0.06))
             delay = a + b * math.log2(float(n_targets) + 1.0)
-            lo, hi = float(spec[0]), float(spec[1])
-            return min(max(delay, min(lo, hi)), max(lo, hi))
+            lo_s, hi_s = float(spec[0]) / 1000.0, float(spec[1]) / 1000.0
+            return min(max(delay, min(lo_s, hi_s)), max(lo_s, hi_s))
         except (TypeError, ValueError, IndexError):
             pass
     return _human_reaction_s(spec)
 
 
 def _human_release_jitter_s() -> float:
-    """松键时点固有抖动（手指离开的随意性）；human_release_jitter_ms=0 关闭。"""
+    """松键时点固有抖动（手指离开的随意性，返回秒）；human_release_jitter_ms=0 关闭。"""
     if not CONFIG.get("human_enabled", True):
         return 0.0
     spec = CONFIG.get("human_release_jitter_ms", 0)
@@ -1560,7 +1570,7 @@ def _human_release_jitter_s() -> float:
     try:
         if isinstance(spec, (list, tuple)):
             return _rand_ms(spec)
-        return max(0.0, float(spec))
+        return max(0.0, float(spec)) / 1000.0
     except (TypeError, ValueError):
         return 0.0
 
@@ -1591,13 +1601,30 @@ def _human_hold_s(seconds, sigma=0.35, min_s=0.0, max_s=None) -> float:
     return value if ceiling is None else min(ceiling, value)
 
 
-def _interruptible_sleep(seconds: float) -> None:
-    """S2: 可中断睡眠——优先走 api.sleep（10ms 粒度），停止标志置位后立刻返回。"""
+def _interruptible_sleep(seconds: float, abort_on_pause: bool = False) -> None:
+    """S2: 可中断睡眠——优先走 api.sleep（10ms 粒度），停止标志置位后立刻返回；
+    abort_on_pause=True（动作驱动专用）额外监听 F10 暂停与 motion 取消标志。"""
+    dur = max(0.0, float(seconds))
     _api = globals().get("api")
+    if abort_on_pause:
+        end = time.monotonic() + dur
+        while True:
+            if _api is not None:
+                if hasattr(_api, "stop_requested") and _api.stop_requested():
+                    return
+                if hasattr(_api, "is_paused") and _api.is_paused():
+                    return
+            _m = globals().get("_FULLMAP_MOTION")
+            if _m is not None and callable(getattr(_m, "is_canceled", None)) and _m.is_canceled():
+                return
+            left = end - time.monotonic()
+            if left <= 0.0:
+                return
+            time.sleep(min(left, 0.01))
     if _api is not None and hasattr(_api, "sleep"):
-        _api.sleep(seconds)
+        _api.sleep(dur)
         return
-    time.sleep(max(0.0, float(seconds)))
+    time.sleep(dur)
 
 
 def _poll_sleep():
@@ -1646,8 +1673,11 @@ def _tap_key(key: str, label: str = "", hold_ms: float | None = None) -> float:
     if hold_ms is None:
         ms = max(_tap_hold_ms(), min_s * 1000.0)
     elif isinstance(hold_ms, (list, tuple)):
-        # 区间在本次调用内一次采样；调用方若传已采样值会叠加两层右偏（方差相乘）
-        ms = max(_rand_ms(hold_ms), min_s * 1000.0)
+        # 区间在本次调用内一次采样；_rand_ms 返回秒，需 ×1000 统一成毫秒
+        if len(hold_ms) == 1:
+            ms = _human_hold_s(float(hold_ms[0]) / 1000.0, min_s=min_s) * 1000.0
+        else:
+            ms = max(_rand_ms(hold_ms) * 1000.0, min_s * 1000.0)
     else:
         ms = _human_hold_s(float(hold_ms) / 1000.0, min_s=min_s) * 1000.0
     try:
@@ -1864,6 +1894,8 @@ class _FullmapKbDriver:
     supports_react_kw = True
 
     def __init__(self):
+        import threading as _th
+        self._lock = _th.RLock()
         self._held = None
         self._human = bool(CONFIG.get("human_enabled", True))
         self._resume_until = 0.0       # arm_resume 窗口：落地续跑用短起步延迟（#1）
@@ -1875,6 +1907,19 @@ class _FullmapKbDriver:
         # 物理按住中的键集合（方向/上/下/跳跃等）：_hard_release_move_keys 收尾时
         # 只补发真实按住的键，不再每帧对四个方向键无条件发空 up。
         self._down = set()
+
+    @staticmethod
+    def _should_abort_input() -> bool:
+        _api = globals().get("api")
+        if _api is not None:
+            if hasattr(_api, "stop_requested") and _api.stop_requested():
+                return True
+            if hasattr(_api, "is_paused") and _api.is_paused():
+                return True
+        _m = globals().get("_FULLMAP_MOTION")
+        if _m is not None and callable(getattr(_m, "is_canceled", None)) and _m.is_canceled():
+            return True
+        return False
 
     def _sync_config(self) -> None:
         self._human = bool(CONFIG.get("human_enabled", True))
@@ -1889,11 +1934,12 @@ class _FullmapKbDriver:
         标定需要"起步段"的方向标签；巡路期间按键由本 driver 发出，
         `direction_from_state()` 读不到，所以必须从这里取。
         """
-        if self._held == "right":
-            return 1
-        if self._held == "left":
-            return -1
-        return 0
+        with self._lock:
+            if self._held == "right":
+                return 1
+            if self._held == "left":
+                return -1
+            return 0
 
     @staticmethod
     def _dir_of(key) -> int:
@@ -1903,25 +1949,28 @@ class _FullmapKbDriver:
         d = self._dir_of(key)
         if not d:
             return
-        self._span_close()
-        self._span_open = (time.monotonic(), d)
+        with self._lock:
+            self._span_close()
+            self._span_open = (time.monotonic(), d)
 
     def _span_close(self) -> None:
-        if self._span_open is None:
-            return
-        t0, d = self._span_open
-        self._span_open = None
-        t1 = time.monotonic()
-        if t1 <= t0:
-            return
-        self._dir_spans.append((t0, t1, d))
-        if len(self._dir_spans) > 240:      # 只留近期区间，长跑不涨内存
-            del self._dir_spans[:-120]
+        with self._lock:
+            if self._span_open is None:
+                return
+            t0, d = self._span_open
+            self._span_open = None
+            t1 = time.monotonic()
+            if t1 <= t0:
+                return
+            self._dir_spans.append((t0, t1, d))
+            if len(self._dir_spans) > 240:      # 只留近期区间，长跑不涨内存
+                del self._dir_spans[:-120]
 
     def force_release(self) -> None:
         """外部强松方向键（_hard_release_move_keys）：同步跟踪态与按键区间。"""
-        self._span_close()
-        self._held = None
+        with self._lock:
+            self._span_close()
+            self._held = None
 
     def arm_resume(self, window_s: float = 0.8) -> None:
         """到台续跑：接下来 window_s 内从静止起步用短反应延迟（fullmap_resume_start_ms）。"""
@@ -1929,19 +1978,21 @@ class _FullmapKbDriver:
 
     def held_keys(self):
         """当前物理按住中的键列表（收尾强松只针对真实按住的键）。"""
-        return list(self._down)
+        with self._lock:
+            return list(self._down)
 
     def release_held(self):
         """强松全部按住中的键：逐个补发 up，返回已释放的键列表。"""
         released = []
-        for key in list(self._down):
-            try:
-                kb.up(key)
-            except Exception:
-                continue            # 留在 _down 里，下次收尾再补发
-            self._down.discard(key)
-            released.append(key)
-        self.force_release()
+        with self._lock:
+            for key in list(self._down):
+                try:
+                    kb.up(key)
+                except Exception:
+                    continue            # 留在 _down 里，下次收尾再补发
+                self._down.discard(key)
+                released.append(key)
+            self.force_release()
         return released
 
     def swap_direction(self, new_key) -> None:
@@ -1959,17 +2010,20 @@ class _FullmapKbDriver:
         try:
             if new_key not in ("left", "right"):
                 return
-            if self._held == new_key:
-                return
-            if self._held in ("left", "right"):
-                kb.up(self._held)
-                self._down.discard(self._held)
-                self._span_close()
-                self._held = None
-            kb.down(new_key)
-            self._down.add(new_key)
-            self._held = new_key
-            self._span_start(new_key)
+            with self._lock:
+                if self._should_abort_input():
+                    return
+                if self._held == new_key:
+                    return
+                if self._held in ("left", "right"):
+                    kb.up(self._held)
+                    self._down.discard(self._held)
+                    self._span_close()
+                    self._held = None
+                kb.down(new_key)
+                self._down.add(new_key)
+                self._held = new_key
+                self._span_start(new_key)
         except Exception:
             pass
 
@@ -1986,9 +2040,10 @@ class _FullmapKbDriver:
             return 0
         if t1 <= t0:
             return self.direction
-        spans = list(self._dir_spans)
-        if self._span_open is not None:
-            spans.append((self._span_open[0], t1, self._span_open[1]))
+        with self._lock:
+            spans = list(self._dir_spans)
+            if self._span_open is not None:
+                spans.append((self._span_open[0], t1, self._span_open[1]))
         acc = {1: 0.0, -1: 0.0}
         for s0, s1, d in spans:
             lo, hi = max(t0, s0), min(t1, s1)
@@ -2009,84 +2064,116 @@ class _FullmapKbDriver:
 
     def _turn(self, new_key, react: bool = True) -> None:
         """方向反转的拟人过渡：惯性走一点 → 收脚 →（偶尔反点）→ 枢轴间隔。"""
-        old = self._held
+        with self._lock:
+            old = self._held
         if old == new_key or new_key not in ("left", "right"):
+            return
+        if self._should_abort_input():
             return
         if not self._human:
             # 拟人化关闭：换向仍要先松旧方向键，不能左右同按
             if old in ("left", "right"):
-                try:
-                    kb.up(old)
-                    self._down.discard(old)
-                    self._span_close()
-                finally:
-                    self._held = None
+                with self._lock:
+                    if self._held == old:
+                        try:
+                            kb.up(old)
+                            self._down.discard(old)
+                            self._span_close()
+                        finally:
+                            self._held = None
             return
         if old is None:
             if not react:
                 return          # #11 占空比续按/连续脉冲：跳过起步反应延迟
             # 落地/到台续跑窗口内（arm_resume）用短反应延迟；新任务起步仍用完整起步延迟
             if time.monotonic() < float(getattr(self, "_resume_until", 0.0)):
-                _interruptible_sleep(self._ms("fullmap_resume_start_ms", 0.05))
+                _interruptible_sleep(self._ms("fullmap_resume_start_ms", 0.05), abort_on_pause=True)
             else:
-                _interruptible_sleep(self._ms("human_move_start_ms", 0.16))
+                _interruptible_sleep(self._ms("human_move_start_ms", 0.16), abort_on_pause=True)
             return
         if old not in ("left", "right"):
             return
         try:
-            _interruptible_sleep(self._ms("human_turn_follow_ms", 0.10))   # 人还在往前走
-            kb.up(old)
-            self._down.discard(old)
-            self._held = None
-            self._span_close()
+            _interruptible_sleep(self._ms("human_turn_follow_ms", 0.10), abort_on_pause=True)   # 人还在往前走
+            with self._lock:
+                if self._held == old or old in self._down:
+                    kb.up(old)
+                    self._down.discard(old)
+                    if self._held == old:
+                        self._held = None
+                    self._span_close()
+            if self._should_abort_input():
+                return
             if random.random() < float(CONFIG.get("human_turn_overshoot_prob", 0.0)):
                 ovs = float(CONFIG.get("human_turn_overshoot_tap_ms", 45))
                 _tap_key(old, f"全图换向反按 {old.upper()}", ovs)
-            _interruptible_sleep(self._ms("human_turn_windup_ms", 0.05))   # 收脚到转向的间隔
+            if self._should_abort_input():
+                return
+            _interruptible_sleep(self._ms("human_turn_windup_ms", 0.05), abort_on_pause=True)   # 收脚到转向的间隔
         except Exception:
             pass
 
     def key_down(self, key, react: bool = True):
         self._sync_config()
+        if self._should_abort_input():
+            return
         try:
             self._turn(key, react=react)
-            kb.down(key)
-            self._down.add(key)
-            if key in ("left", "right"):
-                self._held = key
-                self._span_start(key)
+            with self._lock:
+                if self._should_abort_input():
+                    return
+                kb.down(key)
+                self._down.add(key)
+                if key in ("left", "right"):
+                    self._held = key
+                    self._span_start(key)
         except Exception:
             pass
 
     def key_up(self, key):
-        try:
-            kb.up(key)
-            self._down.discard(key)
-        finally:
-            if key in ("left", "right"):
-                self._span_close()
-            if self._held == key:
-                self._held = None
+        with self._lock:
+            try:
+                kb.up(key)
+                self._down.discard(key)
+            finally:
+                if key in ("left", "right"):
+                    self._span_close()
+                if self._held == key:
+                    self._held = None
 
     def tap(self, key, duration):
         """按住 tap：时长右偏抖动 + 最短按住下限，方向键同样走转身过渡。"""
         self._sync_config()
+        if self._should_abort_input():
+            return
         dur = max(0.0, float(duration))
         dur = _human_hold_s(
             dur, min_s=self._min_press() if self._human else 0.0)
+        pressed = False
         try:
             self._turn(key)
-            kb.down(key)
-            self._down.add(key)
-            self._span_start(key)
-            _interruptible_sleep(dur)
+            with self._lock:
+                if self._should_abort_input():
+                    return
+                kb.down(key)
+                self._down.add(key)
+                if key in ("left", "right"):
+                    self._held = key
+                    self._span_start(key)
+                pressed = True
+            _interruptible_sleep(dur, abort_on_pause=True)
         finally:
-            self._span_close()
-            try:
-                kb.up(key)
-                self._down.discard(key)
-            except Exception:
-                pass
+            if pressed:
+                with self._lock:
+                    if key in ("left", "right"):
+                        self._span_close()
+                    if self._held == key:
+                        self._held = None
+                    try:
+                        kb.up(key)
+                        self._down.discard(key)
+                    except Exception:
+                        pass
 
 
 def _fullmap_filter_action_types(graph, allow_jump_grab: bool,

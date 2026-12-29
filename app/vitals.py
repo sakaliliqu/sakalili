@@ -93,6 +93,11 @@ def measure_color_bar(crop, kind: str = "hp", color_order: str = "RGB") -> dict:
     valid = col_hits >= min_rows
     idxs = np.flatnonzero(valid)
     if idxs.size == 0:
+        # 黑屏/切图/纯色遮挡时既无血蓝条像素也无白字与边框对比度，返回 ok=False 避免 0% 误喝药；
+        # 真实 0% 空条仍保留白色数字或边框亮灰轮廓，照常返回 pct=0.0。
+        rgb = arr[:, :, :3]
+        if int(rgb.max()) < 35 or float(rgb.std()) < 6.0:
+            return _empty_bar()
         return {"ok": True, "cur": None, "max": None, "pct": 0.0,
                 "text": "color:0.0%"}
     # 过滤最右端 1px 孤立杂点：最右有效列需在左侧 2px 内有邻近有效列（除非总宽很小）

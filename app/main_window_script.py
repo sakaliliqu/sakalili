@@ -650,9 +650,13 @@ class MainWindowScriptMixin:
         # 手动转发必须先停：同一根串口只能有一个整帧写者
         self._stop_forward("脚本启动")
         self._prepare_link()
-        # 转发交给脚本：先关主程序转发，再主动释放串口，避免与脚本抢 COM 口
+        # 转发交给脚本：先关主程序转发，等上一次停机/急停后台补发彻底结束，再主动释放串口，避免与脚本抢 COM 口
         if hasattr(self, "ugp1"):
             self.ugp1.set_mouse_forward(False)
+        if hasattr(self, "_wait_release_done"):
+            self._wait_release_done(timeout=3.0, cancel_pending=True)
+        elif hasattr(self.script_runner, "wait_release_idle"):
+            self.script_runner.wait_release_idle(2.5)
         try:
             self.core.close_serial("转发交给脚本")
         except Exception as exc:  # noqa: BLE001 - 释放失败不阻断启动，只记录

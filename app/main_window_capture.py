@@ -2319,7 +2319,7 @@ class MainWindowCaptureMixin:
                     continue
                 try:
                     res = reader.read_bgr(wait_new=True, timeout=0.3,
-                                          last_seq=last_seq, copy_payload=False)
+                                          last_seq=last_seq, copy_payload=True)
                 except Exception as exc:
                     if (stop_event.is_set()
                             or stop_event is not getattr(self, "_lkvm_stop", None)):
@@ -2969,6 +2969,7 @@ class MainWindowCaptureMixin:
             "image_size": image_size,
             "zone_rects": {},
             "reason": "",
+            "generation": int(getattr(self, "_map_generation", 0)),
         }
         jobs = self._build_zone_jobs()
         meta["zone_rects"] = {j["zone"]: list(j["rect"]) for j in jobs}

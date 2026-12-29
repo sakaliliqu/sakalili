@@ -195,6 +195,9 @@ def main():
                 _release_inputs(state, "F10 人工抢权暂停")
                 _hard_release_move_keys(state, "F10 人工抢权暂停")
                 _reset_transient_combat_and_motion_state(state)
+                state.pop("realme_still_since", None)
+                state.pop("realme_still_pos", None)
+                state.pop("ml_still_deadline", None)
                 if "_patrol_clear_lock" in globals():
                     try:
                         _patrol_clear_lock(state)
@@ -211,13 +214,17 @@ def main():
                     log("⚠️ [串口] 物理输出链路重连中/暂不可用，暂停挂机并清空按键状态")
                 try:
                     timed.release_due(state, force=True)
-                except BaseException:
+                except Exception:
                     pass
                 try:
                     _release_inputs(state, "物理串口重连中暂停")
                     _hard_release_move_keys(state, "物理串口重连中暂停")
-                except BaseException:
+                except Exception:
                     pass
+                _reset_transient_combat_and_motion_state(state)
+                state.pop("realme_still_since", None)
+                state.pop("realme_still_pos", None)
+                state.pop("ml_still_deadline", None)
                 _poll_sleep()
                 continue
             # jc 完全由 UnifiedMonitor 驱动：先判测谎状态，测谎期间不抓快照、不做识别
@@ -236,6 +243,10 @@ def main():
                 timed.release_due(state, force=True)
                 _release_inputs(state, "UM 测谎中，识别与挂机暂停")
                 _reset_jump_state(state, "UM 测谎中")
+                _reset_transient_combat_and_motion_state(state)
+                state.pop("realme_still_since", None)
+                state.pop("realme_still_pos", None)
+                state.pop("ml_still_deadline", None)
                 # 测谎小游戏不是挂机场景，跨场景不累计离区时长
                 state["away_since"] = None
                 state["away_alerted"] = False
@@ -266,6 +277,9 @@ def main():
                 _release_inputs(state, "断线重连接管：停止战斗/巡路")
                 _reset_jump_state(state, "断线重连接管")
                 _reset_transient_combat_and_motion_state(state)
+                state.pop("realme_still_since", None)
+                state.pop("realme_still_pos", None)
+                state.pop("ml_still_deadline", None)
                 state["away_since"] = None
                 state["away_alerted"] = False
                 state["away_inside_since"] = None
@@ -286,6 +300,9 @@ def main():
                         kb.release_all_keys()
                     except Exception:
                         pass
+                state.pop("realme_still_since", None)
+                state.pop("realme_still_pos", None)
+                state.pop("ml_still_deadline", None)
                 # 挂机整体关闭时不累计离区时长
                 state["away_since"] = None
                 state["away_alerted"] = False
@@ -587,12 +604,28 @@ def main():
                 state["patrol_inputs_cleared"] = False
             _human_stats_tick(time.monotonic())   # 拟人化：首帧摘要 + 每 30s 统计
             if mode == "patrol":
-                # 全图巡路：巡路 tick 之后也跑定时按键槽位（原来这里直接 continue，
-                # 界面「定时按键」在 patrol 下永远不会触发；冲突保护沿用 poll：
-                # 与按住中的攻击键 / jc 抑制 / 方向键冲突时自动跳过本次）
+                # 全图巡路：巡路 tick 之后也跑定时按键槽位；爬绳或危险动作期间只做
+                # release_due 不新触发，并传入当前按住的方向键防打断移动。
                 _patrol_tick(state, snap, mm, settings)
-                timed.poll(state["z_held"], state.get("jc_suppress", False),
-                           state.get("atk_key_held"), state=state)
+                _fm = globals().get("_FULLMAP_MOTION")
+                _fm_blocked = bool(state.get("fullmap_on_rope")) or bool(
+                    _fm is not None and hasattr(_fm, "is_combat_blocked")
+                    and _fm.is_combat_blocked())
+                if _fm_blocked:
+                    timed.release_due(state)
+                else:
+                    _patrol_dirs = set()
+                    _fm_drv = getattr(_fm, "driver", None) if _fm is not None else None
+                    if _fm_drv is not None and hasattr(_fm_drv, "held_keys"):
+                        try:
+                            _patrol_dirs.update(_fm_drv.held_keys())
+                        except Exception:
+                            pass
+                    if state.get("dir_held"):
+                        _patrol_dirs.add(state["dir_held"])
+                    timed.poll(state["z_held"], state.get("jc_suppress", False),
+                               state.get("atk_key_held"),
+                               direction_keys=_patrol_dirs or None, state=state)
                 _poll_sleep()
                 continue
             if mode == "platform_patrol":

@@ -272,7 +272,7 @@ class _ScreenAPI:
             reader = self._lkvm
         # 零拷贝读：BGR 帧是共享内存视图，调用方必须立即裁剪/拷贝
         out = reader.read_bgr(wait_new=False, timeout=0.5,
-                              last_seq=self._lkvm_seq, copy_payload=False)
+                              last_seq=self._lkvm_seq, copy_payload=True)
         if out is None:
             raise RuntimeError("LKVM 暂无可用画面")
         seq, _ts, _fmt, bgr = out
@@ -438,6 +438,12 @@ def _register_console_ctrl_handler(on_stop) -> None:
 
 def main(argv: list[str]) -> int:
     force_utf8_stdio()
+    # P0-06: 脚本子进程启用进程级 DPI 感知，确保 GetSystemMetrics 与宿主物理像素口径一致
+    try:
+        from .window_capture import enable_dpi_awareness
+        enable_dpi_awareness()
+    except Exception:
+        pass
     # H8: 限制 OpenCV 内部线程池为 1，避免与主进程/YOLO/OCR 线程争抢 CPU
     try:
         import cv2
@@ -575,15 +581,15 @@ def main(argv: list[str]) -> int:
         _in_finally[0] = True
         try:
             core.release_all()
-        except Exception:
+        except (Exception, PhysicalOutputLost):
             pass
         try:
             core.close()
-        except Exception:
+        except (Exception, PhysicalOutputLost):
             pass
         try:
             monitor.stop()
-        except Exception:
+        except (Exception, PhysicalOutputLost):
             pass
     return code
 

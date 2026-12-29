@@ -374,6 +374,10 @@ def _fullmap_priority_interrupt(state) -> bool:
         return False
     if state.get("combat_interrupt_ok"):
         return True
+    # 异步寻路工作线程不直接调 _attack_probe / 改写共享 state 与 MonsterTracker；
+    # 主线程每帧已更新 state["combat_interrupt_ok"]，避免多线程无锁竞态。
+    if threading.current_thread().name == "fullmap-motion-exec":
+        return False
     try:
         has = bool(_attack_probe(
             _snapshot(), state, _minimap_snapshot(), False,

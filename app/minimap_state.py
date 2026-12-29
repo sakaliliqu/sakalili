@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 
 from .paths import app_dir
@@ -260,18 +261,20 @@ class MinimapAPI:
         self._path = path
         self._shm_seq: int | None = None
         self._shm_raw: dict | None = None
+        self._lock = threading.Lock()
 
     def snapshot(self) -> MinimapSnapshot | None:
         path = self._path or state_path()
-        got = _shm_ipc.read_channel(path, last_seq=self._shm_seq)
-        if got is not None:
-            seq, data = got
-            if data is _shm_ipc.UNCHANGED and isinstance(self._shm_raw, dict):
-                return MinimapSnapshot(self._shm_raw)
-            if isinstance(data, dict):
-                self._shm_seq = seq
-                self._shm_raw = data
-                return MinimapSnapshot(data)
+        with self._lock:
+            got = _shm_ipc.read_channel(path, last_seq=self._shm_seq)
+            if got is not None:
+                seq, data = got
+                if data is _shm_ipc.UNCHANGED and isinstance(self._shm_raw, dict):
+                    return MinimapSnapshot(self._shm_raw)
+                if isinstance(data, dict):
+                    self._shm_seq = seq
+                    self._shm_raw = data
+                    return MinimapSnapshot(data)
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 raw = json.load(fh, parse_constant=_reject_json_constant)

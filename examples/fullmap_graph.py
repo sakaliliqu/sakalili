@@ -611,7 +611,7 @@ class PlatformGraphBuilder:
                     work.pop(idx)
                     merged_any = True
                     break
-        for new_id, nd in enumerate(work):
+        for new_id, nd in enumerate(work, 1):
             nd.id = new_id
         return work
 

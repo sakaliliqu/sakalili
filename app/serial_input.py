@@ -259,6 +259,8 @@ class SerialHidBackend:
         self._fault: Exception | None = None
         self._reconnecting = False
         self._key_overflow_warned = False
+        self._rx_buf = b""
+        self._rx_err_at = 0.0
 
         self._thread = threading.Thread(
             target=self._run, name=f"serial-hid-{self.port}", daemon=True)
@@ -367,7 +369,7 @@ class SerialHidBackend:
             raise SerialHidError(f"写入不完整：{n}/{len(raw)}")
 
     def _drain_rx(self, ser) -> None:
-        """非阻塞排空固件回传日志，防 RX 缓冲满溢并转发 [WD]/[ERR]/[WARN] 告警。"""
+        """非阻塞排空固件回传日志，保留半包防截断 [WD]/[ERR]/[WARN] 告警。"""
         try:
             with self._io_lock:
                 waiting = getattr(ser, "in_waiting", 0)
@@ -376,12 +378,22 @@ class SerialHidBackend:
                 raw = ser.read(min(int(waiting), 512))
             if not raw:
                 return
-            for line in raw.decode("utf-8", errors="ignore").splitlines():
-                text = line.strip()
+            self._rx_buf += raw
+            if b"\n" not in self._rx_buf:
+                if len(self._rx_buf) > 4096:
+                    self._rx_buf = self._rx_buf[-1024:]
+                return
+            parts = self._rx_buf.split(b"\n")
+            self._rx_buf = parts.pop()
+            for chunk in parts:
+                text = chunk.decode("utf-8", errors="ignore").strip()
                 if text and ("[WD]" in text or "[ERR]" in text or "[WARN]" in text):
                     self._log(f"[ESP32] {text}")
-        except Exception:
-            pass
+        except Exception as exc:
+            now = time.monotonic()
+            if now - self._rx_err_at >= 5.0:
+                self._rx_err_at = now
+                self._log(f"[串口·RX异常] {type(exc).__name__}: {exc}")
 
     def send(self, line: str) -> None:
         """原始行下发：仅供离线测量/调试，正常键鼠路径不要用。"""
@@ -395,6 +407,7 @@ class SerialHidBackend:
 
     def _try_reconnect(self, exc: Exception) -> bool:
         """串口瞬断时自动重连，成功后立即下发全松键零状态帧防卡键。"""
+        self._rx_buf = b""
         with self._lock:
             self._reconnecting = True
             self._units.clear()
@@ -475,6 +488,7 @@ class SerialHidBackend:
 
     def _fail(self, exc: Exception) -> None:
         """写失败：尽力补一帧零状态，然后关闭串口并让后续调用快速失败。"""
+        self._rx_buf = b""
         with self._lock:
             self._reconnecting = False
             if self._fault is None:
@@ -574,6 +588,10 @@ class SerialHidBackend:
         with self._lock:
             self._ensure_ok()
             if b not in self._buttons:
+                # 即使本地影子未记录，仍强制刷一帧同步释放，防止跨进程/丢包后远端卡鼠标键
+                self._btn_down_at.pop(b, None)
+                self._btn_release_at.pop(b, None)
+                self._bump()
                 return
             now = time.monotonic()
             down = self._btn_down_at.pop(b, None)
@@ -629,6 +647,10 @@ class SerialHidBackend:
         with self._lock:
             self._ensure_ok()
             if token not in self._units:
+                # 即使本地影子未记录，仍强制刷一帧同步释放，防止跨进程/丢包后远端卡键
+                self._down_at.pop(token, None)
+                self._release_at.pop(token, None)
+                self._bump()
                 return
             now = time.monotonic()
             down = self._down_at.pop(token, None)

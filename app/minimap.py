@@ -963,12 +963,13 @@ class MinimapTracker:
             _mh = int(me.get("h", 0) or 0)
             if _mw > ME_TPL_SIZE + 4 or _mh > ME_TPL_SIZE + 4:
                 me = None
+                markers = [m for m in markers if m.get("kind") != "me"]
 
         if me is not None:
             # 01 §8.3：世界换算必须消费当前帧原始亚像素坐标，不做 EMA/中位数平滑。
             markers = [m for m in markers if m.get("kind") != "me"]
-            me["screen_x"] = me["cx"]
-            me["screen_y"] = me["cy"]
+            me["screen_x"] = float(z[0]) + float(me["cx"])
+            me["screen_y"] = float(z[1]) + float(me["cy"])
             me["stale"] = False
             me["misses"] = 0
             _pv = self._prev

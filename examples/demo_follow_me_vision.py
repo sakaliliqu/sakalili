@@ -648,10 +648,13 @@ def _outer_class_dets(snap, name, min_conf=None):
 
 
 def _expand_box(box, rng):
-    """按 上/下/左/右 像素外扩矩形（屏幕坐标）。"""
+    """按 上/下/左/右（兼容仅含 forward 的新结构）像素外扩矩形（屏幕坐标）。"""
     x1, y1, x2, y2 = box
-    return (x1 - float(rng.get("left", 0)), y1 - float(rng.get("up", 0)),
-            x2 + float(rng.get("right", 0)), y2 + float(rng.get("down", 0)))
+    fwd = float(rng.get("forward", 0) or 0)
+    left = float(rng.get("left", fwd) or 0)
+    right = float(rng.get("right", fwd) or 0)
+    return (x1 - left, y1 - float(rng.get("up", 0) or 0),
+            x2 + right, y2 + float(rng.get("down", 0) or 0))
 
 
 def _box_intersects(a, b) -> bool:
@@ -1145,23 +1148,46 @@ def _realme_prior_filter(state, snap, candidates, mm):
                          anchor["cy"] + anchor["h"] / 2.0)
         anchor["ts"] = now
         anchor["conf"] = float(getattr(best[2], "conf", 0.0))
+        if cur_me is not None:
+            anchor["me"] = cur_me
         state["rp_far"] = None
         state["rp_stamp"] = stamp
         state["rp_result"] = [best[2]]
         return [best[2]]
 
-    # 画面中仅存在 1 个合理 realme 框且 conf >= 0.25 时直接快速重锚放行，
-    # 不再被旧门控误杀或苦等 10 帧重锚。
+    _in_switch = (
+        state.get("dl_phase") in ("JUMP_SWITCH_DOWN", "DROP_DOWN", "ALIGN")
+        or state.get("fullmap_phase") in ("EXECUTE", "VERIFY", "RECOVER")
+    )
+    _anchor_age = now - float(anchor.get("ts") or 0.0)
+
+    # 画面中仅存在 1 个合理 realme 框：仅在切层/锚点已失联或身份 CV 确认时允许单帧快速重锚，
+    # 避免真主角被遮挡 1 帧时被他处低分误检框瞬间劫持锚点（其余走下方多帧稳定+方向校验）。
     if len(valid) == 1:
         _vdet, _vbox, _vcx, _vcy, _vw, _vh = valid[0]
         _vconf = float(getattr(_vdet, "conf", 0.0))
-        if _vconf >= 0.25:
+        _cv_confirmed = False
+        if ((_RP_STAR_ENABLED or _RP_NAME_ENABLED
+             or CONFIG.get("realme_hat_enabled", False)) and _IMAGING_OK):
+            _sc1 = star_ctx if star_ctx is not None else _realme_star_frame_ctx()
+            if _sc1 is not None:
+                try:
+                    _s1 = _realme_star_score(_sc1, _vdet) if _RP_STAR_ENABLED else 0.0
+                    _n1 = _realme_name_score(_sc1, _vdet) if _RP_NAME_ENABLED else 0.0
+                    _h1 = (_realme_hat_score(_sc1, _vdet)
+                           if CONFIG.get("realme_hat_enabled", False) else 0.0)
+                    _cv_confirmed = (_s1 > 0.0 or _n1 > 0.0 or _h1 > 0.0)
+                except Exception:
+                    _cv_confirmed = False
+        if (_vconf >= 0.25 and (_in_switch or _cv_confirmed
+                                or (_anchor_age >= 0.6 and _vconf >= 0.50))):
             anchor["cx"], anchor["cy"] = float(_vcx), float(_vcy)
             anchor["w"], anchor["h"] = float(_vw), float(_vh)
             anchor["box"] = tuple(float(v) for v in _vbox)
             anchor["ts"] = now
             anchor["conf"] = _vconf
-            anchor["me"] = cur_me
+            if cur_me is not None:
+                anchor["me"] = cur_me
             state["rp_pick_box"] = tuple(float(v) for v in _vbox)
             state["rp_far"] = None
             state["rp_stamp"] = stamp
@@ -1178,6 +1204,7 @@ def _realme_prior_filter(state, snap, candidates, mm):
 
     # 门内没有候选：可能是角色真的跟着相机走到别处。优先挑“离旧锚点最近
     # 的可信候选”，连续稳定 N 帧才重锚；否则本帧不采用真值，交给原有兜底。
+    _dir_rejected = False
     far_cands = [v for v in valid
                  if float(getattr(v[0], "conf", 0.0)) >= _RP_REANCHOR_CONF]
     if far_cands:
@@ -1217,7 +1244,7 @@ def _realme_prior_filter(state, snap, candidates, mm):
         if far["n"] >= need:
             # 黄点方向一致性校验（realme_diamond_infer 开启且黄点明显移动时）：
             # 候选净位移方向与黄点位移方向相反 → 大概率是别人/假框，重置累计
-            # 不重锚，落到门控兜底；同向/静止才放行。
+            # 且禁止落入下方门控兜底覆写锚点；同向/静止才放行。
             _dir_ok = True
             if (CONFIG.get("realme_diamond_infer", False)
                     and mm_move >= 20.0 and ame is not None and cur_me is not None):
@@ -1233,6 +1260,7 @@ def _realme_prior_filter(state, snap, candidates, mm):
                     "me": cur_me, "ts": now,
                     "conf": float(getattr(far["det"], "conf", 0.0)),
                 }
+                state["rp_pick_box"] = tuple(float(v) for v in far["box"])
                 state["rp_far"] = None
                 log(f"[realme先验] 远处候选连续 {far['n']} 帧稳定 → 重锚 "
                     f"({far['cx']:.0f},{far['cy']:.0f}) "
@@ -1240,25 +1268,21 @@ def _realme_prior_filter(state, snap, candidates, mm):
                 state["rp_stamp"] = stamp
                 state["rp_result"] = [far["det"]]
                 return [far["det"]]
+            _dir_rejected = True
             far["n"] = 0
             state["rp_far"] = far
             _diag("[realme先验] 远处候选位移方向与黄点相反，不重锚（防误选他人）")
     else:
         state["rp_far"] = None
 
-    # 门控兜底：门内无候选、远处候选也没达到重锚条件时，不再直接返回空。
-    # 爬绳/切层阶段角色快速位移，锚点门控容易把真实主角色当成“远处框”滤掉，
-    # 表现为后期处理“主角色未识别”；此时信任模型给出的最高分框。
-    # 非切层阶段只在 conf 足够高时接受，避免误检混入。
-    if valid:
+    # 门控兜底：仅当未被方向校验明确拒绝，且处于切层阶段或锚点已持续失联（>=0.6s）且高置信时才接管，
+    # 防止单帧遮挡立刻被远处伪目标推翻门控/CV/方向校验。
+    if valid and not _dir_rejected:
         best_fb = max(valid, key=lambda v: float(getattr(v[0], "conf", 0.0)))
-        _in_switch = (
-            state.get("dl_phase") in ("JUMP_SWITCH_DOWN", "DROP_DOWN", "ALIGN")
-            or state.get("fullmap_phase") in ("EXECUTE", "VERIFY", "RECOVER")
-        )
         if (_in_switch
-                or float(getattr(best_fb[0], "conf", 0.0)) >= 0.35):
-            # 门控兜底放行时同步重锚 rp_anchor（含全图巡路与非切层高分框），
+                or (_anchor_age >= 0.6
+                    and float(getattr(best_fb[0], "conf", 0.0)) >= 0.55)):
+            # 门控兜底放行时同步重锚 rp_anchor（含全图巡路与失联后的高分框），
             # 防止旧锚点滞留在远处导致下一帧 conf 略降就再次失明。
             state["rp_anchor"] = {
                 "cx": best_fb[2], "cy": best_fb[3],
@@ -1635,9 +1659,12 @@ def _capture_realme_memory(snap, state, mm, at_center: bool) -> None:
 
 
 def _reset_after_teleport(state) -> None:
-    """P2-H7: 瞬移后立刻清空旧视口追踪与定位速度外推缓存，避免旧帧反向拉回。"""
+    """P2-H7: 瞬移后立刻清空旧视口追踪、主角色融合缓存与定位速度外推缓存，避免旧帧反向拉回。"""
     state["realme_last_box"] = None
     state["realme_last_at"] = 0.0
+    for _k in ("rp_anchor", "rp_pick_box", "rp_far", "rp_stamp", "rp_result",
+               "realme_mem", "realme_anchor", "probe_key", "probe", "attack_lock"):
+        state.pop(_k, None)
     state["monster_tracker_tracks"] = []
     state["monster_tracker_stamp"] = None
     for _tr_key in ("monster_tracker", "fullmap_tracker"):
@@ -1645,8 +1672,11 @@ def _reset_after_teleport(state) -> None:
         if _tr is None:
             continue
         try:
-            if hasattr(_tr, "bump_generation"):
-                _tr.bump_generation()
+            # 仅清空旧轨迹与时间基线，不单独推进 generation（避免与宿主 _map_generation 脱节导致拒收新帧）
+            if hasattr(_tr, "tracks") and isinstance(_tr.tracks, list):
+                _tr.tracks = []
+                if hasattr(_tr, "last_ts"):
+                    _tr.last_ts = None
             elif hasattr(_tr, "reset"):
                 _tr.reset()
         except Exception:
