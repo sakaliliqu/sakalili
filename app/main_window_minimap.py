@@ -581,6 +581,7 @@ class MainWindowMinimapMixin:
                                    or None),
             "fullmap_map_id": (self.key_config.get("fullmap_map_id") or ""),
             "fullmap_map_json": (self.key_config.get("fullmap_map_json") or ""),
+            "fullmap_data_dir": (self.key_config.get("fullmap_data_dir") or ""),
             # 巡路平台/绳梯多选：勾选后只按所选平台与绳梯规划（空 = 全图）
             "fullmap_platform_whitelist": self._current_platform_whitelist(),
             "fullmap_ladder_whitelist": self._current_ladder_whitelist(),
@@ -1311,9 +1312,7 @@ class MainWindowMinimapMixin:
         if path and os.path.isfile(path):
             target = path
         else:
-            for p in (resource("..", "maps", f"{mid}.json"),
-                      resource("maps", f"{mid}.json"),
-                      r"E:\w11\XUEXI\mxdjson\data\maps" + os.sep + f"{mid}.json"):
+            for p in self._fullmap_map_json_candidates(mid, cfg):
                 if p and os.path.isfile(p):
                     target = p
                     break
@@ -1375,11 +1374,7 @@ class MainWindowMinimapMixin:
             target = path
         elif mid:
             # 尝试 2：按 map_id 在 maps 目录查找（依次候选）
-            candidates = [
-                resource("..", "maps", f"{mid}.json"),          # outputs/maps/
-                resource("maps", f"{mid}.json"),                # outputs/app/maps/
-                r"E:\w11\XUEXI\mxdjson\data\maps" + os.sep + f"{mid}.json",
-            ]
+            candidates = self._fullmap_map_json_candidates(mid, cfg)
             for p in candidates:
                 if p and os.path.isfile(p):
                     target = p
@@ -1831,12 +1826,35 @@ class MainWindowMinimapMixin:
             return None
 
     # ---------------------- 地图搜索（全图巡路） ---------------------- #
+    def _fullmap_map_json_candidates(self, mid: str, cfg: dict | None = None) -> list[str]:
+        base = str((cfg or self.key_config).get("fullmap_data_dir") or "").strip()
+        cands: list[str] = []
+        if base:
+            cands.append(os.path.join(base, "maps", f"{mid}.json"))
+            cands.append(os.path.join(base, f"{mid}.json"))
+        cands.extend([
+            resource("..", "maps", f"{mid}.json"),
+            resource("maps", f"{mid}.json"),
+            r"E:\w11\XUEXI\mxdjson\data\maps" + os.sep + f"{mid}.json",
+        ])
+        return cands
+
+    def _fullmap_lib_candidates(self) -> list[str]:
+        base = str(self.key_config.get("fullmap_data_dir") or "").strip()
+        cands: list[str] = []
+        if base:
+            cands.append(os.path.join(base, "client", "local_maps.json"))
+            cands.append(os.path.join(base, "local_maps.json"))
+            cands.append(os.path.join(os.path.dirname(base), "client", "local_maps.json"))
+        cands.extend(MAP_LIB_JSON_CANDIDATES)
+        return cands
+
     def _load_map_lib(self) -> list:
         """加载地图名称库：[(map_id, 显示文本, 搜索键)]；失败返回 []。"""
         if self._map_lib is not None:
             return self._map_lib
         lib = []
-        for path in MAP_LIB_JSON_CANDIDATES:
+        for path in self._fullmap_lib_candidates():
             if not os.path.isfile(path):
                 continue
             try:

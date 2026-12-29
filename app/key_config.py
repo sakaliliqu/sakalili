@@ -129,6 +129,13 @@ DEFAULT_KEY_CONFIG = {
     "fullmap_enable_rope_jump": True,              # 全图巡路动作开关：允许绳上左右跳
     "fullmap_enable_long_drop": True,              # 全图巡路动作开关：允许长落/大跳落
     "fullmap_scroll_capture": False,              # 画布视图：采集卷轴拼接素材（落盘截图）
+    "fullmap_data_dir": r"E:\w11\XUEXI\mxdjson\data",  # 地图数据目录（兼容 data 或 data/maps）
+    "fullmap_combat_enabled": True,               # 全图巡路边走边打开关
+    "realme_still_stop_s": 120.0,                 # 静止看门狗停机时长（秒，0=关闭）
+    "attack_mouse_enabled": True,                 # 攻击间隙随机鼠标微抖/游走开关
+    "normal_enable": True,                        # False=仅测谎监督模式（不打怪/不移动）
+    "jc_alert_enabled": True,                     # 测谎企业微信提醒开关
+    "jc_result_esc_enabled": True,                # 测谎结束自动按 ESC 开关
     # ---- 告警与测谎录像（界面可配，脚本启动读取）----
     "attack_stall_warn_s": 60.0,                  # 长时间未攻击看门狗提醒阈值（秒）
     "away_alert_enabled": True,                   # 离区提醒总开关
@@ -326,6 +333,14 @@ def _coerce(data) -> dict:
         # 全图巡路：主界面搜索框选定的地图 id（非 DEFAULT 字段，给空默认）
         "fullmap_map_id": "",
         "fullmap_map_json": "",
+        "fullmap_data_dir": str(DEFAULT_KEY_CONFIG["fullmap_data_dir"]),
+        "fullmap_combat_enabled": bool(DEFAULT_KEY_CONFIG["fullmap_combat_enabled"]),
+        "realme_zoom_enabled": bool(DEFAULT_KEY_CONFIG["realme_zoom_enabled"]),
+        "realme_still_stop_s": float(DEFAULT_KEY_CONFIG["realme_still_stop_s"]),
+        "attack_mouse_enabled": bool(DEFAULT_KEY_CONFIG["attack_mouse_enabled"]),
+        "normal_enable": bool(DEFAULT_KEY_CONFIG["normal_enable"]),
+        "jc_alert_enabled": bool(DEFAULT_KEY_CONFIG["jc_alert_enabled"]),
+        "jc_result_esc_enabled": bool(DEFAULT_KEY_CONFIG["jc_result_esc_enabled"]),
         # 全图巡路：巡路平台/绳梯多选，按地图保存 {map_id: [id...]}；空 = 全图巡路
         "fullmap_platform_whitelist": {},
         "fullmap_ladder_whitelist": {},
@@ -399,6 +414,9 @@ def _coerce(data) -> dict:
                 pass
     out["fullmap_map_id"] = str(data.get("fullmap_map_id") or "").strip()[:32]
     out["fullmap_map_json"] = str(data.get("fullmap_map_json") or "").strip()[:512]
+    _fdir = str(data.get("fullmap_data_dir") or "").strip()[:512]
+    if _fdir:
+        out["fullmap_data_dir"] = _fdir
     # 巡路平台/绳梯多选：{map_id: [id...]}；非法项丢弃，避免坏配置拖垮巡路
     for _wl_key in ("fullmap_platform_whitelist", "fullmap_ladder_whitelist"):
         _whitelist = data.get(_wl_key)
@@ -862,9 +880,11 @@ def _coerce(data) -> dict:
     _vmode = str(data.get("vital_mode") or out.get("vital_mode", "color")).strip().lower()
     out["vital_mode"] = _vmode if _vmode in ("color", "ocr") else "color"
     for _ef in ("allow_local_fallback",
-                "hud_mask_enabled",
+                "hud_mask_enabled", "realme_zoom_enabled",
                 "fullmap_enable_jump_grab", "fullmap_enable_rope_jump",
                 "fullmap_enable_long_drop", "fullmap_scroll_capture",
+                "fullmap_combat_enabled", "attack_mouse_enabled",
+                "normal_enable", "jc_alert_enabled", "jc_result_esc_enabled",
                 "away_alert_enabled", "jz_alert_enabled", "jc_rec_enabled"):
         _ev = data.get(_ef, DEFAULT_KEY_CONFIG[_ef])
         if isinstance(_ev, str):
@@ -876,6 +896,9 @@ def _coerce(data) -> dict:
     out["away_alert_after_s"] = _finite_float(
         data.get("away_alert_after_s", out["away_alert_after_s"]),
         out["away_alert_after_s"], 5.0, 86400.0)
+    out["realme_still_stop_s"] = _finite_float(
+        data.get("realme_still_stop_s", out["realme_still_stop_s"]),
+        out["realme_still_stop_s"], 0.0, 86400.0)
     _rec_dir = str(data.get("jc_rec_dir") or "").strip()[:512]
     if _rec_dir:
         out["jc_rec_dir"] = _rec_dir

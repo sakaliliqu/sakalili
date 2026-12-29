@@ -249,6 +249,24 @@ def _apply_external_key_config():
     _jdir = str(data.get("jc_rec_dir") or "").strip()
     if _jdir:
         CONFIG["jc_rec_dir"] = _jdir
+    _fdir = str(data.get("fullmap_data_dir") or "").strip()
+    if _fdir:
+        CONFIG["fullmap_data_dir"] = _fdir
+    _fjson = str(data.get("fullmap_map_json") or "").strip()
+    if _fjson:
+        CONFIG["fullmap_map_json"] = _fjson
+    if "realme_still_stop_s" in data:
+        try:
+            CONFIG["realme_still_stop_s"] = max(0.0, min(86400.0, float(data.get("realme_still_stop_s"))))
+        except (TypeError, ValueError):
+            pass
+    for _b4f in ("fullmap_combat_enabled", "attack_mouse_enabled",
+                 "normal_enable", "jc_alert_enabled", "jc_result_esc_enabled"):
+        if _b4f in data:
+            _b4v = data.get(_b4f)
+            if isinstance(_b4v, str):
+                _b4v = _b4v.strip().lower() in ("1", "true", "yes", "on")
+            CONFIG[_b4f] = bool(_b4v)
     name = str(data.get("realme_class") or "").strip()
     if name:
         CONFIG["realme_name"] = name

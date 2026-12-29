@@ -306,6 +306,24 @@ class MainWindowScriptMixin:
             self.jc_rec_dir_edit.setText(picked)
             self._save_key_config_now()
 
+    def _browse_fullmap_data_dir(self) -> None:
+        cur = (self.fullmap_data_dir_edit.text().strip()
+               if hasattr(self, "fullmap_data_dir_edit") else "") or app_dir()
+        picked = QFileDialog.getExistingDirectory(self, "选择地图数据目录（data 或 maps）", cur)
+        if picked and hasattr(self, "fullmap_data_dir_edit"):
+            self.fullmap_data_dir_edit.setText(picked)
+            self._on_fullmap_data_dir_changed()
+
+    def _on_fullmap_data_dir_changed(self) -> None:
+        self._map_lib = None
+        self._map_meta_cache = None
+        self._platform_graph_cache = None
+        self._save_key_config_now()
+        if hasattr(self, "map_search_edit") and self.map_search_edit.text().strip():
+            self._on_map_search_changed(self.map_search_edit.text())
+        if hasattr(self, "_refresh_platform_filter"):
+            self._refresh_platform_filter()
+
     def _vital_zone_ratios(self) -> dict:
         """血条/蓝条区域相对当前画面尺寸的比例；未设置返回 None。"""
         ow, oh = self._zone_basis_wh()

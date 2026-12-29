@@ -116,7 +116,16 @@ def _fullmap_get_graph(loc):
     try:
         import json as _json
         import fullmap_graph as _fg
-        path = os.path.join(r"E:\w11\XUEXI\mxdjson\data\maps", mid + ".json")
+        cands = []
+        _explicit = str(CONFIG.get("fullmap_map_json") or "").strip()
+        if _explicit:
+            cands.append(_explicit)
+        _base = str(CONFIG.get("fullmap_data_dir") or "").strip()
+        if _base:
+            cands.append(os.path.join(_base, "maps", mid + ".json"))
+            cands.append(os.path.join(_base, mid + ".json"))
+        cands.append(os.path.join(r"E:\w11\XUEXI\mxdjson\data\maps", mid + ".json"))
+        path = next((p for p in cands if p and os.path.isfile(p)), cands[0])
         if os.path.isfile(path):
             with open(path, encoding="utf-8") as fh:
                 data = _json.load(fh)

@@ -675,6 +675,14 @@ class MainWindowCaptureMixin:
             # 全图巡路：主界面搜索框选定的地图 id，透传保证任何保存都不丢
             "fullmap_map_id": str(self.key_config.get("fullmap_map_id") or ""),
             "fullmap_map_json": str(self.key_config.get("fullmap_map_json") or ""),
+            "fullmap_data_dir": (
+                self.fullmap_data_dir_edit.text().strip()
+                if hasattr(self, "fullmap_data_dir_edit")
+                else str(self.key_config.get("fullmap_data_dir") or r"E:\w11\XUEXI\mxdjson\data")),
+            "fullmap_combat_enabled": (
+                bool(self.fullmap_combat_check.isChecked())
+                if hasattr(self, "fullmap_combat_check")
+                else bool(self.key_config.get("fullmap_combat_enabled", True))),
             "fullmap_platform_whitelist": self._platform_whitelist_map(),
             "fullmap_ladder_whitelist": self._ladder_whitelist_map(),
             "fullmap_platform_blacklist": self._blacklist_map(),
@@ -721,8 +729,38 @@ class MainWindowCaptureMixin:
                 self.jc_rec_dir_edit.text().strip()
                 if hasattr(self, "jc_rec_dir_edit")
                 else str(self.key_config.get("jc_rec_dir") or r"E:\w11\自动\测谎截图")),
-            "hud_mask_enabled": bool(self.key_config.get("hud_mask_enabled", True)),
-            "hud_mask_bottom_px": int(self.key_config.get("hud_mask_bottom_px", 0) or 0),
+            "hud_mask_enabled": (
+                bool(self.hud_mask_check.isChecked())
+                if hasattr(self, "hud_mask_check")
+                else bool(self.key_config.get("hud_mask_enabled", True))),
+            "hud_mask_bottom_px": (
+                int(self.hud_bottom_spin.value())
+                if hasattr(self, "hud_bottom_spin")
+                else int(self.key_config.get("hud_mask_bottom_px", 0) or 0)),
+            "realme_zoom_enabled": (
+                bool(self.realme_zoom_check.isChecked())
+                if hasattr(self, "realme_zoom_check")
+                else bool(self.key_config.get("realme_zoom_enabled", True))),
+            "realme_still_stop_s": (
+                float(self.still_stop_spin.value())
+                if hasattr(self, "still_stop_spin")
+                else float(self.key_config.get("realme_still_stop_s", 120.0))),
+            "attack_mouse_enabled": (
+                bool(self.attack_mouse_check.isChecked())
+                if hasattr(self, "attack_mouse_check")
+                else bool(self.key_config.get("attack_mouse_enabled", True))),
+            "normal_enable": (
+                not bool(self.only_jc_mode_check.isChecked())
+                if hasattr(self, "only_jc_mode_check")
+                else bool(self.key_config.get("normal_enable", True))),
+            "jc_alert_enabled": (
+                bool(self.jc_alert_check.isChecked())
+                if hasattr(self, "jc_alert_check")
+                else bool(self.key_config.get("jc_alert_enabled", True))),
+            "jc_result_esc_enabled": (
+                bool(self.jc_esc_check.isChecked())
+                if hasattr(self, "jc_esc_check")
+                else bool(self.key_config.get("jc_result_esc_enabled", True))),
             "teleport_points": list(self.key_config.get("teleport_points") or []),
             "drop_points": list(self.key_config.get("drop_points") or []),
             "safe_zones": list(self.key_config.get("safe_zones") or []),
@@ -749,6 +787,10 @@ class MainWindowCaptureMixin:
                 bool(self.human_burst_check.isChecked())
                 if hasattr(self, "human_burst_check")
                 else bool(self.key_config.get("human_burst_enabled", False))),
+            "bridge_esc_enabled": (
+                bool(self.jc_esc_check.isChecked())
+                if hasattr(self, "jc_esc_check")
+                else bool(self.key_config.get("bridge_esc_enabled", True))),
             "ui_verbose_log": self._is_verbose_log_enabled(),
             **{name: self.key_config.get(name, DEFAULT_KEY_CONFIG[name])
                for name in FULLMAP_DWELL_CFG_FIELDS},

@@ -415,6 +415,34 @@ class MainWindowUIMixin:
         dev_row.addWidget(self.infer_device, 1)
         v.addLayout(dev_row)
 
+        hud_row = QHBoxLayout()
+        self.hud_mask_check = QCheckBox("HUD 遮罩")
+        self.hud_mask_check.setChecked(
+            bool(self.key_config.get("hud_mask_enabled", True)))
+        self.hud_mask_check.setToolTip("送检副本遮挡小地图/血蓝条，减少误检")
+        self.hud_mask_check.toggled.connect(self._save_key_config_now)
+        self.hud_bottom_spin = QSpinBox()
+        self.hud_bottom_spin.setRange(0, 240)
+        self.hud_bottom_spin.setSingleStep(10)
+        self.hud_bottom_spin.setSuffix(" px")
+        self.hud_bottom_spin.setFixedWidth(72)
+        self.hud_bottom_spin.setValue(
+            int(self.key_config.get("hud_mask_bottom_px", 0) or 0))
+        self.hud_bottom_spin.setToolTip("额外遮挡底部快捷栏像素高度（0=不遮挡）")
+        self.hud_bottom_spin.valueChanged.connect(self._save_key_config_now)
+        self.realme_zoom_check = QCheckBox("主角放大区")
+        self.realme_zoom_check.setChecked(
+            bool(self.key_config.get("realme_zoom_enabled", True)))
+        self.realme_zoom_check.setToolTip("outer 漏检/低置信时对主角局部二次高分辨率推理")
+        self.realme_zoom_check.toggled.connect(self._save_key_config_now)
+        self._wheel_safe(self.hud_bottom_spin)
+        hud_row.addWidget(self.hud_mask_check)
+        hud_row.addWidget(QLabel("底遮"))
+        hud_row.addWidget(self.hud_bottom_spin)
+        hud_row.addWidget(self.realme_zoom_check)
+        hud_row.addStretch(1)
+        v.addLayout(hud_row)
+
         self.model_status = QLabel("模型：未加载")
         self.model_status.setObjectName("Hint")
         self.model_status.setWordWrap(True)
@@ -715,6 +743,21 @@ class MainWindowUIMixin:
         self.mode_combo.currentIndexChanged.connect(self._refresh_patrol_overlay)
         key_form.addRow("挂机模式", self.mode_combo)
 
+        # 全图巡路：地图数据目录（兼容 data 根目录或 data/maps 目录）
+        mdir_row = QHBoxLayout()
+        self.fullmap_data_dir_edit = QLineEdit(
+            str(self.key_config.get("fullmap_data_dir") or r"E:\w11\XUEXI\mxdjson\data"))
+        self.fullmap_data_dir_edit.setPlaceholderText("地图数据目录（含 maps/ 与 client/）")
+        self.fullmap_data_dir_edit.setToolTip(
+            "可填 data 根目录（自动读 maps/<id>.json 与 client/local_maps.json），\n"
+            "也可直接填 maps 目录。修改后立即刷新地图库与拓扑缓存。")
+        self.fullmap_data_dir_edit.editingFinished.connect(self._on_fullmap_data_dir_changed)
+        self.btn_fullmap_data_dir = QPushButton("浏览…")
+        self.btn_fullmap_data_dir.clicked.connect(self._browse_fullmap_data_dir)
+        mdir_row.addWidget(self.fullmap_data_dir_edit, 1)
+        mdir_row.addWidget(self.btn_fullmap_data_dir)
+        canvas_form.addRow("地图数据目录", mdir_row)
+
         # 全图巡路：地图搜索（模糊匹配名称库）→ 下拉选择 → 写入 fullmap_map_id
         self.map_search_edit = QLineEdit()
         self.map_search_edit.setPlaceholderText("输入地图名搜索，如：磨菇村 / 南港")
@@ -820,6 +863,13 @@ class MainWindowUIMixin:
             "日常挂机请保持取消，避免持续写盘。切换立即生效。")
         self.fullmap_scroll_capture_check.toggled.connect(self._save_key_config_now)
         canvas_form.addRow("卷轴采集", self.fullmap_scroll_capture_check)
+
+        self.fullmap_combat_check = QCheckBox("全图巡路边走边打（取消=纯跑图测路线）")
+        self.fullmap_combat_check.setChecked(
+            bool(self.key_config.get("fullmap_combat_enabled", True)))
+        self.fullmap_combat_check.setToolTip("取消勾选后全图巡路不打怪，只按拓扑跑图测试路线；脚本重启生效")
+        self.fullmap_combat_check.toggled.connect(self._save_key_config_now)
+        canvas_form.addRow("巡路战斗", self.fullmap_combat_check)
 
         self._init_map_selection()
         # 延后到事件循环：拓扑构建可能耗时，不阻塞界面搭建
@@ -1201,6 +1251,13 @@ class MainWindowUIMixin:
         rhy_row2.addStretch(1)
         v_hum.addLayout(rhy_row2)
 
+        self.attack_mouse_check = QCheckBox("攻击间隙随机鼠标微抖/游走")
+        self.attack_mouse_check.setChecked(
+            bool(self.key_config.get("attack_mouse_enabled", True)))
+        self.attack_mouse_check.setToolTip("打怪间隙未按住攻击键时小幅随机移动鼠标；取消可排查鼠标问题")
+        self.attack_mouse_check.toggled.connect(self._save_key_config_now)
+        v_hum.addWidget(self.attack_mouse_check)
+
         alert_form = QFormLayout()
         self.attack_stall_spin = QSpinBox()
         self.attack_stall_spin.setRange(5, 3600)
@@ -1211,6 +1268,16 @@ class MainWindowUIMixin:
         self.attack_stall_spin.setToolTip("连续这么久未攻击时通过企业微信告警")
         self.attack_stall_spin.valueChanged.connect(self._save_key_config_now)
         alert_form.addRow("停手看门狗", self.attack_stall_spin)
+
+        self.still_stop_spin = QSpinBox()
+        self.still_stop_spin.setRange(0, 86400)
+        self.still_stop_spin.setSingleStep(30)
+        self.still_stop_spin.setSuffix(" s")
+        self.still_stop_spin.setValue(
+            int(round(float(self.key_config.get("realme_still_stop_s", 120.0)))))
+        self.still_stop_spin.setToolTip("小地图黄点连续不动超过该时长则自动停机（0=关闭，站桩图可设 0）")
+        self.still_stop_spin.valueChanged.connect(self._save_key_config_now)
+        alert_form.addRow("静止停机", self.still_stop_spin)
 
         away_row = QHBoxLayout()
         self.away_alert_check = QCheckBox("启用离区提醒")
@@ -1235,7 +1302,7 @@ class MainWindowUIMixin:
             bool(self.key_config.get("jz_alert_enabled", True)))
         self.jz_alert_check.toggled.connect(self._save_key_config_now)
         alert_form.addRow("", self.jz_alert_check)
-        self._wheel_safe(self.attack_stall_spin, self.away_alert_spin)
+        self._wheel_safe(self.attack_stall_spin, self.still_stop_spin, self.away_alert_spin)
         v_hum.addLayout(alert_form)
         lay_keys.addWidget(g_human)
 
@@ -1481,6 +1548,28 @@ class MainWindowUIMixin:
         wh_row.addWidget(self.btn_webhook_save)
         wh_row.addWidget(self.btn_webhook_test)
         ntf_form.addRow("企业微信链接", wh_row)
+
+        self.only_jc_mode_check = QCheckBox("仅测谎监督模式（不打怪/不移动，仅测谎接管与录像）")
+        self.only_jc_mode_check.setChecked(
+            not bool(self.key_config.get("normal_enable", True)))
+        self.only_jc_mode_check.setToolTip("勾选后脚本只监督测谎小游戏与录像，不执行任何挂机打怪或移动；重启生效")
+        self.only_jc_mode_check.toggled.connect(self._save_key_config_now)
+        ntf_form.addRow("", self.only_jc_mode_check)
+
+        jc_row = QHBoxLayout()
+        self.jc_alert_check = QCheckBox("测谎企业微信提醒")
+        self.jc_alert_check.setChecked(
+            bool(self.key_config.get("jc_alert_enabled", True)))
+        self.jc_alert_check.toggled.connect(self._save_key_config_now)
+        self.jc_esc_check = QCheckBox("测谎结束自动按 ESC")
+        self.jc_esc_check.setChecked(
+            bool(self.key_config.get("jc_result_esc_enabled", True)))
+        self.jc_esc_check.setToolTip("同时控制脚本侧与桥接侧在测谎结束后的自动 ESC 收尾")
+        self.jc_esc_check.toggled.connect(self._save_key_config_now)
+        jc_row.addWidget(self.jc_alert_check)
+        jc_row.addWidget(self.jc_esc_check)
+        jc_row.addStretch(1)
+        ntf_form.addRow("测谎选项", jc_row)
 
         self.jc_rec_enabled_check = QCheckBox("测谎小游戏自动录像（shapes 期间）")
         self.jc_rec_enabled_check.setChecked(
