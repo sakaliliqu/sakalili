@@ -168,9 +168,11 @@ def _components(mask: np.ndarray):
 
 
 def _shape_of(mask: np.ndarray, x: int, y: int, w: int, h: int) -> tuple[int, float]:
-    """返回 (approxPolyDP 顶点数, 圆度)。mask 是整幅小地图掩码。"""
-    sub = np.zeros_like(mask)
-    sub[y:y + h, x:x + w] = mask[y:y + h, x:x + w]
+    """返回 (approxPolyDP 顶点数, 圆度)。只裁局部 bbox + 1px 黑边，与整图拓扑等价且免整幅分配。"""
+    if w <= 0 or h <= 0:
+        return 0, 0.0
+    sub = np.zeros((h + 2, w + 2), dtype=mask.dtype)
+    sub[1:h + 1, 1:w + 1] = mask[y:y + h, x:x + w]
     contours, _ = cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return 0, 0.0
@@ -963,12 +965,13 @@ class MinimapTracker:
             _mh = int(me.get("h", 0) or 0)
             if _mw > ME_TPL_SIZE + 4 or _mh > ME_TPL_SIZE + 4:
                 me = None
+                markers = [m for m in markers if m.get("kind") != "me"]
 
         if me is not None:
             # 01 §8.3：世界换算必须消费当前帧原始亚像素坐标，不做 EMA/中位数平滑。
             markers = [m for m in markers if m.get("kind") != "me"]
-            me["screen_x"] = me["cx"]
-            me["screen_y"] = me["cy"]
+            me["screen_x"] = float(z[0]) + float(me["cx"])
+            me["screen_y"] = float(z[1]) + float(me["cy"])
             me["stale"] = False
             me["misses"] = 0
             _pv = self._prev

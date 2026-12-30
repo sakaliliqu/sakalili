@@ -31,6 +31,7 @@ DEFAULT_PATH = os.path.join(tempfile.gettempdir(), "ysd_latest_detection.json")
 # --------------------------------------------------------------------------- #
 _DIRTY_INTERVAL_S = 0.20
 _JSON_BACKUP_INTERVAL_S = 1.0
+_JSON_BACKUP_ENABLED = os.environ.get("YSD_JSON_BACKUP", "").strip().lower() in ("1", "true", "yes", "on")
 _last_flush_at: dict[str, float] = {}
 _pending: dict[str, dict] = {}
 
@@ -85,10 +86,13 @@ def flush_now(path: str | None = None) -> None:
 # 主程序侧：写入
 # --------------------------------------------------------------------------- #
 def publish(payload: dict, path: str | None = None) -> None:
-    """优先零延迟写入共享内存；JSON 文件按 1s 冷备（SHM 不可用时回退 200ms 原子写盘）。"""
+    """优先零延迟写入共享内存（SHM 正常时零写盘，避免高频 .tmp 触发资源管理器刷新）；
+    仅 SHM 不可用或显式开启 YSD_JSON_BACKUP=1 时回退原子写盘。"""
     target = path or result_path()
     shm_ok = _shm_ipc.write_channel(target, payload)
     _pending[target] = payload
+    if shm_ok and not _JSON_BACKUP_ENABLED:
+        return
     now = time.monotonic()
     last = _last_flush_at.get(target, 0.0)
     interval = _JSON_BACKUP_INTERVAL_S if shm_ok else _DIRTY_INTERVAL_S
@@ -247,6 +251,11 @@ class Snapshot:
     def __init__(self, raw: dict) -> None:
         self.seq = int(raw.get("seq", -1))
         self.ts = float(raw.get("ts", 0.0))
+        _gen = raw.get("generation")
+        try:
+            self.generation = int(_gen) if _gen is not None else None
+        except (TypeError, ValueError):
+            self.generation = None
         self.source = str(raw.get("source", "none"))
         self.reason = str(raw.get("reason", ""))
         region = raw.get("region")

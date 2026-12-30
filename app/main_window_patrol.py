@@ -63,6 +63,9 @@ class FullmapPatrolMixin:
 
     def _feed_canvas_panel(self, frame, loc) -> None:
         """把定位结果喂给画布面板（失败静默，不影响巡路）。"""
+        if (getattr(self, "preview_pause_check", None) is not None
+                and self.preview_pause_check.isChecked()):
+            return
         panel = getattr(self, "_canvas_panel", None)
         if panel is None or not isinstance(loc, dict):
             return
@@ -113,14 +116,15 @@ class FullmapPatrolMixin:
                     data = json.load(fh)
             if not isinstance(data, dict):
                 return
-            # 超过 5 秒未更新视为已停止/过期，清空叠加线
+            # 超过 5 秒未更新视为已停止/过期，清空叠加线与实时怪点
             if time.time() - float(data.get("ts") or 0.0) > 5.0:
-                panel.set_patrol_path([], None, "")
+                panel.set_patrol_path([], None, "", live_mobs=[])
                 return
             panel.set_patrol_path(
                 data.get("path") or [],
                 data.get("target_pid"),
-                str(data.get("action") or ""))
+                str(data.get("action") or ""),
+                live_mobs=data.get("live_mobs") or [])
         except Exception:
             pass
 
@@ -195,7 +199,7 @@ class FullmapPatrolMixin:
 
     @staticmethod
     def _canvas_topology_payload(graph, meta=None) -> dict:
-        """PlatformGraph → 画布面板叠加用的平台线（canvas 面板坐标）。"""
+        """PlatformGraph → 画布面板叠加用的平台线与静态刷怪点（canvas 面板坐标）。"""
         try:
             import sys as _sys
             _ex_dir = resource("examples")
@@ -218,6 +222,7 @@ class FullmapPatrolMixin:
         def conv(x, y):
             return ((float(x) + cx) / k, (float(y) + cy) / k)
 
+        has_life = bool(getattr(graph, "has_life_data", False))
         nodes = []
         for nd in getattr(graph, "nodes", {}).values():
             lines = []
@@ -230,8 +235,18 @@ class FullmapPatrolMixin:
                 lines.append((x1, y1, x2, y2))
             x1, y1 = conv(nd.x_min, nd.y)
             x2, _ = conv(nd.x_max, nd.y)
-            nodes.append({"id": int(nd.id), "x_min": x1, "x_max": x2,
-                          "y": y1, "lines": lines})
+            sp_pts = []
+            for pt in getattr(nd, "spawn_points", None) or ():
+                try:
+                    sp_pts.append(conv(pt[0], pt[1]))
+                except Exception:
+                    continue
+            nodes.append({
+                "id": int(nd.id), "x_min": x1, "x_max": x2,
+                "y": y1, "lines": lines,
+                "spawn_count": int(getattr(nd, "spawn_count", 0) or 0),
+                "spawn_points": sp_pts,
+            })
         ladders = []
         for i, ld in enumerate(getattr(graph, "ladders", None) or ()):
             ax, ay1 = conv(ld.x, ld.y1)
@@ -242,8 +257,13 @@ class FullmapPatrolMixin:
                 lid = i + 1
             ladders.append({"id": lid, "x": ax, "y1": ay1, "y2": ay2,
                             "is_ladder": bool(getattr(ld, "is_ladder", False))})
-        return {"map_id": str(getattr(graph, "map_id", "")),
-                "nodes": nodes, "ladders": ladders}
+        return {
+            "map_id": str(getattr(graph, "map_id", "")),
+            "has_life_data": has_life,
+            "coord_meta": {"cx": cx, "cy": cy, "k": k},
+            "nodes": nodes,
+            "ladders": ladders,
+        }
 
     def _reset_canvas_panel(self) -> None:
         panel = getattr(self, "_canvas_panel", None)
@@ -330,11 +350,17 @@ class FullmapPatrolMixin:
         head.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
         head.setCheckState(Qt.Unchecked)
         model.appendRow(head)
+        has_life = bool(getattr(graph, "has_life_data", False)) if graph is not None else False
         pids = sorted(int(p) for p in graph.nodes) if graph is not None else []
         for pid in pids:
             node = graph.nodes[pid]
-            item = QStandardItem("P%d   x%d~%d   y%d" % (
-                pid, int(node.x_min), int(node.x_max), int(node.y)))
+            if has_life:
+                sc = int(getattr(node, "spawn_count", 0) or 0)
+                sp_tag = (" [怪×%d]" % sc) if sc > 0 else " [无怪]"
+            else:
+                sp_tag = ""
+            item = QStandardItem("P%d%s   x%d~%d   y%d" % (
+                pid, sp_tag, int(node.x_min), int(node.x_max), int(node.y)))
             item.setData("platform:%d" % pid, Qt.UserRole)
             item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if pid in saved_p else Qt.Unchecked)
@@ -485,17 +511,19 @@ class FullmapPatrolMixin:
                     if str(getattr(e, "action", "")) not in disallowed
                     and (getattr(e, "ladder_id", None) is None
                          or int(getattr(e, "ladder_id")) not in blk_set)
+                    and (getattr(e, "target_ladder_id", None) is None
+                         or int(getattr(e, "target_ladder_id")) not in blk_set)
                 ]
                 new_ladders = [
                     ld for ld in getattr(graph, "ladders", ())
                     if int(getattr(ld, "id", -1)) not in blk_set
                 ]
                 eff_graph = type(graph)(
-                    dict(graph.nodes), new_edges, new_ladders,
-                    list(getattr(graph, "portals", ())),
-                    map_id=getattr(graph, "map_id", ""),
-                    foothold_count=getattr(graph, "foothold_count", 0),
-                    metadata=dict(getattr(graph, "metadata", {}) or {}),
+                    str(getattr(graph, "map_id", "") or ""),
+                    dict(graph.nodes),
+                    new_ladders,
+                    new_edges,
+                    portals=list(getattr(graph, "portals", ())),
                 )
         except Exception:
             eff_graph = graph
@@ -628,11 +656,17 @@ class FullmapPatrolMixin:
         head.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
         head.setCheckState(Qt.Unchecked)
         model.appendRow(head)
+        has_life = bool(getattr(graph, "has_life_data", False)) if graph is not None else False
         pids = sorted(int(p) for p in graph.nodes) if graph is not None else []
         for pid in pids:
             node = graph.nodes[pid]
-            item = QStandardItem("P%d   x%d~%d   y%d" % (
-                pid, int(node.x_min), int(node.x_max), int(node.y)))
+            if has_life:
+                sc = int(getattr(node, "spawn_count", 0) or 0)
+                sp_tag = (" [怪×%d]" % sc) if sc > 0 else " [无怪]"
+            else:
+                sp_tag = ""
+            item = QStandardItem("P%d%s   x%d~%d   y%d" % (
+                pid, sp_tag, int(node.x_min), int(node.x_max), int(node.y)))
             item.setData("platform:%d" % pid, Qt.UserRole)
             item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if pid in saved_p else Qt.Unchecked)

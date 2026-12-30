@@ -313,12 +313,16 @@ class LkvmShmReader:
             _k32.CloseHandle(self._h)
             raise LkvmError(f"共享内存 {self.name!r} 小于 64 字节，不是 LKVM v1")
         self._view = view
+        self._region_size = int(mbi.RegionSize)
         self.info = {}
 
     def _raw(self, offset: int, size: int) -> bytes:
         with self._lock:
             if not getattr(self, "_view", None):
                 raise LkvmError("共享内存读取端已关闭")
+            if offset < 0 or size < 0 or offset + size > self._region_size:
+                raise LkvmError(
+                    f"共享内存越界读取：offset={offset} size={size} region={self._region_size}")
             return ctypes.string_at(self._view + offset, size)
 
     @staticmethod
@@ -368,18 +372,20 @@ class LkvmShmReader:
         return h1
 
     def _view_array(self, offset: int, size: int) -> np.ndarray:
-        """映射内存的只读 numpy 视图（不拷贝）；调用方须在槽被复用前消费/拷贝。"""
+        """映射内存的只读 numpy 视图（仅应在持 self._lock 期间临时访问并立即拷贝/转色）。"""
         with self._lock:
             if not getattr(self, "_view", None):
                 raise LkvmError("共享内存读取端已关闭")
+            if offset < 0 or size < 0 or offset + size > self._region_size:
+                raise LkvmError(
+                    f"共享内存越界映射：offset={offset} size={size} region={self._region_size}")
             view = self._view
         buf = (ctypes.c_ubyte * size).from_address(view + offset)
         return np.frombuffer(buf, dtype=np.uint8)
 
     def read_bgr(self, wait_new: bool = False, timeout: float = 0.5,
                  last_seq: int = 0, copy_payload: bool = True):
-        """读一帧 BGR。copy_payload=False 时 BGR 帧直接是共享内存视图（零拷贝），
-        调用方必须立即转换/拷贝后再进入下一次读取或 close()。"""
+        """读一帧独立 BGR 副本（前置双读 + 持锁拷贝/转色 + 后置 seq 校验，杜绝撕裂与释放后读）。"""
         deadline = time.monotonic() + float(timeout)
         stall_seq = None
         stall_since = 0.0
@@ -407,21 +413,39 @@ class LkvmShmReader:
                 h2 = self._parse(raw2)
             except LkvmError:
                 h2 = None
-            same = raw2[:48] == raw1[:48]
+            same = raw2[:52] == raw1[:52]
             advanced = (h2 is not None and h2["seq"] == h1["seq"] + 1
                         and h2["active_slot"] != h1["active_slot"]
                         and h2["width"] == h1["width"]
                         and h2["height"] == h1["height"]
-                        and h2["fmt_code"] == h1["fmt_code"])
+                        and h2["fmt_code"] == h1["fmt_code"]
+                        and h2["writer_pid"] == h1["writer_pid"])
             if same or advanced:
                 use = h1 if same else h2
+                use_raw = raw1 if same else raw2
                 if use["seq"] != last_seq or not wait_new:
+                    total_need = HEADER_SIZE + 2 * use["slot_size"]
                     offset = HEADER_SIZE + use["active_slot"] * use["slot_size"]
-                    if copy_payload:
-                        payload = self._raw(offset, use["data_len"])
-                    else:
-                        payload = self._view_array(offset, use["data_len"])
-                    bgr = to_bgr(payload, use["width"], use["height"], use["fmt_code"])
+                    if total_need > self._region_size or offset + use["data_len"] > self._region_size:
+                        raise LkvmError(
+                            f"共享内存容量不足：{self._region_size} < {max(total_need, offset + use['data_len'])}")
+                    with self._lock:
+                        if not getattr(self, "_view", None):
+                            raise LkvmError("共享内存读取端已关闭")
+                        if copy_payload or use["fmt_code"] == FMT_BGR:
+                            payload = ctypes.string_at(self._view + offset, use["data_len"])
+                        else:
+                            buf = (ctypes.c_ubyte * use["data_len"]).from_address(self._view + offset)
+                            payload = np.frombuffer(buf, dtype=np.uint8)
+                        bgr = to_bgr(payload, use["width"], use["height"], use["fmt_code"])
+                        if not isinstance(payload, bytes) and use["fmt_code"] == FMT_BGR:
+                            bgr = bgr.copy()
+                        raw3 = ctypes.string_at(self._view, HEADER_SIZE)
+                    # 后置 seq 校验：若拷贝期间写端已切换/覆写该槽，丢弃疑似撕裂帧重试
+                    if raw3[:52] != use_raw[:52]:
+                        if time.monotonic() >= deadline:
+                            return None
+                        continue
                     self.info = use
                     return use["seq"], use["ts_ns"], use["fmt_code"], bgr
             if stall_seq != h1["seq"]:

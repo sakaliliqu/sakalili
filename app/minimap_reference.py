@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 
 import cv2
 import numpy as np
@@ -156,7 +157,7 @@ class MinimapReference:
         return float(self.origin[1])
 
     # ------------------------------------------------------------------ #
-    def locate(self, crop_rgb, pred_x=None, pred_y=None, search=16):
+    def locate(self, crop_rgb, pred_x=None, pred_y=None, search=16, prepared=None):
         """当前窗口在参考图里的位置，返回 dict；不可用/得分过低返回 None。
 
         返回 {"score", "x", "y", "margin"}：
@@ -186,7 +187,16 @@ class MinimapReference:
             sub_rgb = crop_rgb[dy_crop:dy_crop + th, dx_crop:dx_crop + tw]
             h, w = th, tw
         try:
-            gray, mask = _terrain_pair(sub_rgb)
+            if (isinstance(prepared, (tuple, list)) and len(prepared) >= 2
+                    and prepared[0] is not None and prepared[1] is not None):
+                pg, pm = prepared[0], prepared[1]
+                if dx_crop or dy_crop:
+                    gray = pg[dy_crop:dy_crop + h, dx_crop:dx_crop + w]
+                    mask = pm[dy_crop:dy_crop + h, dx_crop:dx_crop + w]
+                else:
+                    gray, mask = pg, pm
+            else:
+                gray, mask = _terrain_pair(sub_rgb)
         except Exception:
             return None
         if gray is None or mask is None:
@@ -234,23 +244,28 @@ class MinimapReference:
 
 
 # ---------------------------------------------------------------------- #
-_CACHE = {"key": None, "obj": None}
+_CACHE = {"key": None, "obj": None, "checked_at": 0.0}
+_MTIME_CHECK_INTERVAL_S = 2.0
 
 
 def get_reference(map_id: str):
-    """按 map_id 取（并缓存）参考图；换图或参考图重建后自动重新加载。"""
+    """按 map_id 取（并缓存）参考图；换图或参考图重建后自动重新加载（mtime 2s 限频）。"""
     key = str(map_id or "")
     if not key:
         _CACHE["key"] = None
         _CACHE["obj"] = None
+        _CACHE["checked_at"] = 0.0
         return None
+    now = time.monotonic()
     if _CACHE["key"] != key:
         _CACHE["key"] = key
         _CACHE["obj"] = MinimapReference(key)
+        _CACHE["checked_at"] = now
     obj = _CACHE["obj"]
-    # 参考图被离线重建（同 map_id，文件 mtime 变化）时自动重载，
-    # 不用重启程序就能吃到新拼出来的参考图
-    if obj is not None:
+    # 参考图被离线重建（同 map_id，文件 mtime 变化）时自动重载；
+    # 2s 限频避免 60fps 下每帧都对磁盘做 stat。
+    if obj is not None and (now - float(_CACHE.get("checked_at") or 0.0)) >= _MTIME_CHECK_INTERVAL_S:
+        _CACHE["checked_at"] = now
         try:
             png = os.path.join(obj._dir, f"minimap_ref_{key}.png")
             m = float(os.path.getmtime(png)) if os.path.isfile(png) else 0.0

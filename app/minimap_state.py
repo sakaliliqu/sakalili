@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 
 from .paths import app_dir
@@ -21,7 +22,8 @@ STATE_NAME = "minimap_state.json"
 # 共享内存主通道 + 降频写盘兜底：高频帧直写 SHM（<0.1ms），JSON 仅 1s 冷备
 # --------------------------------------------------------------------------- #
 _DIRTY_INTERVAL_S = 0.015       # SHM 不可用时的纯文件写盘最小间隔（秒）
-_JSON_BACKUP_INTERVAL_S = 1.0   # SHM 正常时的 JSON 冷备落盘间隔（供外部调试工具读）
+_JSON_BACKUP_INTERVAL_S = 1.0   # 显式开启 YSD_JSON_BACKUP=1 时的 JSON 冷备间隔（秒）
+_JSON_BACKUP_ENABLED = os.environ.get("YSD_JSON_BACKUP", "").strip().lower() in ("1", "true", "yes", "on")
 _last_flush_at: dict[str, float] = {}   # key=完整路径, value=上次真正写盘的 monotonic
 _pending: dict[str, dict] = {}           # key=完整路径, value=最近一次待写 payload
 
@@ -34,7 +36,7 @@ def state_path() -> str:
 # 脚本按当前状态（爬绳/切层/站桩/jc）把需要的帧率写进 runtime_demand.json，
 # 宿主每帧读取后动态调整小地图 CV 的调用间隔。
 DEMAND_NAME = "runtime_demand.json"
-_DEMAND_CACHE: dict = {"at": 0.0, "hz": 25.0, "raw": None}
+_DEMAND_CACHE: dict = {"at": 0.0, "hz": 25.0, "raw": None, "shm_seq": None}
 
 
 def demand_path() -> str:
@@ -46,19 +48,35 @@ def _reject_json_constant(const: str):
 
 
 def _read_demand_raw(default_hz: float = 25.0) -> dict:
-    """读需求文件原始 dict（0.2s 缓存）；缺失/损坏返回空 dict。"""
+    """读需求状态原始 dict（优先 SHM，0.2s 缓存，SHM 不可用时回退 JSON）；缺失/损坏返回空 dict。"""
     now = time.monotonic()
     cached = _DEMAND_CACHE.get("raw")
     if cached is not None and now - float(_DEMAND_CACHE.get("at") or 0.0) < 0.2:
         return cached
     raw: dict = {}
+    dpath = demand_path()
+    shm_hit = False
     try:
-        with open(demand_path(), "r", encoding="utf-8") as fh:
-            got = json.load(fh, parse_constant=_reject_json_constant)
-        if isinstance(got, dict):
-            raw = got
-    except (OSError, ValueError, TypeError):
-        raw = {}
+        got_shm = _shm_ipc.read_channel(dpath, last_seq=_DEMAND_CACHE.get("shm_seq"))
+        if got_shm is not None:
+            seq, got_data = got_shm
+            if got_data is _shm_ipc.UNCHANGED and isinstance(cached, dict):
+                _DEMAND_CACHE["at"] = now
+                return cached
+            if isinstance(got_data, dict):
+                _DEMAND_CACHE["shm_seq"] = seq
+                raw = got_data
+                shm_hit = True
+    except Exception:
+        shm_hit = False
+    if not shm_hit:
+        try:
+            with open(dpath, "r", encoding="utf-8") as fh:
+                got = json.load(fh, parse_constant=_reject_json_constant)
+            if isinstance(got, dict):
+                raw = got
+        except (OSError, ValueError, TypeError):
+            raw = {}
     _DEMAND_CACHE["at"] = now
     _DEMAND_CACHE["raw"] = raw
     try:
@@ -163,6 +181,8 @@ def publish(zone, image_size, markers, seq: int, settings: dict | None = None,
     target = path or state_path()
     shm_ok = _shm_ipc.write_channel(target, payload)
     _pending[target] = payload
+    if shm_ok and not _JSON_BACKUP_ENABLED:
+        return payload
 
     now = now_mono
     last = _last_flush_at.get(target, 0.0)
@@ -241,18 +261,20 @@ class MinimapAPI:
         self._path = path
         self._shm_seq: int | None = None
         self._shm_raw: dict | None = None
+        self._lock = threading.Lock()
 
     def snapshot(self) -> MinimapSnapshot | None:
         path = self._path or state_path()
-        got = _shm_ipc.read_channel(path, last_seq=self._shm_seq)
-        if got is not None:
-            seq, data = got
-            if data is _shm_ipc.UNCHANGED and isinstance(self._shm_raw, dict):
-                return MinimapSnapshot(self._shm_raw)
-            if isinstance(data, dict):
-                self._shm_seq = seq
-                self._shm_raw = data
-                return MinimapSnapshot(data)
+        with self._lock:
+            got = _shm_ipc.read_channel(path, last_seq=self._shm_seq)
+            if got is not None:
+                seq, data = got
+                if data is _shm_ipc.UNCHANGED and isinstance(self._shm_raw, dict):
+                    return MinimapSnapshot(self._shm_raw)
+                if isinstance(data, dict):
+                    self._shm_seq = seq
+                    self._shm_raw = data
+                    return MinimapSnapshot(data)
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 raw = json.load(fh, parse_constant=_reject_json_constant)

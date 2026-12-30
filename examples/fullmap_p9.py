@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from typing import Callable, Optional
@@ -53,14 +54,11 @@ class P9Coordinator:
     # 切图与检测代次同步
     # ------------------------------------------------------------------ #
     def sync_generation(self, map_id: str = "", locator_gen: Optional[int] = None) -> int:
-        """同步地图 id 与宿主 locator generation，换图时自动推进代次并重置拾取目标。"""
+        """同步地图 id 与宿主 locator generation；宿主提供代次时以宿主为唯一权威源，避免本地多自增导致拒收新帧。"""
         mid = str(map_id or "").strip()
-        if mid and self._last_map_id and mid != self._last_map_id:
-            self.gen.bump(f"换图 {self._last_map_id}->{mid}")
+        map_changed = bool(mid and self._last_map_id and mid != self._last_map_id)
+        if map_changed:
             self._active_loot_id = None
-            self._log(f"[P9·代次] 切图 {self._last_map_id} → {mid}，generation={self.gen.value}")
-        if mid:
-            self._last_map_id = mid
         if locator_gen is not None:
             try:
                 g = int(locator_gen)
@@ -68,6 +66,12 @@ class P9Coordinator:
                     self.gen.value = g
             except (TypeError, ValueError):
                 pass
+        elif map_changed:
+            self.gen.bump(f"换图 {self._last_map_id}->{mid}")
+        if map_changed:
+            self._log(f"[P9·代次] 切图 {self._last_map_id} → {mid}，generation={self.gen.value}")
+        if mid:
+            self._last_map_id = mid
         return self.gen.value
 
     def is_stale_generation(self, batch_gen: Optional[int]) -> bool:
@@ -86,22 +90,36 @@ class P9Coordinator:
             return []
         drops: list[dict] = []
         for idx, det in enumerate(detections or ()):
+            _zone = getattr(det, "zone", None)
+            if _zone is None and isinstance(det, dict):
+                _zone = det.get("zone")
+            if _zone is not None and str(_zone).strip().lower() == "outer_zoom":
+                continue
             name = str(getattr(det, "name", None)
                        or (det.get("name") if isinstance(det, dict) else "")).strip().lower()
             if not name or not any(name.startswith(p) for p in prefs):
                 continue
-            cx = getattr(det, "cx", None)
-            if cx is None and isinstance(det, dict):
-                cx = det.get("cx")
+            sc = getattr(det, "screen_center", None)
+            if sc is None and isinstance(det, dict):
+                sc = det.get("screen_center")
+            sv = getattr(det, "screen_valid", None)
+            if sv is None and isinstance(det, dict):
+                sv = det.get("screen_valid")
+            if sc is not None and sv is not False and len(sc) >= 2:
+                cx, cy = sc[0], sc[1]
+            else:
+                cx = getattr(det, "cx", None)
+                if cx is None and isinstance(det, dict):
+                    cx = det.get("cx")
+                cy = getattr(det, "cy", None)
+                if cy is None and isinstance(det, dict):
+                    cy = det.get("cy")
             if cx is None:
                 continue
             try:
                 x = float(cx)
             except (TypeError, ValueError):
                 continue
-            cy = getattr(det, "cy", None)
-            if cy is None and isinstance(det, dict):
-                cy = det.get("cy")
             try:
                 y = float(cy) if cy is not None else None
             except (TypeError, ValueError):
@@ -197,18 +215,20 @@ def filter_action_types(graph, allow_jump_grab: bool,
     new_edges = [e for e in getattr(graph, "edges", ())
                  if str(getattr(e, "action", "")) not in disallowed]
     return PlatformGraph(
-        dict(graph.nodes), new_edges,
+        str(getattr(graph, "map_id", "") or ""),
+        dict(graph.nodes),
         list(getattr(graph, "ladders", ())),
-        list(getattr(graph, "portals", ())),
-        map_id=getattr(graph, "map_id", ""),
-        foothold_count=getattr(graph, "foothold_count", 0),
-        metadata=dict(getattr(graph, "metadata", {}) or {}),
+        new_edges,
+        portals=list(getattr(graph, "portals", ())),
+        has_life_data=bool(getattr(graph, "has_life_data", False)),
+        mob_rate=float(getattr(graph, "mob_rate", 1.0) or 1.0),
     )
 
 
 def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str,
-                        log_fn: Optional[Callable[[str], None]] = None) -> None:
-    """把当前规划路径（平台 id 序列 + 目标平台）写入共享内存与 JSON，供画布面板实时叠加。"""
+                        log_fn: Optional[Callable[[str], None]] = None,
+                        live_mobs: Optional[list] = None) -> None:
+    """把当前规划路径与实时 YOLO 世界怪点写入共享内存与 JSON，供画布面板实时叠加。"""
     now = time.monotonic()
     path_edges = list(getattr(fsm, "path", None) or ())
     if not path_edges:
@@ -241,7 +261,20 @@ def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str,
     if target_pid is None and len(pids) >= 2:
         target_pid = pids[-1]
     action = str(getattr(path_edges[0], "action", "")) if path_edges else ""
-    sig = (tuple(pids), target_pid, action)
+    mobs_clean: list = []
+    mobs_sig_items: list = []
+    for item in (live_mobs or ())[:40]:
+        try:
+            wx = round(float(item[0]), 1)
+            wy = round(float(item[1]), 1)
+            mpid = int(item[2]) if len(item) >= 3 and item[2] is not None else None
+            if not (math.isfinite(wx) and math.isfinite(wy)):
+                continue
+            mobs_clean.append([wx, wy, mpid])
+            mobs_sig_items.append((int(round(wx / 16.0)), int(round(wy / 16.0)), mpid))
+        except (TypeError, ValueError, IndexError):
+            continue
+    sig = (tuple(pids), target_pid, action, tuple(mobs_sig_items))
     if (sig == state.get("_patrol_path_sig")
             and now - float(state.get("_patrol_path_at") or 0.0) < 1.5):
         return
@@ -260,14 +293,18 @@ def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str,
         "path": pids,
         "target_pid": target_pid,
         "action": action,
+        "live_mobs": mobs_clean,
         "ts": time.time(),
     }
     out_path = os.path.join(out_dir, "patrol_path.json")
+    shm_ok = False
     try:
         from app import shm_ipc as _shm_ipc
-        _shm_ipc.write_channel(out_path, payload, size=16384)
+        shm_ok = bool(_shm_ipc.write_channel(out_path, payload, size=16384))
     except Exception:
-        pass
+        shm_ok = False
+    if shm_ok and os.environ.get("YSD_JSON_BACKUP", "").strip().lower() not in ("1", "true", "yes", "on"):
+        return
     try:
         tmp = out_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:

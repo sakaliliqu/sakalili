@@ -291,6 +291,7 @@ class YoloDetector:
             torch = _torch
         except Exception:
             torch = None
+        cuda_err: str | None = None
         idx = self._cuda_index(device, torch) if torch is not None else None
         if idx is not None and idx < torch.cuda.device_count():
             if self._fast_kind in ("ort", "ts") and self._fast_cuda == idx:
@@ -308,6 +309,7 @@ class YoloDetector:
                 self._note = (f"[识别] 未启用 YOLO 加速（ONNX Runtime: {ort_err[:120]}；"
                               f"TorchScript: {ts_err[:120]}），使用 ultralytics 原推理")
                 return
+            cuda_err = ort_err
             self._note = f"[识别] ONNX CUDA 不可用（{ort_err[:120]}），尝试 DirectML/原推理"
         # P3-H1: 无 CUDA 时尝试 ONNX Runtime DirectML（AMD/Intel 显卡或 CPU 版 torch 均可加速）
         if self._fast_kind == "ort_dml":
@@ -316,7 +318,8 @@ class YoloDetector:
         dml_err = self._init_ort_dml_path(path)
         if dml_err is None:
             return
-        self._note = (f"[识别] YOLO 使用 ultralytics 原推理（CUDA 不可用；"
+        cuda_reason = f"CUDA: {cuda_err[:120]}" if cuda_err else "CUDA 不可用"
+        self._note = (f"[识别] YOLO 使用 ultralytics 原推理（{cuda_reason}；"
                       f"DirectML: {dml_err[:100]}）")
 
     def _init_ts_path(self, path: str, idx: int, torch) -> str | None:
@@ -430,17 +433,36 @@ class YoloDetector:
 
     @staticmethod
     def _validate_ort_static_io(sess):
-        """校验 ONNX 模型输入/输出为静态 (1,3,640,640) 形状，含动态轴时抛出以回退 ultralytics。"""
+        """校验 ONNX 模型输入兼容 (1,3,640,640) 并确定具体输出形状。
+
+        支持静态形状与常见动态导出（如 ['batch', 3, 'height', 'width']）：
+        输入校验兼容后，若输出含动态轴则用 640×640 零张量试跑一次探测真实输出形状。
+        """
+        import numpy as np
+
         inp = sess.get_inputs()[0]
         out_meta = sess.get_outputs()[0]
         expected_in = (1, 3, _FAST_IMGSZ, _FAST_IMGSZ)
-        if tuple(inp.shape) != expected_in:
+        in_shape = tuple(inp.shape)
+        if len(in_shape) != 4:
             raise RuntimeError(
-                f"ONNX 输入形状 {tuple(inp.shape)} 非静态 {expected_in}，跳过快路径")
-        if not all(isinstance(d, int) and d > 0 for d in out_meta.shape):
-            raise RuntimeError(
-                f"ONNX 输出含动态维度 {tuple(out_meta.shape)}，跳过快路径")
-        return inp, out_meta
+                f"ONNX 输入维度 {in_shape} 非 4D，跳过快路径")
+        for dim, exp in zip(in_shape, expected_in):
+            if isinstance(dim, int) and dim > 0 and dim != exp:
+                raise RuntimeError(
+                    f"ONNX 输入形状 {in_shape} 与 {expected_in} 不兼容，跳过快路径")
+        out_shape = tuple(out_meta.shape)
+        if all(isinstance(d, int) and d > 0 for d in out_shape):
+            resolved_out = tuple(int(d) for d in out_shape)
+        else:
+            np_dtype = np.float16 if "float16" in str(inp.type) else np.float32
+            dummy = np.zeros(expected_in, dtype=np_dtype)
+            probed = sess.run([out_meta.name], {inp.name: dummy})[0]
+            resolved_out = tuple(int(d) for d in probed.shape)
+            if not resolved_out or any(d <= 0 for d in resolved_out):
+                raise RuntimeError(
+                    f"ONNX 动态输出探测形状无效 {resolved_out}，跳过快路径")
+        return inp, out_meta, resolved_out
 
     def _init_ort_dml_path(self, path: str) -> str | None:
         """ONNX Runtime DirectML 路径（AMD/Intel 显卡及无 CUDA PyTorch 回退）；成功返回 None。"""
@@ -463,7 +485,7 @@ class YoloDetector:
             providers = sess.get_providers()
             if "DmlExecutionProvider" not in providers:
                 raise RuntimeError(f"DmlExecutionProvider 未生效（实际 {providers}）")
-            inp, _ = self._validate_ort_static_io(sess)
+            inp, _, _ = self._validate_ort_static_io(sess)
             if not self.names:
                 parsed_names = self._parse_ort_names(sess)
                 if parsed_names:
@@ -501,7 +523,7 @@ class YoloDetector:
             providers = sess.get_providers()
             if "CUDAExecutionProvider" not in providers:
                 raise RuntimeError(f"CUDAExecutionProvider 未生效（实际 {providers}）")
-            inp, out_meta = self._validate_ort_static_io(sess)
+            inp, out_meta, out_shape = self._validate_ort_static_io(sess)
             if not self.names:
                 parsed_names = self._parse_ort_names(sess)
                 if parsed_names:
@@ -514,7 +536,7 @@ class YoloDetector:
                                     dtype=torch.uint8, device=dev)
             x = torch.zeros((1, 3, _FAST_IMGSZ, _FAST_IMGSZ),
                             dtype=torch_dtype, device=dev)
-            out_t = torch.zeros([int(d) for d in out_meta.shape],
+            out_t = torch.zeros(list(out_shape),
                                 dtype=torch_dtype, device=dev)
             io = sess.io_binding()
             io.bind_input(name=inp.name, device_type="cuda", device_id=int(idx),
@@ -708,7 +730,9 @@ class YoloDetector:
         st["static_u8"].copy_(torch.from_numpy(canvas).unsqueeze(0))
         st["x"].copy_(st["static_u8"].permute(0, 3, 1, 2))
         st["x"].div_(255.0)
+        torch.cuda.current_stream().synchronize()
         st["sess"].run_with_iobinding(st["io"])
+        st["io"].synchronize_outputs()
         detections = self._postprocess(st["out"], conf, iou, classes,
                                        h, w, r, left, top)
         ms = (time.perf_counter() - t0) * 1000.0
@@ -728,8 +752,11 @@ class YoloDetector:
             canvas.transpose(2, 0, 1)[None].astype(st["np_dtype"]) / 255.0
         )
         out_np = st["sess"].run(None, {st["inp_name"]: x_np})[0]
+        out_t = torch.from_numpy(out_np)
+        if out_t.dtype == torch.float16:
+            out_t = out_t.float()
         detections = self._postprocess(
-            torch.from_numpy(out_np), conf, iou, classes, h, w, r, left, top)
+            out_t, conf, iou, classes, h, w, r, left, top)
         ms = (time.perf_counter() - t0) * 1000.0
         return detections, {"infer_ms": ms, "total_ms": ms}
 

@@ -59,12 +59,6 @@ DEFAULT_KEY_CONFIG = {
     "mp_potion_pct": 0,
     "input_backend": "serial",         # serial=物理串口；foreground=前台；background=窗口后台；moonlight=SDL 后台
     "allow_local_fallback": False,     # B1: serial 后端下默认禁止串口故障回退本机 SendInput
-    "reconnect_enabled": False,
-    "reconnect_login_mode": "auto",    # auto / official / classic
-    "reconnect_account": "",
-    "reconnect_password_dpapi": "",   # 只保存 dpapi1:Base64，禁止明文
-    "reconnect_template_dir": "",
-    "reconnect_match_threshold": 0.78,
     "serial_port": "",                 # 物理输出串口，如 COM4；留空自动选 USB 串口
     # 手动键鼠转发：目标窗口（通常是 Moonlight）。hwnd=0 表示未选择，
     # 启用转发时优先用该句柄，其次复用窗口抓取的句柄，最后自动找 Moonlight。
@@ -83,7 +77,7 @@ DEFAULT_KEY_CONFIG = {
     # 指令结束（end/断开/超时）后延迟随机时长按一次 ESC（拟人化按住）。
     "bridge_esc_enabled": True,
     "bridge_esc_delay_s": [3.5, 6.5],   # 结束→按 ESC 的等待时长（秒，随机）
-    "bridge_esc_hold_ms": [30, 80],     # ESC 按住时长（毫秒，随机）
+    "bridge_esc_hold_ms": [55, 110],    # ESC 按住时长（毫秒，右偏对数正态）
     # ESC 后点击（完全复刻脚本侧 UM 收尾）：识别区内随机走一段再点左键
     "bridge_esc_click_enabled": True,
     "bridge_esc_click_move_px": [30, 120],   # 随机移动距离（屏幕像素）
@@ -108,15 +102,6 @@ DEFAULT_KEY_CONFIG = {
     "platform_center": {"x": None, "y": None,
                         "zone_w": 0, "zone_h": 0,
                         "nx": None, "ny": None},
-    # 休息点：开启后按 挂机时长/休息时长 循环；坐标允许在平台容错圈外
-    "rest_enabled": False,
-    "rest_point": {"x": None, "y": None,
-                   "zone_w": 0, "zone_h": 0,
-                   "nx": None, "ny": None},
-    "rest_grind_s": 300,               # 本次挂机基准时长（秒，脚本按 ±15% 随机）
-    "rest_rest_s": 60,                 # 本次休息基准时长（秒，脚本按 ±15% 随机）
-    "rest_radius_px": 6.0,             # 休息点范围半径（小地图像素），可界面调整
-    "rest_jump_start_px": 40.0,        # 水平距离小于它才进入持续跳跃靠近
     "preview_hold_ms": 250,            # 预览层 realme 短时保持（仅显示，不改识别/脚本）
     "realme_class": "realme",
     # realme 高分辨率放大区：围绕上一帧主角色位置裁剪小块（框尺寸 × zoom_scale）
@@ -136,11 +121,28 @@ DEFAULT_KEY_CONFIG = {
     "fullmap_dwell_danger_radius_px": 18.0,        # 梯绳/传送门/下跳触发点排除半径（px）
     "fullmap_dwell_repeat_shift_px": 20.0,         # 同平台重复访问最小错位（px）
     "fullmap_dwell_stay_prob": 0.30,               # 原地驻留概率（0~1；落点安全且去重不冲突时）
+    "fullmap_roam_prob": 0.30,                     # 到目标台后无怪时顺路多走半段的概率（0~1，中途过路台不触发）
     "fullmap_interrupt_observe_s": [0.0, 0.0],     # 攻击中断/战斗结束后的观察停顿（s）；2026-12-20 用户要求去掉 → (0,0) 不等
+    "ui_verbose_log": False,                       # 详细日志开关：False=仅保留关键信息（隐藏全图画布/参考/预览等刷屏日志）
     "vital_mode": "color",                         # 血蓝条识别模式：color=像素色条极速(<0.2ms)；ocr=EasyOCR
     "fullmap_enable_jump_grab": True,              # 全图巡路动作开关：允许跳抓绳/梯
     "fullmap_enable_rope_jump": True,              # 全图巡路动作开关：允许绳上左右跳
     "fullmap_enable_long_drop": True,              # 全图巡路动作开关：允许长落/大跳落
+    "fullmap_scroll_capture": False,              # 画布视图：采集卷轴拼接素材（落盘截图）
+    "fullmap_data_dir": r"E:\w11\XUEXI\mxdjson\data",  # 地图数据目录（兼容 data 或 data/maps）
+    "fullmap_combat_enabled": True,               # 全图巡路边走边打开关
+    "realme_still_stop_s": 120.0,                 # 静止看门狗停机时长（秒，0=关闭）
+    "attack_mouse_enabled": True,                 # 攻击间隙随机鼠标微抖/游走开关
+    "normal_enable": True,                        # False=仅测谎监督模式（不打怪/不移动）
+    "jc_alert_enabled": True,                     # 测谎企业微信提醒开关
+    "jc_result_esc_enabled": True,                # 测谎结束自动按 ESC 开关
+    # ---- 告警与测谎录像（界面可配，脚本启动读取）----
+    "attack_stall_warn_s": 60.0,                  # 长时间未攻击看门狗提醒阈值（秒）
+    "away_alert_enabled": True,                   # 离区提醒总开关
+    "away_alert_after_s": 300.0,                  # 离开挂机区域超过该时长提醒（秒）
+    "jz_alert_enabled": True,                     # 卷轴出现企业微信提醒开关
+    "jc_rec_enabled": True,                       # 测谎小游戏自动录像开关
+    "jc_rec_dir": r"E:\w11\自动\测谎截图",      # 测谎录像保存目录
     "realme_id": "Sakalili",
     "realme_hat_enabled": True,
     "realme_hat_hsv": [],
@@ -162,35 +164,37 @@ DEFAULT_KEY_CONFIG = {
     # 关闭即退回均匀分布与固定节拍。位置抖动/概率/相位不受影响。
     "human_lognorm_enabled": True,
     "realme_facing_ttl_s": 1.5,             # realme 后缀朝向有效期（秒）
-    # ---- 键盘节奏层（脚本读取；默认全部关闭，开启后仍单链路单次采样只做调制）----
-    "human_rhythm_enabled": False,          # 1/f 节奏慢漂移
+    # ---- 键盘节奏层（默认开启低风险高性价比项，burst 保持关闭防降效）----
+    "human_rhythm_enabled": True,           # 1/f 节奏慢漂移
     "human_rhythm_tau_s": 30.0,             # 漂移时间常数（秒）
-    "human_rhythm_range": [0.80, 1.25],     # 节奏因子波动范围
-    "human_burst_enabled": False,           # 爆发-停顿结构
+    "human_rhythm_range": [0.82, 1.22],     # 节奏因子波动范围
+    "human_burst_enabled": False,           # 爆发-停顿结构（默认关，避免拖慢效率）
     "human_burst_n": [3, 8],                # 爆发期操作次数
     "human_burst_pause_s": [0.5, 3.0],      # 长停顿时长（秒）
     "human_burst_prob": 0.65,               # 触发长停顿概率
-    "human_exgauss_enabled": False,         # 反应时 ex-Gaussian
-    "human_hick_enabled": False,            # Hick 律换目标犹豫
+    "human_exgauss_enabled": True,          # 反应时 ex-Gaussian
+    "human_hick_enabled": True,             # Hick 律换目标犹豫
     "human_hick_a_s": 0.12,
     "human_hick_b_s": 0.06,
-    "human_release_jitter_ms": 0,           # 松键时点抖动（0=关闭）
-    "human_combo_gap_ms": 0,                # 组合键内时差（0=关闭）
-    # ---- 鼠标增强拟人化（能力层 move_to_screen；默认全部关闭）----
-    "um_min_jerk": False,                   # min-jerk 钟形速度剖面
-    "um_ballistic": False,                  # 两阶段瞄准（弹道+修正）
-    "um_bezier": False,                     # 贝塞尔路径
+    "human_release_jitter_ms": [10, 30],    # 松键时点抖动（0=关闭，或 [lo, hi]）
+    "human_combo_gap_ms": 0,                # 组合键内时差（0=关闭，或 [lo, hi]）
+    # ---- 鼠标增强拟人化（能力层 move_to_screen；与默认曲线对齐）----
+    "um_min_jerk": True,                    # min-jerk 钟形速度剖面
+    "um_ballistic": False,                  # 两阶段瞄准（弹道+修正，按需开启）
+    "um_bezier": True,                      # 贝塞尔路径
     "um_curvature_slow": False,             # 曲率-速度耦合
-    "um_ou_noise": False,                   # OU 低频微颤
+    "um_ou_noise": True,                    # OU 低频微颤
     "um_ou_tau_s": 0.08,
     "um_ou_gain": 0.05,
-    "um_fitts": False,                      # Fitts 律时长模型
+    "um_fitts": True,                       # Fitts 律时长模型
     "um_fitts_a": 0.10,
     "um_fitts_b": 0.06,
     # 攻击范围：角色朝向前方的像素距离 + 上下各方向；矩形随朝向旋转
     "attack_range": {"up": 150, "down": 150, "forward": 250},
-    # 群攻横向范围（仅当 group_attack_enabled=True 时生效）：左右各方向的像素
+    # 群攻范围（仅当 group_attack_enabled=True 时生效）：按群攻方向向前或向左右延伸的像素
     "group_attack_range": 250,
+    # 群攻方向模式：forward=只向前方（跟随 realme 朝向）；both=两边都攻击（左右对称）
+    "group_attack_direction": "both",
     "timed_keys": [
         {"enabled": True, "key": "1", "hold": 0.5, "interval": 420.0},
         {"enabled": False, "key": "2", "hold": 0.02, "interval": 60.0},
@@ -252,6 +256,7 @@ FULLMAP_DWELL_CFG_FIELDS = (
     "fullmap_dwell_danger_radius_px",
     "fullmap_dwell_repeat_shift_px",
     "fullmap_dwell_stay_prob",
+    "fullmap_roam_prob",
     "fullmap_interrupt_observe_s",
 )
 
@@ -278,12 +283,6 @@ def _coerce(data) -> dict:
         "hp_potion_pct": int(DEFAULT_KEY_CONFIG["hp_potion_pct"]),
         "mp_potion_pct": int(DEFAULT_KEY_CONFIG["mp_potion_pct"]),
         "input_backend": str(DEFAULT_KEY_CONFIG["input_backend"]),
-        "reconnect_enabled": bool(DEFAULT_KEY_CONFIG["reconnect_enabled"]),
-        "reconnect_login_mode": str(DEFAULT_KEY_CONFIG["reconnect_login_mode"]),
-        "reconnect_account": str(DEFAULT_KEY_CONFIG["reconnect_account"]),
-        "reconnect_password_dpapi": str(DEFAULT_KEY_CONFIG["reconnect_password_dpapi"]),
-        "reconnect_template_dir": str(DEFAULT_KEY_CONFIG["reconnect_template_dir"]),
-        "reconnect_match_threshold": float(DEFAULT_KEY_CONFIG["reconnect_match_threshold"]),
         "serial_port": str(DEFAULT_KEY_CONFIG["serial_port"]),
         "manual_forward_window_hwnd": int(
             DEFAULT_KEY_CONFIG["manual_forward_window_hwnd"]),
@@ -316,12 +315,6 @@ def _coerce(data) -> dict:
         "patrol_teleport_order": str(
             DEFAULT_KEY_CONFIG["patrol_teleport_order"]),
         "platform_center": dict(DEFAULT_KEY_CONFIG["platform_center"]),
-        "rest_enabled": bool(DEFAULT_KEY_CONFIG["rest_enabled"]),
-        "rest_point": dict(DEFAULT_KEY_CONFIG["rest_point"]),
-        "rest_grind_s": int(DEFAULT_KEY_CONFIG["rest_grind_s"]),
-        "rest_rest_s": int(DEFAULT_KEY_CONFIG["rest_rest_s"]),
-        "rest_radius_px": float(DEFAULT_KEY_CONFIG["rest_radius_px"]),
-        "rest_jump_start_px": float(DEFAULT_KEY_CONFIG["rest_jump_start_px"]),
         "preview_hold_ms": int(DEFAULT_KEY_CONFIG["preview_hold_ms"]),
         "realme_class": str(DEFAULT_KEY_CONFIG["realme_class"]),
         "realme_facing_l": str(DEFAULT_KEY_CONFIG["realme_facing_l"]),
@@ -335,10 +328,19 @@ def _coerce(data) -> dict:
         "jz_prefix": str(DEFAULT_KEY_CONFIG["jz_prefix"]),
         "attack_range": dict(DEFAULT_KEY_CONFIG["attack_range"]),
         "group_attack_range": int(DEFAULT_KEY_CONFIG["group_attack_range"]),
+        "group_attack_direction": str(DEFAULT_KEY_CONFIG["group_attack_direction"]),
         "timed_keys": [dict(s) for s in DEFAULT_KEY_CONFIG["timed_keys"]],
         # 全图巡路：主界面搜索框选定的地图 id（非 DEFAULT 字段，给空默认）
         "fullmap_map_id": "",
         "fullmap_map_json": "",
+        "fullmap_data_dir": str(DEFAULT_KEY_CONFIG["fullmap_data_dir"]),
+        "fullmap_combat_enabled": bool(DEFAULT_KEY_CONFIG["fullmap_combat_enabled"]),
+        "realme_zoom_enabled": bool(DEFAULT_KEY_CONFIG["realme_zoom_enabled"]),
+        "realme_still_stop_s": float(DEFAULT_KEY_CONFIG["realme_still_stop_s"]),
+        "attack_mouse_enabled": bool(DEFAULT_KEY_CONFIG["attack_mouse_enabled"]),
+        "normal_enable": bool(DEFAULT_KEY_CONFIG["normal_enable"]),
+        "jc_alert_enabled": bool(DEFAULT_KEY_CONFIG["jc_alert_enabled"]),
+        "jc_result_esc_enabled": bool(DEFAULT_KEY_CONFIG["jc_result_esc_enabled"]),
         # 全图巡路：巡路平台/绳梯多选，按地图保存 {map_id: [id...]}；空 = 全图巡路
         "fullmap_platform_whitelist": {},
         "fullmap_ladder_whitelist": {},
@@ -350,7 +352,16 @@ def _coerce(data) -> dict:
         "fullmap_dwell_danger_radius_px": float(DEFAULT_KEY_CONFIG["fullmap_dwell_danger_radius_px"]),
         "fullmap_dwell_repeat_shift_px": float(DEFAULT_KEY_CONFIG["fullmap_dwell_repeat_shift_px"]),
         "fullmap_dwell_stay_prob": float(DEFAULT_KEY_CONFIG["fullmap_dwell_stay_prob"]),
+        "fullmap_roam_prob": float(DEFAULT_KEY_CONFIG["fullmap_roam_prob"]),
         "fullmap_interrupt_observe_s": list(DEFAULT_KEY_CONFIG["fullmap_interrupt_observe_s"]),
+        "ui_verbose_log": bool(DEFAULT_KEY_CONFIG["ui_verbose_log"]),
+        "fullmap_scroll_capture": bool(DEFAULT_KEY_CONFIG["fullmap_scroll_capture"]),
+        "attack_stall_warn_s": float(DEFAULT_KEY_CONFIG["attack_stall_warn_s"]),
+        "away_alert_enabled": bool(DEFAULT_KEY_CONFIG["away_alert_enabled"]),
+        "away_alert_after_s": float(DEFAULT_KEY_CONFIG["away_alert_after_s"]),
+        "jz_alert_enabled": bool(DEFAULT_KEY_CONFIG["jz_alert_enabled"]),
+        "jc_rec_enabled": bool(DEFAULT_KEY_CONFIG["jc_rec_enabled"]),
+        "jc_rec_dir": str(DEFAULT_KEY_CONFIG["jc_rec_dir"]),
         "combat_fence": None,
     }
     for _name in HUMAN_CFG_FIELDS:
@@ -365,7 +376,19 @@ def _coerce(data) -> dict:
             continue
         _def = DEFAULT_KEY_CONFIG[_name]
         _v = data[_name]
-        if isinstance(_def, list):
+        if _name in ("human_release_jitter_ms", "human_combo_gap_ms"):
+            if isinstance(_v, (list, tuple)) and len(_v) >= 2:
+                try:
+                    _a, _b = float(_v[0]), float(_v[1])
+                    if math.isfinite(_a) and math.isfinite(_b):
+                        _a, _b = max(0.0, min(500.0, _a)), max(0.0, min(500.0, _b))
+                        out[_name] = [_a, _b] if _a <= _b else [_b, _a]
+                except (TypeError, ValueError):
+                    pass
+            elif isinstance(_v, (int, float)) and not isinstance(_v, bool):
+                if math.isfinite(float(_v)):
+                    out[_name] = max(0.0, min(500.0, float(_v)))
+        elif isinstance(_def, list):
             if isinstance(_v, (list, tuple)):
                 _clean_list = []
                 _bad = False
@@ -391,6 +414,9 @@ def _coerce(data) -> dict:
                 pass
     out["fullmap_map_id"] = str(data.get("fullmap_map_id") or "").strip()[:32]
     out["fullmap_map_json"] = str(data.get("fullmap_map_json") or "").strip()[:512]
+    _fdir = str(data.get("fullmap_data_dir") or "").strip()[:512]
+    if _fdir:
+        out["fullmap_data_dir"] = _fdir
     # 巡路平台/绳梯多选：{map_id: [id...]}；非法项丢弃，避免坏配置拖垮巡路
     for _wl_key in ("fullmap_platform_whitelist", "fullmap_ladder_whitelist"):
         _whitelist = data.get(_wl_key)
@@ -458,6 +484,13 @@ def _coerce(data) -> dict:
                                         out["fullmap_dwell_stay_prob"]))))
     except (TypeError, ValueError):
         pass
+    out["fullmap_roam_prob"] = _finite_float(
+        data.get("fullmap_roam_prob", out["fullmap_roam_prob"]),
+        out["fullmap_roam_prob"], 0.0, 1.0)
+    _vlog = data.get("ui_verbose_log", out["ui_verbose_log"])
+    if isinstance(_vlog, str):
+        _vlog = _vlog.strip().lower() in ("1", "true", "yes", "on")
+    out["ui_verbose_log"] = bool(_vlog)
     raw_obs = data.get("fullmap_interrupt_observe_s")
     if isinstance(raw_obs, (list, tuple)) and len(raw_obs) >= 2:
         try:
@@ -512,26 +545,6 @@ def _coerce(data) -> dict:
     backend = str(data.get("input_backend") or "").strip().lower()
     if backend in ("serial", "foreground", "background", "moonlight"):
         out["input_backend"] = backend
-    reconnect_on = data.get("reconnect_enabled", out["reconnect_enabled"])
-    if isinstance(reconnect_on, str):
-        reconnect_on = reconnect_on.strip().lower() in ("1", "true", "yes", "on")
-    out["reconnect_enabled"] = bool(reconnect_on)
-    login_mode = str(data.get("reconnect_login_mode") or "auto").strip().lower()
-    if login_mode in ("auto", "official", "classic"):
-        out["reconnect_login_mode"] = login_mode
-    out["reconnect_account"] = str(data.get("reconnect_account") or "").strip()[:256]
-    # 历史/外部配置若写了明文，拒绝透传；只能由界面重新输入后转成 DPAPI。
-    password_token = str(data.get("reconnect_password_dpapi") or "").strip()
-    out["reconnect_password_dpapi"] = (password_token[:8192]
-                                               if password_token.startswith("dpapi1:") else "")
-    out["reconnect_template_dir"] = str(
-        data.get("reconnect_template_dir") or "").strip()[:1024]
-    try:
-        out["reconnect_match_threshold"] = max(
-            0.30, min(0.99, float(data.get("reconnect_match_threshold",
-                                           out["reconnect_match_threshold"]))))
-    except (TypeError, ValueError):
-        pass
     out["serial_port"] = str(data.get("serial_port") or "").strip()[:32]
     try:
         out["manual_forward_window_hwnd"] = max(
@@ -618,48 +631,10 @@ def _coerce(data) -> dict:
             zw = zh = 0
         out["platform_center"] = {"x": px, "y": py, "nx": nx, "ny": ny,
                                   "zone_w": zw, "zone_h": zh}
-    rest_enabled = data.get("rest_enabled", out["rest_enabled"])
-    if isinstance(rest_enabled, str):
-        rest_enabled = rest_enabled.strip().lower() in ("1", "true", "yes", "on")
-    out["rest_enabled"] = bool(rest_enabled)
-    rest_point = data.get("rest_point")
-    if isinstance(rest_point, dict):
-        def _rnum(key):
-            try:
-                val = rest_point.get(key)
-                return None if val is None else float(val)
-            except (TypeError, ValueError):
-                return None
-        rpx, rpy = _rnum("x"), _rnum("y")
-        rnx, rny = _rnum("nx"), _rnum("ny")
-        try:
-            rzw = max(0, int(rest_point.get("zone_w") or 0))
-            rzh = max(0, int(rest_point.get("zone_h") or 0))
-        except (TypeError, ValueError):
-            rzw = rzh = 0
-        out["rest_point"] = {"x": rpx, "y": rpy, "nx": rnx, "ny": rny,
-                             "zone_w": rzw, "zone_h": rzh}
-    for field in ("rest_grind_s", "rest_rest_s"):
-        try:
-            out[field] = max(1, min(86400, int(data.get(field, out[field]))))
-        except (TypeError, ValueError):
-            pass
-    try:
-        out["rest_radius_px"] = max(
-            0.5, min(50.0, float(data.get("rest_radius_px",
-                                          out["rest_radius_px"]))))
-    except (TypeError, ValueError):
-        pass
     try:
         out["preview_hold_ms"] = max(
             0, min(2000, int(data.get("preview_hold_ms",
                                       out["preview_hold_ms"]))))
-    except (TypeError, ValueError):
-        pass
-    try:
-        out["rest_jump_start_px"] = max(
-            0.0, min(1000.0, float(data.get("rest_jump_start_px",
-                                            out["rest_jump_start_px"]))))
     except (TypeError, ValueError):
         pass
     name = str(data.get("realme_class") or "").strip()
@@ -759,6 +734,9 @@ def _coerce(data) -> dict:
                                       out["group_attack_range"]))))
     except (TypeError, ValueError):
         pass
+    grp_dir = str(data.get("group_attack_direction") or "").strip().lower()
+    if grp_dir in ("forward", "both"):
+        out["group_attack_direction"] = grp_dir
     slots = data.get("timed_keys")
     if isinstance(slots, list):
         merged = []
@@ -902,13 +880,28 @@ def _coerce(data) -> dict:
     _vmode = str(data.get("vital_mode") or out.get("vital_mode", "color")).strip().lower()
     out["vital_mode"] = _vmode if _vmode in ("color", "ocr") else "color"
     for _ef in ("allow_local_fallback",
-                "hud_mask_enabled",
+                "hud_mask_enabled", "realme_zoom_enabled",
                 "fullmap_enable_jump_grab", "fullmap_enable_rope_jump",
-                "fullmap_enable_long_drop"):
+                "fullmap_enable_long_drop", "fullmap_scroll_capture",
+                "fullmap_combat_enabled", "attack_mouse_enabled",
+                "normal_enable", "jc_alert_enabled", "jc_result_esc_enabled",
+                "away_alert_enabled", "jz_alert_enabled", "jc_rec_enabled"):
         _ev = data.get(_ef, DEFAULT_KEY_CONFIG[_ef])
         if isinstance(_ev, str):
             _ev = _ev.strip().lower() in ("1", "true", "yes", "on")
         out[_ef] = bool(_ev)
+    out["attack_stall_warn_s"] = _finite_float(
+        data.get("attack_stall_warn_s", out["attack_stall_warn_s"]),
+        out["attack_stall_warn_s"], 5.0, 3600.0)
+    out["away_alert_after_s"] = _finite_float(
+        data.get("away_alert_after_s", out["away_alert_after_s"]),
+        out["away_alert_after_s"], 5.0, 86400.0)
+    out["realme_still_stop_s"] = _finite_float(
+        data.get("realme_still_stop_s", out["realme_still_stop_s"]),
+        out["realme_still_stop_s"], 0.0, 86400.0)
+    _rec_dir = str(data.get("jc_rec_dir") or "").strip()[:512]
+    if _rec_dir:
+        out["jc_rec_dir"] = _rec_dir
     try:
         out["hud_mask_bottom_px"] = max(
             0, min(240, int(float(data.get(

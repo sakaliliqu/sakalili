@@ -114,6 +114,8 @@ class DisplayWidget(QWidget):
         # 2 个 QFont + 多次 QPen 就已经能省 ~0.2ms/帧。
         self._detect_font: QFont | None = None
         self._badge_font: QFont | None = None
+        self._yahei_bold_9: QFont | None = None
+        self._yahei_9: QFont | None = None
         # ---- 双层挂机：绳子（多根直线，图像像素）----
         self._rope_p1: QPointF | None = None
         self._rope_p2: QPointF | None = None
@@ -192,7 +194,16 @@ class DisplayWidget(QWidget):
         self._apply_zoom_size()     # 1:1/缩放：控件尺寸跟着图像尺寸走（外层滚动区）
         self.update()
 
-    def set_detections(self, detections: list[dict]) -> None:
+    def _font_yahei(self, bold: bool = True) -> QFont:
+        if bold:
+            if self._yahei_bold_9 is None:
+                self._yahei_bold_9 = QFont("Microsoft YaHei", 9, QFont.Bold)
+            return self._yahei_bold_9
+        if self._yahei_9 is None:
+            self._yahei_9 = QFont("Microsoft YaHei", 9)
+        return self._yahei_9
+
+    def set_detections(self, detections: list[dict], *, repaint: bool = True) -> None:
         """detections: [{name, conf, cls_id, xyxy}]，坐标是图像像素。"""
         self._detections = detections or []
         legend: dict[str, tuple[str, QColor, int]] = {}
@@ -202,7 +213,8 @@ class DisplayWidget(QWidget):
             )
             legend[det["name"]] = (entry[0], entry[1], entry[2] + 1)
         self._legend = sorted(legend.values(), key=lambda x: (-x[2], x[0]))
-        self.update()
+        if repaint:
+            self.update()
 
     def clear_detections(self) -> None:
         self._detections = []
@@ -211,23 +223,25 @@ class DisplayWidget(QWidget):
         self._patrol_rects = []
         self.update()
 
-    def set_attack_rects(self, rects) -> None:
+    def set_attack_rects(self, rects, *, repaint: bool = True) -> None:
         """设置 realme 攻击范围（图像像素 (x, y, w, h) 列表），只画虚线框。"""
         out: list[QRectF] = []
         for rect in rects or ():
             x, y, w, h = (float(v) for v in rect)
             out.append(QRectF(x, y, max(1.0, w), max(1.0, h)))
         self._attack_rects = out
-        self.update()
+        if repaint:
+            self.update()
 
-    def set_patrol_rects(self, rects) -> None:
+    def set_patrol_rects(self, rects, *, repaint: bool = True) -> None:
         """设置平台巡逻的寻怪范围（图像像素 (x, y, w, h) 列表），蓝色实线框。"""
         out: list[QRectF] = []
         for rect in rects or ():
             x, y, w, h = (float(v) for v in rect)
             out.append(QRectF(x, y, max(1.0, w), max(1.0, h)))
         self._patrol_rects = out
-        self.update()
+        if repaint:
+            self.update()
 
     def set_badge(self, text: str) -> None:
         self._badge = text or ""
@@ -398,7 +412,7 @@ class DisplayWidget(QWidget):
         painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
         painter.drawRect(wr)
-        painter.setFont(QFont("Microsoft YaHei", 9, QFont.Bold))
+        painter.setFont(self._font_yahei(True))
         label = "战斗围栏（不限制巡路/绳梯）"
         metrics = painter.fontMetrics()
         box = QRectF(wr.left(), max(target.top(), wr.top() - metrics.height() - 8),
@@ -670,7 +684,7 @@ class DisplayWidget(QWidget):
         painter.setBrush(Qt.NoBrush)
         painter.drawRect(wr)
         label = f"识别区域 {int(round(r.width()))}×{int(round(r.height()))}"
-        painter.setFont(QFont("Microsoft YaHei", 9, QFont.Bold))
+        painter.setFont(self._font_yahei(True))
         metrics = painter.fontMetrics()
         tw = metrics.horizontalAdvance(label) + 12
         th = metrics.height() + 6
@@ -1364,7 +1378,7 @@ class DisplayWidget(QWidget):
         pen.setStyle(Qt.DashLine)
         painter.setPen(pen)
         painter.setBrush(Qt.NoBrush)
-        painter.setFont(QFont("Microsoft YaHei", 9, QFont.Bold))
+        painter.setFont(self._font_yahei(True))
         metrics = painter.fontMetrics()
         for rect_img in self._attack_rects:
             wr = QRectF(target.x() + rect_img.x() * scale,
@@ -1390,7 +1404,7 @@ class DisplayWidget(QWidget):
         if iw <= 0:
             return
         scale = target.width() / iw
-        painter.setFont(QFont("Microsoft YaHei", 9, QFont.Bold))
+        painter.setFont(self._font_yahei(True))
         metrics = painter.fontMetrics()
         painter.setBrush(Qt.NoBrush)
         for rect_img in self._patrol_rects:
@@ -1440,7 +1454,7 @@ class DisplayWidget(QWidget):
         painter.drawLine(QPointF(cx, cy - 7), QPointF(cx, cy + 7))
 
         # 尺寸标签：直接带上区域名，两个框一眼区分
-        painter.setFont(QFont("Microsoft YaHei", 9, QFont.Bold))
+        painter.setFont(self._font_yahei(True))
         metrics = painter.fontMetrics()
         label = (f"{self.ZONE_LABELS.get(name, name)} "
                  f"{int(round(rect_img.width()))}×{int(round(rect_img.height()))}")
@@ -1460,7 +1474,7 @@ class DisplayWidget(QWidget):
     def _paint_legend(self, painter: QPainter, target: QRectF) -> None:
         if not self._legend:
             return
-        painter.setFont(QFont("Microsoft YaHei", 9))
+        painter.setFont(self._font_yahei(False))
         metrics = painter.fontMetrics()
         row_h = metrics.height() + 6
         width = max(
@@ -1472,14 +1486,14 @@ class DisplayWidget(QWidget):
         painter.setPen(QPen(QColor(70, 90, 115), 1))
         painter.drawRect(panel)
 
-        painter.setFont(QFont("Microsoft YaHei", 9, QFont.Bold))
+        painter.setFont(self._font_yahei(True))
         painter.setPen(QColor(196, 214, 235))
         painter.drawText(
             QRectF(panel.left() + 8, panel.top() + 5, panel.width() - 16, row_h - 4),
             Qt.AlignVCenter | Qt.AlignLeft,
             "类别图例",
         )
-        painter.setFont(QFont("Microsoft YaHei", 9))
+        painter.setFont(self._font_yahei(False))
         y = panel.top() + 5 + row_h
         for name, color, count in self._legend:
             swatch = QRectF(panel.left() + 9, y + 3, 12, 12)
@@ -1504,7 +1518,7 @@ class DisplayWidget(QWidget):
         if iw <= 0 or target.isEmpty():
             return
         scale = target.width() / iw
-        painter.setFont(QFont("Microsoft YaHei", 9, QFont.Bold))
+        painter.setFont(self._font_yahei(True))
         ropes = list(self._rope_lines)
         if self._rope_p1 is not None and self._rope_p2 is not None:
             ropes.append((self._rope_p1, self._rope_p2))
@@ -1550,7 +1564,7 @@ class DisplayWidget(QWidget):
         if iw <= 0 or target.isEmpty():
             return
         scale = target.width() / iw
-        painter.setFont(QFont("Microsoft YaHei", 9, QFont.Bold))
+        painter.setFont(self._font_yahei(True))
         for idx, p in enumerate(self._tp_points, 1):
             cx = target.x() + p.x() * scale
             cy = target.y() + p.y() * scale
@@ -1570,7 +1584,7 @@ class DisplayWidget(QWidget):
         if iw <= 0 or target.isEmpty():
             return
         scale = target.width() / iw
-        painter.setFont(QFont("Microsoft YaHei", 9, QFont.Bold))
+        painter.setFont(self._font_yahei(True))
         for idx, p in enumerate(self._drop_points, 1):
             cx = target.x() + p.x() * scale
             cy = target.y() + p.y() * scale
@@ -1592,7 +1606,7 @@ class DisplayWidget(QWidget):
         if iw <= 0 or target.isEmpty():
             return
         scale = target.width() / iw
-        painter.setFont(QFont("Microsoft YaHei", 9, QFont.Bold))
+        painter.setFont(self._font_yahei(True))
         metrics = painter.fontMetrics()
         colors = [QColor(60, 230, 100), QColor(60, 200, 230)]
         idx = 0

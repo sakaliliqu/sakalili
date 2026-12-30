@@ -31,6 +31,7 @@ from typing import Any
 from PySide6.QtCore import Signal
 
 from .coords import content_rect
+from .input_api import _rand_lognorm
 from .ugp1 import MSG_ENCRYPTED_DATA, MSG_HEARTBEAT
 from .ugp1_bridge import Ugp1Bridge, _human_mouse_cfg
 
@@ -338,6 +339,8 @@ class ObsBridge(Ugp1Bridge):
         if op == "move_abs":
             return self._op_move_abs(req)
         if op == "move_rel":
+            if not self._can_emit_input(require_mouse_output=True):
+                return None if noreply else self._err(req, "forward_disabled", "主程序转发或鼠标输出未启用")
             try:
                 dx = int(float(req.get("dx") or 0))
                 dy = int(float(req.get("dy") or 0))
@@ -346,6 +349,8 @@ class ObsBridge(Ugp1Bridge):
             self.core.move_by(dx, dy)
             return None if noreply else self._ok(req)
         if op in ("mouse_down", "mouse_up"):
+            if not self._can_emit_input(require_mouse_output=(op == "mouse_down")):
+                return None if noreply else self._err(req, "forward_disabled", "主程序转发或鼠标输出未启用")
             button = str(req.get("button") or "left").strip().lower()
             if op == "mouse_down":
                 self.core.mouse_down(button)
@@ -355,8 +360,12 @@ class ObsBridge(Ugp1Bridge):
         if op == "click":
             return self._op_click(req, noreply)
         if op == "wheel":
+            if not self._can_emit_input(require_mouse_output=True):
+                return self._err(req, "forward_disabled", "主程序转发或鼠标输出未启用")
             return self._op_wheel(req)
         if op in ("key_down", "key_up"):
+            if not self._can_emit_input(require_mouse_output=False):
+                return None if noreply else self._err(req, "forward_disabled", "主程序转发未启用")
             key = str(req.get("key") or "").strip()
             if not key:
                 return self._err(req, "invalid_key", "缺少 key")
@@ -370,6 +379,8 @@ class ObsBridge(Ugp1Bridge):
                 return self._err(req, "invalid_key", str(exc))
             return None if noreply else self._ok(req)
         if op == "key_tap":
+            if not self._can_emit_input(require_mouse_output=False):
+                return None if noreply else self._err(req, "forward_disabled", "主程序转发未启用")
             keys = req.get("keys")
             if not isinstance(keys, list) or not keys:
                 keys = [req.get("key")]
@@ -382,6 +393,8 @@ class ObsBridge(Ugp1Bridge):
                 return self._err(req, "invalid_key", str(exc))
             return None if noreply else self._ok(req)
         if op == "type_text":
+            if not self._can_emit_input(require_mouse_output=False):
+                return None if noreply else self._err(req, "forward_disabled", "主程序转发未启用")
             self.core.type_text(str(req.get("text") or ""))
             return None if noreply else self._ok(req)
         return self._err(req, "unknown_op", f"不支持的指令：{op or '(空)'}")
@@ -449,6 +462,18 @@ class ObsBridge(Ugp1Bridge):
         except Exception:  # noqa: BLE001
             return ""
 
+    def _can_emit_input(self, require_mouse_output: bool = False) -> bool:
+        """统一输入门控：桥接已停/F12 急停、转发归属已交给脚本、或手动转发接管时严禁碰串口。"""
+        if self._stop.is_set() or not self._listening:
+            return False
+        if not self.main_forward_enabled():
+            return False
+        if bool(getattr(self.core, "_manual_forward", False)):
+            return False
+        if require_mouse_output and not self.mouse_output_enabled():
+            return False
+        return True
+
     def _op_start(self, req: dict[str, Any]) -> dict[str, Any]:
         ttl = _clamp_ttl(req.get("ttl_ms"))
         phase = str(req.get("phase") or "ACTIVE").strip().upper() or "ACTIVE"
@@ -458,10 +483,11 @@ class ObsBridge(Ugp1Bridge):
         mode = str(req.get("mouse_mode") or "absolute").strip().lower()
         if mode not in ("absolute", "relative"):
             mode = "absolute"
-        try:
-            self.core.release_all()
-        except Exception:  # noqa: BLE001 - 释放失败不影响接管
-            pass
+        if self._can_emit_input():
+            try:
+                self.core.release_all()
+            except Exception:  # noqa: BLE001 - 释放失败不影响接管
+                pass
         with self._lease_lock:
             self._lease_ttl_ms = ttl
             self._lease_until = time.monotonic() + ttl / 1000.0
@@ -506,8 +532,8 @@ class ObsBridge(Ugp1Bridge):
         cfg = _human_mouse_cfg()
         if not bool(cfg.get("bridge_esc_enabled", True)):
             return
-        if not self.main_forward_enabled():
-            # 脚本运行中：收尾由脚本侧 jc 状态机按 um_state 执行（ESC+点击），
+        if not self._can_emit_input():
+            # 脚本运行中/已急停：收尾由脚本侧 jc 状态机按 um_state 执行（ESC+点击），
             # 主程序不重复按，避免双 ESC 与串口争用。
             return
         with self._lease_lock:
@@ -515,20 +541,27 @@ class ObsBridge(Ugp1Bridge):
                 return
             self._esc_pending = True
         try:
-            delay = random.uniform(
-                float(cfg.get("bridge_esc_delay_s", [3.5, 6.5])[0]),
-                float(cfg.get("bridge_esc_delay_s", [3.5, 6.5])[1]))
-            hold_s = random.uniform(
-                float(cfg.get("bridge_esc_hold_ms", [30, 80])[0]),
-                float(cfg.get("bridge_esc_hold_ms", [30, 80])[1])) / 1000.0
+            _d_pair = cfg.get("bridge_esc_delay_s", [3.5, 6.5])
+            _d_lo, _d_hi = float(_d_pair[0]), float(_d_pair[1])
+            if _d_hi < _d_lo:
+                _d_lo, _d_hi = _d_hi, _d_lo
+            delay = _rand_lognorm((_d_lo + _d_hi) / 2.0, 0.35, _d_lo, _d_hi)
+            _h_pair = cfg.get("bridge_esc_hold_ms", [55, 110])
+            _h_lo, _h_hi = float(_h_pair[0]), float(_h_pair[1])
+            if _h_hi < _h_lo:
+                _h_lo, _h_hi = _h_hi, _h_lo
+            hold_s = _rand_lognorm((_h_lo + _h_hi) / 2.0, 0.35, _h_lo, _h_hi) / 1000.0
         except (TypeError, ValueError, IndexError):
-            delay, hold_s = 4.5, 0.05
+            delay, hold_s = 4.5, 0.075
         threading.Thread(target=self._esc_thread,
                          args=(delay, hold_s, reason),
                          daemon=True, name="ObsBridgeEsc").start()
 
     def _esc_thread(self, delay: float, hold_s: float, reason: str) -> None:
-        time.sleep(max(0.0, delay))
+        if self._stop.wait(max(0.0, delay)):
+            return
+        if not self._can_emit_input():
+            return
         # ESC 必须发往远端：强制走物理串口（与 physical_move_abs 同通道），
         # 不按输入后端选择路由，也不回退本机 SendInput（否则 ESC 落到本机前端）。
         sent = False
@@ -538,7 +571,7 @@ class ObsBridge(Ugp1Bridge):
                 self.log.emit("[桥接] 租约结束 ESC 未发送：物理串口不可用"
                               "（不退回本机前端）")
                 return
-            time.sleep(max(0.01, hold_s))
+            self._stop.wait(max(0.01, hold_s))
         except Exception as exc:
             self.log.emit(f"[桥接] 租约结束后按 ESC 失败："
                           f"{type(exc).__name__}: {exc}")
@@ -548,10 +581,15 @@ class ObsBridge(Ugp1Bridge):
                     self.core.physical_key_up("esc")
                 except Exception:
                     pass
+        if not self._can_emit_input():
+            return
         self.log.emit(f"[桥接] 租约结束（{reason}）→ 已按 ESC（物理串口，"
                       f"拟人化按住 {hold_s * 1000:.0f}ms）")
-        # 与脚本侧 UM 收尾一致：让弹窗先关闭再点，避免点到弹窗上
-        time.sleep(random.uniform(0.10, 0.20))
+        # 与脚本侧 UM 收尾一致：让弹窗先关闭再点，避免点到弹窗上（右偏对数正态）
+        if self._stop.wait(_rand_lognorm(0.145, 0.35, 0.10, 0.22)):
+            return
+        if not self._can_emit_input():
+            return
         try:
             self._esc_click_after()
         except Exception as exc:
@@ -567,6 +605,8 @@ class ObsBridge(Ugp1Bridge):
         - 移动走能力层拟人化 move_to_screen（起点=最近落点模型），
           点击走拟人化 click（反应延迟 + 右偏按住时长）。
         """
+        if not self._can_emit_input():
+            return
         cfg = _human_mouse_cfg()
         if not bool(cfg.get("bridge_esc_click_enabled", True)):
             return
@@ -587,6 +627,8 @@ class ObsBridge(Ugp1Bridge):
             if (sx is None or sy is None) and rect is not None:
                 left, top, width, height = [float(v) for v in rect[:4]]
                 sx, sy = left + width / 2.0, top + height / 2.0
+            if not self._can_emit_input():
+                return
             self.core.physical_click_human("left", lognorm=True)
             self.log.emit("[桥接] ESC 后补一次左键点击（无识别区，就在当前光标位置）")
             return
@@ -614,6 +656,8 @@ class ObsBridge(Ugp1Bridge):
         def _sink(px, py):
             path.append((float(px), float(py)))
 
+        if not self._can_emit_input():
+            return
         self.core.move_to_screen(
             int(round(tx)), int(round(ty)), rect, self._frame_size,
             human=True, lognorm=True, start_xy=(float(sx), float(sy)),
@@ -623,6 +667,8 @@ class ObsBridge(Ugp1Bridge):
             self.esc_trail.emit(path)
         except Exception:
             pass
+        if not self._can_emit_input():
+            return
         self.core.physical_click_human("left", lognorm=True)
         self.log.emit(f"[桥接] ESC 后从 ({float(sx):.0f},{float(sy):.0f}) 随机走 "
                       f"{dist:.0f}px 到 ({tx:.0f},{ty:.0f}) 并点击（识别区内随机移动）")
@@ -684,6 +730,8 @@ class ObsBridge(Ugp1Bridge):
             self._schedule_esc("租约超时")
 
     def _release_all(self) -> None:
+        if not self.main_forward_enabled() or bool(getattr(self.core, "_manual_forward", False)):
+            return
         try:
             self.core.release_all()
         except Exception as exc:  # noqa: BLE001 - 释放失败只记日志
@@ -773,6 +821,7 @@ class ObsBridge(Ugp1Bridge):
             count = max(1, int(req.get("count") or 1))
         except (TypeError, ValueError):
             count = 1
+        prev_point = self._last_point
         if req.get("x") is not None and req.get("y") is not None:
             width = float(req.get("width") or 0)
             height = float(req.get("height") or 0)
@@ -794,19 +843,28 @@ class ObsBridge(Ugp1Bridge):
         if point is not None and hold_s <= 0:
             self._emit_state("CLICK", point=point)
             return None if noreply else self._ok(req)
-        # 没有坐标或要求按住时长：只更新状态，直接点击一次
+        # 没有坐标或要求按住时长：只更新状态，直接点击一次（必须先过转发与输出门控）
         self._emit_state("CLICK", point=point, heartbeat=True)
+        if not self._can_emit_input(require_mouse_output=True):
+            return None if noreply else self._err(req, "forward_disabled", "主程序转发或鼠标输出未启用")
         if point is not None:
             rect = self._target_rect()
             if rect is not None:
                 self.core.move_to_screen(
                     int(point[0]), int(point[1]), rect, self._frame_size,
-                    human=True, start_xy=self._last_point)
+                    human=True, start_xy=prev_point)
         if hold_s > 0:
             self.core.mouse_down(button)
-            time.sleep(hold_s)
-            self.core.mouse_up(button)
+            try:
+                self._stop.wait(hold_s)
+            finally:
+                try:
+                    self.core.mouse_up(button)
+                except Exception:
+                    pass
             for _ in range(count - 1):
+                if not self._can_emit_input(require_mouse_output=True):
+                    break
                 self.core.click(button)
         else:
             self.core.click(button, count=count)

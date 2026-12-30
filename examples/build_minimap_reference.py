@@ -90,26 +90,34 @@ def _read_bgr(path):
 
 
 def _load_map_minimap(map_id: str):
-    """读地图 JSON 的 minimap 段（与主程序 _load_map_meta 同一组候选路径）。"""
-    cands = [
-        os.path.normpath(os.path.join(_HERE, "..", "maps", f"{map_id}.json")),
-        os.path.normpath(os.path.join(_HERE, "..", "app", "maps",
-                                      f"{map_id}.json")),
-        os.path.normpath(os.path.join(_HERE, "..", "..", "maps",
-                                      f"{map_id}.json")),
-        os.path.join(r"E:\w11\XUEXI\mxdjson\data\maps", f"{map_id}.json"),
+    """读地图 JSON 的 miniMap/minimap 段（与主程序 _load_map_meta 同一组候选路径，兼容 9 位文件名）。"""
+    dirs = [
+        os.path.normpath(os.path.join(_HERE, "..", "maps")),
+        os.path.normpath(os.path.join(_HERE, "..", "app", "maps")),
+        os.path.normpath(os.path.join(_HERE, "..", "..", "maps")),
+        r"E:\w11\XUEXI\mxdjson\data\maps",
     ]
-    for p in cands:
-        if not os.path.isfile(p):
-            continue
-        try:
-            with open(p, encoding="utf-8") as fp:
-                j = json.load(fp)
-        except Exception:
-            continue
-        mm = j.get("minimap") if isinstance(j, dict) else None
-        if isinstance(mm, dict):
-            return mm
+    s = str(map_id or "").strip()
+    names = [f"{s}.json"] if s else []
+    if s.isdigit():
+        for cand in (f"{int(s):09d}.json", f"{int(s)}.json"):
+            if cand not in names:
+                names.append(cand)
+    for d in dirs:
+        for fn in names:
+            p = os.path.join(d, fn)
+            if not os.path.isfile(p):
+                continue
+            try:
+                with open(p, encoding="utf-8") as fp:
+                    j = json.load(fp)
+            except Exception:
+                continue
+            if not isinstance(j, dict):
+                continue
+            mm = j.get("miniMap") if isinstance(j.get("miniMap"), dict) else j.get("minimap")
+            if isinstance(mm, dict):
+                return mm
     return None
 
 

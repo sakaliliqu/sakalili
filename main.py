@@ -137,18 +137,20 @@ def main() -> int:
 
     window = MainWindow()
 
+    from app.input_api import PhysicalOutputLost
+
     def _on_console_close() -> None:
         try:
             window.script_runner.stop(wait=0.5)
-        except Exception:
+        except (Exception, PhysicalOutputLost):
             pass
         try:
             window.core.release_all()
-        except Exception:
+        except (Exception, PhysicalOutputLost):
             pass
         try:
             window.core.close()
-        except Exception:
+        except (Exception, PhysicalOutputLost):
             pass
 
     _register_console_ctrl_handler(_on_console_close)

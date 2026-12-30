@@ -373,9 +373,10 @@ def _test_p9_coordinator() -> None:
     )
     assert r4["state"] == BotState.PATROLLING
 
-    # publish_patrol_path 必须兼容 PlatformEdge.to_id 字段
+    # publish_patrol_path 必须兼容 PlatformEdge.to_id 字段 + 优先 SHM 读取（并透传 live_mobs）
     import json
     import tempfile
+    from app import shm_ipc as _shm_ipc
     with tempfile.TemporaryDirectory() as tmpdir:
         fake_fsm = types.SimpleNamespace(
             path=[
@@ -387,11 +388,20 @@ def _test_p9_coordinator() -> None:
             saved_target_pid=None,
         )
         st = {}
-        p9m.publish_patrol_path(st, fake_fsm, cur_pid=1, out_dir=tmpdir)
-        with open(os.path.join(tmpdir, "patrol_path.json"), "r", encoding="utf-8") as fh:
-            pdata = json.load(fh)
+        p9m.publish_patrol_path(
+            st, fake_fsm, cur_pid=1, out_dir=tmpdir,
+            live_mobs=[[120.5, -300.0, 2], [450.0, -100.0, 3]],
+        )
+        pfile = os.path.join(tmpdir, "patrol_path.json")
+        got = _shm_ipc.read_channel(pfile)
+        if got is not None and isinstance(got[1], dict):
+            pdata = got[1]
+        else:
+            with open(pfile, "r", encoding="utf-8") as fh:
+                pdata = json.load(fh)
         assert pdata["path"] == [1, 2, 3] and pdata["target_pid"] == 3, pdata
-    print("[PASS] regression: P9Coordinator (BotState + LootPlanner + generation + patrol_path)")
+        assert pdata.get("live_mobs") == [[120.5, -300.0, 2], [450.0, -100.0, 3]], pdata
+    print("[PASS] regression: P9Coordinator (BotState + LootPlanner + generation + patrol_path + live_mobs)")
 
 
 def _test_non_blocking_fsm() -> None:
@@ -1730,7 +1740,10 @@ def _test_part3_audit_fixes() -> None:
     names_list = cd_mod._extract_class_names(data_cfg.get("names"))
     for must_have in ("realme_l", "realme_m", "realme_r", "monster", "jz", "drop"):
         assert must_have in names_list, f"data.yaml missing class {must_have}: {names_list}"
-    mw_src = open(os.path.join(ROOT, "app", "main_window.py"), encoding="utf-8").read()
+    import glob as _glob
+    mw_files = sorted(_glob.glob(os.path.join(ROOT, "app", "main_window*.py")))
+    mw_src = "\n".join(open(p, encoding="utf-8").read() for p in mw_files)
+    mw_shared_src = open(os.path.join(ROOT, "app", "main_window_shared.py"), encoding="utf-8").read()
     assert '"drop*"' in mw_src and '"item*"' in mw_src and '"meso*"' in mw_src
     assert "[模型·朝向核对]" in mw_src
 
@@ -1774,7 +1787,7 @@ def _test_part3_audit_fixes() -> None:
     assert "elif device_changed:" in mw_src
 
     # --- P3-H2: HUD 遮挡不修改原帧 & 死亡淡出怪物立即停攻 ---
-    mw_tree = ast.parse(mw_src)
+    mw_tree = ast.parse(mw_shared_src)
     hud_fn_node = next(
         n for n in mw_tree.body
         if isinstance(n, ast.FunctionDef) and n.name == "apply_hud_mask"
@@ -1838,11 +1851,17 @@ def _test_part3_audit_fixes() -> None:
     assert "_idle_mm_pub_at" in mw_src
     assert "_idle_vital_at" in mw_src
 
-    # --- Review Fix 1: 直载 ONNX 解析 metadata names & 拦截动态形状 ---
+    # --- Review Fix 1: 直载 ONNX 解析 metadata names & 静态/动态轴探测校验 ---
     class _FakeMeta:
         custom_metadata_map = {"names": "{0: 'realme_l', 1: 'monster', 2: 'drop'}"}
 
     class _FakeIO:
+        def __init__(self, shape, name="io", dtype="tensor(float)"):
+            self.shape = shape
+            self.name = name
+            self.type = dtype
+
+    class _FakeArr:
         def __init__(self, shape):
             self.shape = shape
 
@@ -1850,24 +1869,48 @@ def _test_part3_audit_fixes() -> None:
         def get_modelmeta(self):
             return _FakeMeta()
         def get_inputs(self):
-            return [_FakeIO([1, 3, 640, 640])]
+            return [_FakeIO([1, 3, 640, 640], name="images")]
         def get_outputs(self):
-            return [_FakeIO([1, 7, 8400])]
+            return [_FakeIO([1, 7, 8400], name="output0")]
 
     class _FakeSessDyn(_FakeSessStatic):
         def get_outputs(self):
-            return [_FakeIO(["batch", 7, "anchors"])]
+            return [_FakeIO(["batch", 7, "anchors"], name="output0")]
+        def run(self, _out_names, _feeds):
+            return [_FakeArr((1, 7, 8400))]
 
-    parsed_names = det_mod.YoloDetector._parse_ort_names(_FakeSessStatic())
-    assert parsed_names == {0: "realme_l", 1: "monster", 2: "drop"}, f"bad ONNX names: {parsed_names}"
-    det_mod.YoloDetector._validate_ort_static_io(_FakeSessStatic())
-    _dyn_rejected = False
+    class _FakeSessBadIn(_FakeSessStatic):
+        def get_inputs(self):
+            return [_FakeIO([1, 3, 320, 320], name="images")]
+
+    _stubbed_np_ort = False
+    if "numpy" not in sys.modules:
+        try:
+            import numpy as _np_ort_chk  # noqa: F401
+        except ImportError:
+            _np_ort = types.ModuleType("numpy")
+            _np_ort.float16 = "float16"
+            _np_ort.float32 = "float32"
+            _np_ort.zeros = lambda shape, dtype=None: _FakeArr(shape)
+            sys.modules["numpy"] = _np_ort
+            _stubbed_np_ort = True
     try:
-        det_mod.YoloDetector._validate_ort_static_io(_FakeSessDyn())
-    except RuntimeError:
-        _dyn_rejected = True
-    assert _dyn_rejected, "dynamic ONNX output shape must be rejected from static fast path"
-    assert mw_src.index("self._detector.warmup(warm_imgsz)") < mw_src.index("self.loaded.emit(path)"), (
+        parsed_names = det_mod.YoloDetector._parse_ort_names(_FakeSessStatic())
+        assert parsed_names == {0: "realme_l", 1: "monster", 2: "drop"}, f"bad ONNX names: {parsed_names}"
+        _in_s, _out_s, _res_s = det_mod.YoloDetector._validate_ort_static_io(_FakeSessStatic())
+        assert _res_s == (1, 7, 8400), f"bad static out shape: {_res_s}"
+        _in_d, _out_d, _res_d = det_mod.YoloDetector._validate_ort_static_io(_FakeSessDyn())
+        assert _res_d == (1, 7, 8400), f"dynamic ONNX probe failed: {_res_d}"
+        _bad_rejected = False
+        try:
+            det_mod.YoloDetector._validate_ort_static_io(_FakeSessBadIn())
+        except RuntimeError:
+            _bad_rejected = True
+        assert _bad_rejected, "incompatible static input shape must be rejected"
+    finally:
+        if _stubbed_np_ort:
+            sys.modules.pop("numpy", None)
+    assert mw_shared_src.index("self._detector.warmup(warm_imgsz)") < mw_shared_src.index("self.loaded.emit(path)"), (
         "warmup() must run before loaded.emit(path) so ONNX names are ready")
     assert "_OPTIONAL_CLASS_PATTERNS" in mw_src
 
@@ -1880,7 +1923,8 @@ def _test_part3_audit_fixes() -> None:
     assert '"hud_mask_enabled"' in mw_src and '"hud_mask_bottom_px"' in mw_src
 
     # --- Review Fix 4 & 5: _reset_after_teleport 键名修正 + is_combat_blocked 接线 + 24px 冲刺保护 ---
-    demo_src = open(os.path.join(ROOT, "examples", "demo_follow_me.py"), encoding="utf-8").read()
+    demo_files = sorted(_glob.glob(os.path.join(ROOT, "examples", "demo_follow_me*.py")))
+    demo_src = "\n".join(open(p, encoding="utf-8").read() for p in demo_files)
     assert 'for _tr_key in ("monster_tracker", "fullmap_tracker"):' in demo_src
     assert 'state["monster_tracker_tracks"] = []' in demo_src
     assert demo_src.count('getattr(_FULLMAP_MOTION, "is_combat_blocked", None)') >= 2, (
@@ -1994,6 +2038,196 @@ def _test_part3_audit_fixes() -> None:
     print("[PASS] regression: Part 3 audit fixes (P3-B1/B2/H1~H3/S1/S2 + 5 review fixes)")
 
 
+def _test_three_tier_patrol_upgrade() -> None:
+    import json
+    import tempfile
+    import fullmap_graph as fg
+    import fullmap_motion as fm
+    import fullmap_combat as fc
+
+    # 1. 双格式与 9 位文件名解析（sakaliliqu/map vs 旧 mxdjson）
+    with tempfile.TemporaryDirectory() as td:
+        p9 = os.path.join(td, "000040001.json")
+        with open(p9, "w", encoding="utf-8") as fh:
+            json.dump({"id": "000040001"}, fh)
+        assert fg.resolve_map_json_path("40001", search_dirs=[td]) == p9
+        assert fg.resolve_map_json_path("000040001", search_dirs=[td]) == p9
+        assert fg.resolve_map_json_path("40001", explicit_path=td) == p9
+        p_old = os.path.join(td, "30000.json")
+        with open(p_old, "w", encoding="utf-8") as fh:
+            json.dump({"map_id": "30000"}, fh)
+        assert fg.resolve_map_json_path("30000", search_dirs=[td]) == p_old
+        assert fg.resolve_map_json_path("000030000", search_dirs=[td]) == p_old
+
+    # 2. 中观层：JUMP_UP/DOWN_JUMP 区间夹紧，已在窗口内时零无效走位
+    walk_calls = []
+    drv = fm.MockDriver()
+    mc = fm.MotionController(drv, lambda: (150.0, 100.0), sleep=lambda _s: None)
+    mc.walk_to_x = lambda tx, **kw: (walk_calls.append(float(tx)), True)[1]
+    mc.down_jump = lambda **_kw: True
+    e_dj = fg.PlatformEdge(
+        1, 2, fg.ACT_DOWN_JUMP, cost=1.1,
+        trigger_x=500.0, trigger_x_range=(50.0, 900.0), landing_x=500.0, target_y=250.0,
+    )
+    assert mc.execute_edge(e_dj) is True
+    assert walk_calls == [], f"DOWN_JUMP inside trigger_x_range must skip walk_to_x, got {walk_calls}"
+    e_ju = fg.PlatformEdge(
+        2, 1, fg.ACT_JUMP_UP, cost=1.0,
+        trigger_x_range=(50.0, 900.0), landing_x=500.0, target_y=100.0,
+    )
+    assert mc.execute_edge(e_ju) is True
+    assert walk_calls == [], f"JUMP_UP inside trigger_x_range must skip walk_to_x, got {walk_calls}"
+    # 角色在窗口外 x=10 -> 走到左边界内侧（非中心 500）
+    mc2 = fm.MotionController(fm.MockDriver(), lambda: (10.0, 100.0), sleep=lambda _s: None)
+    walk_calls2 = []
+    mc2.walk_to_x = lambda tx, **kw: (walk_calls2.append(float(tx)), True)[1]
+    mc2.down_jump = lambda **_kw: True
+    assert mc2.execute_edge(e_dj) is True
+    assert len(walk_calls2) == 1 and 50.0 <= walk_calls2[0] <= 70.0, (
+        f"DOWN_JUMP outside range must walk to nearest edge, not center 500: {walk_calls2}"
+    )
+
+    # 3. 宏观层：has_life_data 过滤 0 怪平台、跨圈冷却保留、YOLO 实时活怪加权、中途台禁 roam
+    map_life = {
+        "id": "000088888",
+        "info": {"mobRate": 1.0},
+        "foothold": [
+            {"id": 1, "x1": 0, "y1": 200, "x2": 300, "y2": 200},      # P1: 起点，有 1 怪
+            {"id": 2, "x1": 310, "y1": 200, "x2": 600, "y2": 200},   # P2: 0 怪空台（中间跳板）
+            {"id": 3, "x1": 610, "y1": 200, "x2": 950, "y2": 200},   # P3: 4 怪高产台
+            {"id": 4, "x1": 0, "y1": 140, "x2": 300, "y2": 140},     # P4: 上方 2 怪台
+        ],
+        "ladderRope": [],
+        "portal": [],
+        "life": {
+            "mobs": [
+                {"id": "1", "x": 100, "y": 195, "cy": 200, "fh": 1, "rx0": 20, "rx1": 280, "mobTime": 0},
+                {"id": "1", "x": 700, "y": 195, "cy": 200, "fh": 3, "rx0": 650, "rx1": 900, "mobTime": 0},
+                {"id": "1", "x": 750, "y": 195, "cy": 200, "fh": 3, "rx0": 650, "rx1": 900, "mobTime": 0},
+                {"id": "1", "x": 800, "y": 195, "cy": 200, "fh": 3, "rx0": 650, "rx1": 900, "mobTime": 0},
+                {"id": "1", "x": 850, "y": 195, "cy": 200, "fh": 3, "rx0": 650, "rx1": 900, "mobTime": 0},
+                {"id": "1", "x": 100, "y": 135, "cy": 140, "fh": 4, "rx0": 20, "rx1": 280, "mobTime": 0},
+                {"id": "1", "x": 200, "y": 135, "cy": 140, "fh": 4, "rx0": 20, "rx1": 280, "mobTime": 0},
+            ],
+            "npcs": [],
+        },
+    }
+    g_life = fg.PlatformGraphBuilder(merge_gap=5).build(map_life)
+    p1 = g_life.node_at(150, 200, y_tol=5).id
+    p2 = g_life.node_at(450, 200, y_tol=5).id
+    p3 = g_life.node_at(780, 200, y_tol=5).id
+    p4 = g_life.node_at(150, 140, y_tol=5).id
+    assert g_life.nodes[p2].spawn_count == 0 and g_life.nodes[p3].spawn_count == 4
+
+    clk = [100.0]
+    fsm = fm.PlatformPatrolFSM(
+        g_life, fm.MotionController(fm.MockDriver(), lambda: (150.0, 200.0), sleep=lambda _s: None),
+        clock=lambda: clk[0], dwell_sampler=lambda: 0.0, roam_prob=1.0,
+        target_rng=lambda lo, hi: lo,
+    )
+    fsm._observe({"platform_id": p1, "world_pos": (150.0, 200.0)})
+    fsm._plan()
+    assert fsm.target_pid != p2, f"0-spawn empty platform P{p2} must not be selected as default target"
+
+    # 冷却跨圈保留：刚清完 P4 (t=99s)，而 P3 在 t=50s 清过 -> 新一圈优先选 P3
+    fsm.visited = {p1, p3, p4}
+    fsm.last_visit_at[p4] = 99.0
+    fsm.last_visit_at[p3] = 50.0
+    fsm.saved_target_pid = None
+    fsm.saved_path = []
+    fsm._observe({"platform_id": p1, "world_pos": (150.0, 200.0)})
+    fsm._plan()
+    assert fsm.target_pid == p3, f"expected cooled-down high-yield P{p3}, got P{fsm.target_pid}"
+
+    # 实时 YOLO 活怪：哪怕 P4 刚访问过（elapsed>=2.5s），看到 5 只活怪立即提权
+    clk[0] = 105.0
+    fsm.note_live_mobs({p4: 5}, now=clk[0])
+    fsm.saved_target_pid = None
+    fsm.saved_path = []
+    fsm.visited = {p1, p4}
+    fsm._observe({"platform_id": p1, "world_pos": (150.0, 200.0)})
+    fsm._plan()
+    assert fsm.target_pid == p4, f"live YOLO 5 mobs on P{p4} should win, got P{fsm.target_pid}"
+
+    # 中途过路台禁止 roam_prob（roam_prob=1.0 下到达途经台 P2 必须直接 OBSERVE，不进 POSITIONING）
+    fsm.saved_target_pid = p3
+    fsm.target_pid = p3
+    fsm.pending = {"to": p2, "edge": fg.PlatformEdge(p1, p2, fg.ACT_JUMP_RIGHT, 1.0)}
+    fsm.last_verify = {"pid": p2}
+    fsm._observe({"platform_id": p2, "world_pos": (350.0, 200.0)})
+    fsm._arrived()
+    assert fsm.phase == fm.PatrolPhase.OBSERVE, (
+        f"transit platform arrival must never trigger roam POSITIONING, got {fsm.phase}"
+    )
+
+    # 4. 微观层 CombatBrain：零增益不走位直接打，有增益才聚怪，0 覆盖走过去打
+    brain = fc.CombatBrain(radius=240.0, edge_margin=25.0, arrive_tol=18.0)
+    d_zero_gain = brain.update(
+        now=1.0, seq=1, map_id="m", platform_id=1,
+        current_x=100.0, current_y=0.0, platform_bounds=(0.0, 600.0),
+        monsters=[{"x": 220.0, "y": 0.0, "track_id": 1}],
+    )
+    assert d_zero_gain.action == "attack" and d_zero_gain.current_coverage == 1, (
+        f"zero-gain engage must be skipped when already covering all reachable mobs: {d_zero_gain}"
+    )
+    d_gain = brain.update(
+        now=1.1, seq=2, map_id="m", platform_id=1,
+        current_x=100.0, current_y=0.0, platform_bounds=(0.0, 600.0),
+        monsters=[
+            {"x": 200.0, "y": 0.0, "track_id": 1},
+            {"x": 450.0, "y": 0.0, "track_id": 2},
+            {"x": 500.0, "y": 0.0, "track_id": 3},
+        ],
+    )
+    assert d_gain.action == "engage" and d_gain.coverage > d_gain.current_coverage, (
+        f"multi-mob AoE gain must trigger engage: {d_gain}"
+    )
+    d_out = brain.update(
+        now=1.2, seq=3, map_id="m", platform_id=1,
+        current_x=50.0, current_y=0.0, platform_bounds=(0.0, 600.0),
+        monsters=[{"x": 450.0, "y": 0.0, "track_id": 4}],
+    )
+    assert d_out.action == "engage" and d_out.current_coverage == 0, (
+        f"out-of-range same-platform mob must trigger engage: {d_out}"
+    )
+
+    # 5. 画布拓扑负载必须包含 has_life_data / coord_meta / spawn_count / spawn_points
+    _stubbed_qt = False
+    if "PySide6" not in sys.modules:
+        try:
+            import PySide6  # noqa: F401
+        except ImportError:
+            _ps6 = types.ModuleType("PySide6")
+            _qtc = types.ModuleType("PySide6.QtCore")
+            _qtg = types.ModuleType("PySide6.QtGui")
+            _qtw = types.ModuleType("PySide6.QtWidgets")
+            _qtc.Qt = type("Qt", (), {})
+            _qtg.QStandardItem = object
+            _qtw.QGroupBox = object
+            _qtw.QVBoxLayout = object
+            sys.modules["PySide6"] = _ps6
+            sys.modules["PySide6.QtCore"] = _qtc
+            sys.modules["PySide6.QtGui"] = _qtg
+            sys.modules["PySide6.QtWidgets"] = _qtw
+            _stubbed_qt = True
+    try:
+        from app.main_window_patrol import FullmapPatrolMixin
+        payload = FullmapPatrolMixin._canvas_topology_payload(
+            g_life, {"width": 1000, "height": 600, "centerX": 500, "centerY": 300, "mag": 4}
+        )
+        assert payload["has_life_data"] is True and "coord_meta" in payload
+        by_id = {n["id"]: n for n in payload["nodes"]}
+        assert by_id[p3]["spawn_count"] == 4 and len(by_id[p3]["spawn_points"]) == 4
+        assert by_id[p2]["spawn_count"] == 0 and len(by_id[p2]["spawn_points"]) == 0
+    finally:
+        if _stubbed_qt:
+            for mod_name in ("app.main_window_patrol", "PySide6.QtWidgets",
+                             "PySide6.QtGui", "PySide6.QtCore", "PySide6"):
+                sys.modules.pop(mod_name, None)
+
+    print("[PASS] regression: 3-tier patrol upgrade (dual-schema/Dijkstra/clamp/macro-score/transit/CombatBrain/canvas-overlay)")
+
+
 def main() -> int:
     _step_py_compile()
     _step_builtin_selftests()
@@ -2009,6 +2243,7 @@ def main() -> int:
     _test_security_boundary_fixes()
     _test_part2_audit_fixes()
     _test_part3_audit_fixes()
+    _test_three_tier_patrol_upgrade()
     print("ALL PATROL REGRESSION TESTS PASSED.")
     return 0
 

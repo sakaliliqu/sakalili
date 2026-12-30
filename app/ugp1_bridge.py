@@ -520,7 +520,7 @@ class Ugp1Bridge(QObject):
                 client.close()      # 让阻塞中的 read_frame 尽快退出
             except Exception:
                 pass
-        if release:
+        if release and self.main_forward_enabled() and not getattr(self.core, "_manual_forward", False):
             try:
                 self.core.release_all()
             except Exception:
@@ -687,6 +687,19 @@ class Ugp1Bridge(QObject):
                 "detail": str(detail or ""),
                 "mouse": mouse,
             }
+            shm_ok = False
+            try:
+                from . import shm_ipc as _shm_ipc
+                shm_ok = bool(_shm_ipc.write_channel(self._um_path, payload, size=32768))
+            except Exception:
+                shm_ok = False
+            disk_edge = (bool(connected), bool(payload["in_minigame"]),
+                         bool(payload["running"]), str(payload["game_type"]))
+            need_disk = (not shm_ok) or (
+                disk_edge != getattr(self, "_um_last_disk_edge", None))
+            if not need_disk:
+                return
+            self._um_last_disk_edge = disk_edge
             tmp = self._um_path + ".tmp"
             try:
                 with open(tmp, "w", encoding="utf-8") as fh:

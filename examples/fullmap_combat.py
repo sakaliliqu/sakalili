@@ -378,12 +378,18 @@ class CombatBrain:
                                   bounds, current_x, self.center_bias)
             if plan is None:
                 return CombatDecision("idle", None, "cliff_no_legal_stand", "cliff")
-            direction = 0 if abs(plan.x - current_x) <= self.arrive_tol else (
-                1 if plan.x > current_x else -1)
+            need_move = (
+                abs(plan.x - current_x) > self.arrive_tol
+                and (plan.current_coverage == 0 or plan.coverage > plan.current_coverage)
+            )
+            direction = 0 if not need_move else (1 if plan.x > current_x else -1)
             if direction:
                 self.last_dir = direction
-            action = "attack" if direction == 0 else "engage"
-            return CombatDecision(action, plan.x, "scanline_center_biased", "combat",
+            action = "attack" if not need_move else "engage"
+            reason = ("scanline_in_range"
+                      if (not need_move and abs(plan.x - current_x) > self.arrive_tol)
+                      else "scanline_center_biased")
+            return CombatDecision(action, plan.x, reason, "combat",
                                   plan.coverage, plan.current_coverage, plan.covered)
 
         if outside:

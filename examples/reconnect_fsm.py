@@ -73,7 +73,12 @@ class EdgeTemplateMatcher:
                 continue
             state, target = stem.split("__", 1)
             path = os.path.join(self.folder, name)
-            img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+            try:
+                raw = np.fromfile(path, dtype=np.uint8)
+                img = (cv2.imdecode(raw, cv2.IMREAD_GRAYSCALE)
+                       if raw.size > 0 else None)
+            except Exception:
+                img = None
             if img is None or img.size == 0:
                 continue
             st = state.strip().lower()
