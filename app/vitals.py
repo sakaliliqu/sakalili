@@ -207,9 +207,8 @@ class VitalWorker(QObject):
                 f"[吃药] OCR 不可用：未安装 easyocr（{exc}）；自动吃药不生效")
             return None
         try:
-            import torch
-            use_gpu = bool(torch.cuda.is_available())
-            self._reader = easyocr.Reader(["en"], gpu=use_gpu, verbose=False)
+            # P1: EasyOCR 强制走 CPU，避免与 DetectWorker 的 YOLO 争抢同一块 GPU 的 CUDA 流同步
+            self._reader = easyocr.Reader(["en"], gpu=False, verbose=False)
         except Exception as exc:  # noqa: BLE001 - 模型损坏/下载失败等
             self._init_failed = True
             self._warn_once(
