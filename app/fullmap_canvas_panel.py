@@ -567,7 +567,8 @@ class FullmapCanvasPanel(QWidget):
                     try:
                         mx = (float(item[0]) + _cx) / _k
                         my = (float(item[1]) + _cy) / _k
-                        p.drawEllipse(to_view(mx, my), 3.2, 3.2)
+                        pt = to_view(mx, my)
+                        p.drawEllipse(QPointF(pt.x(), pt.y() - 2.0), 3.2, 3.2)
                     except (TypeError, ValueError, IndexError):
                         continue
 

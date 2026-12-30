@@ -2544,6 +2544,174 @@ def _test_review_p0_p1_fixes() -> None:
     print("[PASS] regression: review P0-1~P0-3, P1-1~P1-3 & N1/N2/N4/M8 fixes")
 
 
+def _test_monster_world_mapping_and_melee_engage() -> None:
+    """回归：全视口脚底世界坐标映射（上下层怪不丢/不下垂）+ 近战短射程追怪防死锁 + 1 跳出发台不误限流。"""
+    import ast
+    import math
+    import types
+    import fullmap_graph as fg
+    import fullmap_combat as fc
+
+    combat_path = os.path.join(ROOT, "examples", "demo_follow_me_combat.py")
+    patrol_path = os.path.join(ROOT, "examples", "demo_follow_me_patrol.py")
+    combat_src = open(combat_path, encoding="utf-8").read()
+    patrol_src = open(patrol_path, encoding="utf-8").read()
+
+    # 从 demo_follow_me_combat.py 提取真实函数并在轻量沙盒命名空间中执行，做真实运行时验证
+    tree = ast.parse(combat_src, filename=combat_path)
+    want_fns = {
+        "_combat_monster_key",
+        "_match_monster_platform",
+        "_map_viewport_monsters_to_world",
+        "_effective_attack_reach_px",
+        "_fullmap_combat_decide",
+    }
+    sub_mod = ast.Module(
+        body=[node for node in tree.body
+              if isinstance(node, ast.FunctionDef) and node.name in want_fns],
+        type_ignores=[],
+    )
+    assert len(sub_mod.body) == len(want_fns), "missing expected functions in demo_follow_me_combat.py"
+
+    # 复现 104040002（射手训练场 III）多平台几何：P7(-805)、P12(-632 干草堆)、P16(-565 主台)、P22(-325)
+    raw_map = {
+        "map_id": "104040002",
+        "footholds": [
+            {"id": 1, "x1": 141, "y1": -805, "x2": 1119, "y2": -805, "prev": 0, "next": 0},
+            {"id": 2, "x1": 956, "y1": -632, "x2": 1155, "y2": -632, "prev": 0, "next": 0},
+            {"id": 3, "x1": 51, "y1": -565, "x2": 1209, "y2": -565, "prev": 0, "next": 0},
+            {"id": 4, "x1": -39, "y1": -325, "x2": 1299, "y2": -325, "prev": 0, "next": 0},
+        ],
+        "ladders": [],
+    }
+    graph = fg.PlatformGraphBuilder().build(raw_map)
+    pid_p7 = graph.node_at(500.0, -805.0, y_tol=20.0).id
+    pid_p12 = graph.node_at(1050.0, -632.0, y_tol=20.0).id
+    pid_p16 = graph.node_at(554.0, -565.0, y_tol=20.0).id
+    pid_p22 = graph.node_at(600.0, -325.0, y_tol=20.0).id
+
+    def _mk_det(x1, y1, x2, y2, tid):
+        return types.SimpleNamespace(
+            screen_xyxy=(float(x1), float(y1), float(x2), float(y2)),
+            screen_center=((x1 + x2) * 0.5, (y1 + y2) * 0.5),
+            track_id=tid,
+            conf=0.95,
+            name="monster",
+        )
+
+    # 玩家站在 P16，主角色框高 65px（脚底 y=425，中心 y=392.5），小地图黄点 world=(554, -602)（离脚底 37px）
+    rbox = (525.0, 360.0, 575.0, 425.0)
+    rx, ry = 550.0, 392.5
+    # 5 只视口内怪物：
+    #  m1: P16 眼前近怪（右 +110px，蘑菇较矮 h=48px，脚底 426 与玩家同台）
+    #  m2: P16 远处怪（右 +500px，正起跳 35px 在 P12 下方，脚底 390）
+    #  m3: P12 干草堆上橙蘑菇（右 +530px，脚底 358 -> 世界 y=-632）
+    #  m4: P7 上层怪（高 240px，远超 patrol_vertical_reject_px=120px，脚底 185 -> 世界 y=-805）
+    #  m5: P22 下层怪（低 240px，远超 patrol_vertical_reject_px=120px，脚底 665 -> 世界 y=-325）
+    mobs = [
+        _mk_det(635.0, 378.0, 685.0, 426.0, 101),  # P16 near (+110)
+        _mk_det(1025.0, 342.0, 1075.0, 390.0, 102),  # P16 hopping 35px under P12 (+500)
+        _mk_det(1055.0, 310.0, 1105.0, 358.0, 103),  # P12 hay bale (+530, -67)
+        _mk_det(525.0, 137.0, 575.0, 185.0, 104),  # P7 upper (-240)
+        _mk_det(575.0, 617.0, 625.0, 665.0, 105),  # P22 lower (+240)
+    ]
+
+    class _FakeFSM:
+        def __init__(self):
+            self.last_live = None
+        def note_live_mobs(self, d, now=None):
+            self.last_live = dict(d)
+
+    fake_fsm = _FakeFSM()
+    ns = {
+        "math": math,
+        "CONFIG": {
+            "combat_brain_enabled": True,
+            "combat_screen_to_world": 1.0,
+            "combat_scale_online_enabled": False,
+            "combat_edge_margin_world_px": 25.0,
+            "combat_center_bias": 0.35,
+            "combat_arrive_tol_world_px": 18.0,
+            "combat_clear_confirm_s": 0.25,
+            "combat_camp_delay_s": 1.0,
+            "combat_early_return_step_world_px": 120.0,
+            "combat_heat_half_life_s": 45.0,
+            "combat_visible_check_enabled": False,
+            "group_enemy_enabled": False,
+        },
+        "ATTACK_RANGE": {"up": 35, "down": 35, "forward": 70},
+        "GROUP_ATTACK_ENABLED": False,
+        "GROUP_ATTACK_RANGE": 250,
+        "_tracked_monsters": lambda snap, st: list(mobs),
+        "_fullmap_get_graph": lambda loc: graph,
+        "_fullmap_get_motion": lambda mm, st: None,
+        "_attack_blacklist_hit": lambda st, mb: False,
+        "_patrol_skip_hit": lambda st, mb: False,
+        "_known_facing": lambda st: "left",
+        "_schedule_z_release": lambda st, why: None,
+        "_log_once_platform": lambda k, msg: None,
+        # 故意让 _patrol_target 只返回 candidate_list=[m1]（模拟纵向 120px 裁剪掉了 P7/P22）
+        "_patrol_target": lambda snap, st, mm, settings: (
+            None,
+            {
+                "realme": (rx, ry),
+                "realme_box": rbox,
+                "candidate_list": [{"box": mobs[0].screen_xyxy, "center": mobs[0].screen_center, "track_id": 101}],
+                "raw_monsters": len(mobs),
+                "truth": True,
+            },
+        ),
+    }
+    exec(compile(sub_mod, combat_path, "exec"), ns)
+
+    state = {"fullmap_fsm": fake_fsm}
+    snap = types.SimpleNamespace(seq=1, region=(0, 0, 1365, 769))
+    mm = types.SimpleNamespace(
+        seq=1,
+        locator={"world_pos": (554.0, -602.0), "platform_id": pid_p16, "map_id": "104040002", "on_rope": False},
+    )
+    decided = ns["_fullmap_combat_decide"](state, snap, mm, {}, 10.0)
+    assert decided is not None, "_fullmap_combat_decide returned None"
+    decision, _meta = decided
+
+    # 1) 全视口 5 只怪必须全部映射到画布（含 P7 / P22 上下层），且脚底精准落在对应平台面上
+    all_mobs = state["combat_all_world_mobs"]
+    assert len(all_mobs) == 5, f"all 5 viewport mobs must appear on canvas, got {all_mobs}"
+    by_pid_y = {}
+    for wx, wy, mpid in all_mobs:
+        by_pid_y.setdefault(mpid, []).append((wx, wy))
+    assert pid_p7 in by_pid_y and abs(by_pid_y[pid_p7][0][1] - (-805.0)) <= 1.0, by_pid_y
+    assert pid_p22 in by_pid_y and abs(by_pid_y[pid_p22][0][1] - (-325.0)) <= 1.0, by_pid_y
+    assert pid_p12 in by_pid_y and abs(by_pid_y[pid_p12][0][1] - (-632.0)) <= 1.0, by_pid_y
+    assert pid_p16 in by_pid_y and abs(by_pid_y[pid_p16][0][1] - (-565.0)) <= 1.0, by_pid_y
+    assert fake_fsm.last_live.get(pid_p7, 0) == 1 and fake_fsm.last_live.get(pid_p22, 0) == 1, fake_fsm.last_live
+
+    # 2) 起跳 35px 的 P16 同台怪（tid=102）必须保留在同台战斗列表；P12 干草堆怪（tid=103）不能误混入 P16
+    wm_tids = {m["track_id"] for m in state["combat_world_monsters"]}
+    assert 101 in wm_tids and 102 in wm_tids, f"same-plat & hopping mobs missing: {wm_tids}"
+    assert 103 not in wm_tids and 104 not in wm_tids and 105 not in wm_tids, f"other-plat mobs leaked: {wm_tids}"
+
+    # 3) 近战 forward=70px 下 CombatBrain 半径不得被硬夹到 80px；面对 +110px 怪必须 engage 且保留安全站距（不贴脸）
+    assert abs(state["combat_brain"].radius - 63.0) < 1e-3, f"expected 63.0 radius, got {state['combat_brain'].radius}"
+    assert decision.action == "engage", f"expected engage toward +110px mob, got {decision}"
+    assert 580.0 < decision.target_x < 650.0, f"expected standoff target between 554 and 664, got {decision.target_x}"
+
+    # 4) 单体模式遇到「眼前 1 只近怪 (+110px) + 远处 2 只扎堆怪 (+500/+510px)」时优先就近清近怪，不跳过眼前怪
+    mobs.append(_mk_det(1035.0, 378.0, 1085.0, 426.0, 106))
+    decided2 = ns["_fullmap_combat_decide"](state, snap, mm, {}, 10.2)
+    assert decided2[0].action == "engage" and decided2[0].target_x < 664.0, (
+        f"single-target mode should engage near mob instead of skipping to far cluster: {decided2[0]}"
+    )
+
+    # 5) 源码级接线确认：_patrol_tick 的探针未命中兜底、1 跳不误判过路台、单体 _has_ready 立即开打
+    assert '"_approach_miss"' in patrol_src, "_patrol_tick must break attack+not-has deadlock"
+    assert "len(_sp_tr) >= 2" in patrol_src, "1-hop departure platform must not be misclassified as transit"
+    assert "_defer_for_aoe" in patrol_src, "single-target mode must attack immediately when _has_ready is True"
+    assert "_refresh_live_mobs_only" in patrol_src, "live mobs must still refresh on rope or when combat disabled"
+
+    print("[PASS] regression: viewport foot-Y mob mapping, melee engage standoff & transit guard")
+
+
 def main() -> int:
     _step_py_compile()
     _step_builtin_selftests()
@@ -2561,10 +2729,12 @@ def main() -> int:
     _test_part3_audit_fixes()
     _test_three_tier_patrol_upgrade()
     _test_review_p0_p1_fixes()
+    _test_monster_world_mapping_and_melee_engage()
     print("ALL PATROL REGRESSION TESTS PASSED.")
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 

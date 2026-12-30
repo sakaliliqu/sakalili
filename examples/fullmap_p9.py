@@ -271,12 +271,12 @@ def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str,
             if not (math.isfinite(wx) and math.isfinite(wy)):
                 continue
             mobs_clean.append([wx, wy, mpid])
-            mobs_sig_items.append((int(round(wx / 16.0)), int(round(wy / 16.0)), mpid))
+            mobs_sig_items.append((int(round(wx / 8.0)), int(round(wy / 8.0)), mpid))
         except (TypeError, ValueError, IndexError):
             continue
     sig = (tuple(pids), target_pid, action, tuple(mobs_sig_items))
     if (sig == state.get("_patrol_path_sig")
-            and now - float(state.get("_patrol_path_at") or 0.0) < 1.5):
+            and now - float(state.get("_patrol_path_at") or 0.0) < 0.5):
         return
     if now - float(state.get("_patrol_path_at") or 0.0) < 0.20:
         return

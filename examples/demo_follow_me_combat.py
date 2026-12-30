@@ -1820,6 +1820,7 @@ def _patrol_target(snap, state, mm, settings):
         return None, meta
     rx, ry = _box_center(box)
     meta["realme"] = (rx, ry)
+    meta["realme_box"] = tuple(float(v) for v in box)
     meta["source"] = source
 
     _prune_patrol_skip(state)
@@ -2104,6 +2105,164 @@ def _combat_scale_online(state, mm, meta, fallback):
     return fallback
 
 
+def _match_monster_platform(graph, wx: float, wy_foot: float, y_tol: float = 65.0):
+    """按重力方向把怪物脚底归属到承重平台：平台须在脚底下方或齐平（允许 ≤18px 框底误差）。
+
+    解决多层近距平台（如 P12 在 P16 上方 67px）上，下层怪起跳 35px 时对称 node_at
+    误把怪吸到头顶平台的问题。
+    """
+    best, best_score = None, None
+    for nd in graph.nodes.values():
+        if not nd.contains_x(wx, pad=6.0):
+            continue
+        sy = float(nd.surface_y_at(wx))
+        dy = sy - float(wy_foot)  # >=0 平台在怪脚下方（站立/起跳），<0 平台在怪脚上方
+        if dy < -18.0 or dy > float(y_tol):
+            continue
+        score = dy if dy >= 0.0 else (-dy * 2.5)
+        if best_score is None or score < best_score:
+            best, best_score = nd, score
+    return best
+
+
+def _map_viewport_monsters_to_world(state, snap, mm, graph, loc,
+                                    rx: float, ry: float, rbox,
+                                    cur_x: float, wy0: float,
+                                    scale: float, now: float):
+    """把本帧全部 YOLO 追踪怪换算到世界坐标（脚底对齐当前平台面），供画布与 FSM 使用。
+
+    - 遍历全部 `_tracked_monsters(snap, state)`，不受 `_patrol_target` 的纵向 120px/寻怪矩形裁剪，
+      使上下层平台（如 P7/P22）上的实时怪都能准确显示在拓扑图上并实时加权 FSM 宏层收益；
+    - 纵向改用「脚底差 (mb[3] - rbox[3])」而非「框中心差 (my - ry)」，消除角色与小怪框高差偏移；
+    - 角色站在已知平台且非绳上时，脚底世界 Y 直接锚定 `cur_node.surface_y_at(cur_x)`，
+      避免小地图黄点身体中心与固定 +45px 偏移差导致红点下垂到平台线下方。
+    """
+    pid = loc.get("platform_id") if isinstance(loc, dict) else None
+    cur_node = (graph.nodes.get(int(pid))
+                if (pid is not None and graph is not None) else None)
+    on_rope = bool(loc.get("on_rope")) if isinstance(loc, dict) else False
+    if cur_node is not None and not on_rope:
+        cur_foot_y = float(cur_node.surface_y_at(float(cur_x)))
+    else:
+        cur_foot_y = float(wy0) + 40.0
+    r_foot_y = None
+    if rbox is not None:
+        try:
+            if len(rbox) >= 4:
+                r_foot_y = float(rbox[3])
+        except (TypeError, ValueError):
+            r_foot_y = None
+
+    all_world_mobs = []          # [[wx, draw_y, pid]] 供画布实时红点叠加
+    live_mobs_by_pid = {}        # {pid: count} 供宏观 FSM 动态收益比加权
+    mapped_items = []
+    for monster in _tracked_monsters(snap, state):
+        try:
+            mb = tuple(float(v) for v in monster.screen_xyxy)
+            sc = getattr(monster, "screen_center", None)
+            if sc is not None and len(sc) >= 2:
+                mx, my = float(sc[0]), float(sc[1])
+            else:
+                mx, my = (mb[0] + mb[2]) * 0.5, (mb[1] + mb[3]) * 0.5
+        except (TypeError, ValueError, AttributeError):
+            continue
+        wx = float(cur_x) + (mx - float(rx)) * float(scale)
+        if r_foot_y is not None:
+            wy_foot = cur_foot_y + (float(mb[3]) - r_foot_y) * float(scale)
+        else:
+            wy_foot = cur_foot_y + (my - float(ry)) * float(scale)
+        wy_center = float(wy0) + (my - float(ry)) * float(scale)
+        nd = _match_monster_platform(graph, wx, wy_foot, y_tol=65.0)
+        nd_id = int(nd.id) if nd is not None else None
+        if nd is not None and abs(wy_foot - float(nd.surface_y_at(wx))) <= 28.0:
+            draw_y = float(nd.surface_y_at(wx))
+        else:
+            draw_y = wy_foot
+        all_world_mobs.append([round(wx, 1), round(draw_y, 1), nd_id])
+        if nd_id is not None:
+            live_mobs_by_pid[nd_id] = live_mobs_by_pid.get(nd_id, 0) + 1
+        same_plat = False
+        if pid is None:
+            same_plat = True
+        elif nd_id is not None and nd_id == int(pid):
+            same_plat = True
+        elif (cur_node is not None
+              and cur_node.contains_x(wx, pad=36.0)
+              and -18.0 <= (float(cur_node.surface_y_at(wx)) - wy_foot) <= 48.0):
+            # 同台怪在边界微偏或起跳时保持同台归属，避免半空被 combat_probe_filter 误踢出
+            same_plat = True
+        mapped_items.append({
+            "x": wx,
+            "y": wy_center,
+            "y_foot": wy_foot,
+            "nd_id": nd_id,
+            "same_plat": same_plat,
+            "track_id": getattr(monster, "track_id", None),
+            "box": mb,
+            "screen_center": (mx, my),
+        })
+
+    state["combat_all_world_mobs"] = all_world_mobs
+    state["combat_live_mobs_by_pid"] = live_mobs_by_pid
+    state["combat_live_mobs_at"] = float(now)
+    _fsm_live = state.get("fullmap_fsm")
+    if _fsm_live is not None and hasattr(_fsm_live, "note_live_mobs"):
+        try:
+            _fsm_live.note_live_mobs(live_mobs_by_pid, now=float(now))
+        except Exception:
+            pass
+    return all_world_mobs, live_mobs_by_pid, mapped_items
+
+
+def _refresh_live_mobs_only(state, snap, mm, now) -> None:
+    """在绳上或关闭战斗接管时，仍轻量把视野内全部 YOLO 怪映射到拓扑画布与 FSM。"""
+    if snap is None or mm is None:
+        return
+    loc = getattr(mm, "locator", None) or {}
+    wp = loc.get("world_pos")
+    graph = _fullmap_get_graph(loc)
+    if not wp or graph is None:
+        return
+    try:
+        thr = float(CONFIG.get("realme_attack_min_conf", 0.30))
+        truth = _outer_class_dets(snap, REALME, thr)
+        truth = _realme_prior_filter(state, snap, truth, mm)
+        _src, rbox, _why, _used = _realme_resolve(state, snap, truth, thr, mm, False)
+        if rbox is None:
+            return
+        rx, ry = _box_center(rbox)
+        scale = float(state.get("combat_scale_used")
+                      or CONFIG.get("combat_screen_to_world", 1.0))
+        if not math.isfinite(scale) or scale <= 0:
+            scale = 1.0
+        wx0, wy0 = float(wp[0]), float(wp[1])
+        _cur_x = wx0
+        try:
+            _mc = _fullmap_get_motion(mm, state)
+            _fx = _mc._fine_x((wx0, wy0)) if _mc is not None else None
+            if (_fx is not None and math.isfinite(float(_fx))
+                    and abs(float(_fx) - wx0) <= 24.0):
+                _cur_x = float(_fx)
+        except Exception:
+            _cur_x = wx0
+        _map_viewport_monsters_to_world(
+            state, snap, mm, graph, loc, rx, ry, rbox, _cur_x, wy0, scale, now)
+    except Exception:
+        pass
+
+
+def _effective_attack_reach_px() -> float:
+    """读取当前生效的真实水平攻击前向距离（屏幕像素）。"""
+    if GROUP_ATTACK_ENABLED:
+        return max(10.0, float(GROUP_ATTACK_RANGE or 240.0))
+    fwd = float(ATTACK_RANGE.get("forward", 0.0) or 0.0)
+    if fwd > 0.0:
+        return fwd
+    lr = max(float(ATTACK_RANGE.get("left", 0.0) or 0.0),
+             float(ATTACK_RANGE.get("right", 0.0) or 0.0))
+    return lr if lr > 0.0 else 240.0
+
+
 def _fullmap_combat_decide(state, snap, mm, settings, now):
     """把主视口检测换到世界系并运行 P8；本函数只决策，不直接按键。"""
     state["combat_probe_filter"] = None
@@ -2121,6 +2280,7 @@ def _fullmap_combat_decide(state, snap, mm, settings, now):
     realme = meta.get("realme")
     if realme is None:
         return None
+    rbox = meta.get("realme_box")
     try:
         from fullmap_combat import CombatBrain, CombatDecision, WorldRect
         scale = float(CONFIG.get("combat_screen_to_world", 1.0))
@@ -2146,42 +2306,33 @@ def _fullmap_combat_decide(state, snap, mm, settings, now):
                 _cur_x = float(_fx)
         except Exception:
             _cur_x = wx0
+        state["combat_cur_x"] = _cur_x
         rx, ry = float(realme[0]), float(realme[1])
         pid = loc.get("platform_id")
+        _all_mobs, _live_by_pid, mapped_items = _map_viewport_monsters_to_world(
+            state, snap, mm, graph, loc, rx, ry, rbox, _cur_x, wy0, scale, now)
         world_monsters = []
-        all_world_mobs = []          # [[wx, wy_foot, pid]] 供画布实时红点叠加
-        live_mobs_by_pid = {}        # {pid: count} 供宏观 FSM 动态收益比加权
-        for cand in meta.get("candidate_list") or []:
-            mx, my = (float(cand["center"][0]), float(cand["center"][1]))
-            wx, wy = wx0 + (mx - rx) * scale, wy0 + (my - ry) * scale
-            nd = graph.node_at(wx, wy + 45.0, y_tol=90.0)
-            nd_id = int(nd.id) if nd is not None else None
-            all_world_mobs.append([round(wx, 1), round(wy + 45.0, 1), nd_id])
-            if nd_id is not None:
-                live_mobs_by_pid[nd_id] = live_mobs_by_pid.get(nd_id, 0) + 1
-            if pid is not None and (nd_id is None or nd_id != int(pid)):
+        probe_candidates = []
+        for item in mapped_items:
+            if not item["same_plat"]:
+                continue
+            mb = item["box"]
+            probe_candidates.append(item)
+            if _attack_blacklist_hit(state, mb) or _patrol_skip_hit(state, mb):
                 continue
             world_monsters.append({
-                "x": wx, "y": wy, "track_id": cand.get("track_id"),
-                "box": cand.get("box"), "screen_center": cand.get("center"),
+                "x": item["x"], "y": item["y"], "y_foot": item["y_foot"],
+                "track_id": item["track_id"], "box": mb,
+                "screen_center": item["screen_center"],
             })
         state["combat_world_monsters"] = world_monsters
         state["combat_world_monsters_pid"] = int(pid) if pid is not None else None
-        state["combat_all_world_mobs"] = all_world_mobs
-        state["combat_live_mobs_by_pid"] = live_mobs_by_pid
-        state["combat_live_mobs_at"] = float(now)
-        _fsm_live = state.get("fullmap_fsm")
-        if _fsm_live is not None and hasattr(_fsm_live, "note_live_mobs"):
-            try:
-                _fsm_live.note_live_mobs(live_mobs_by_pid, now=float(now))
-            except Exception:
-                pass
         fence_raw = settings.get("combat_fence")
         fence_configured = isinstance(fence_raw, dict) and bool(fence_raw)
         fence = WorldRect.from_dict(settings.get("combat_fence_world"))
         if fence_configured or pid is not None:
             allowed = set()
-            for monster in world_monsters:
+            for monster in probe_candidates:
                 if fence_configured and (fence is None or not fence.contains(monster["x"], monster["y"])):
                     continue
                 if monster.get("track_id") is not None:
@@ -2205,14 +2356,14 @@ def _fullmap_combat_decide(state, snap, mm, settings, now):
                 if lock and not (lock_keys & allowed):
                     state["attack_lock"] = None
                     _schedule_z_release(state, "电子围栏排除栏外锁定目标")
-        # 动态同步实际攻击范围到 CombatBrain 扫描线半径（与当前单体/群攻技能一致；留 10% 余量防 scale 误差）
-        _eff_px = (float(GROUP_ATTACK_RANGE or 240.0) if GROUP_ATTACK_ENABLED
-                   else float(ATTACK_RANGE.get("forward", 240.0) or 240.0))
+        # 动态同步真实攻击范围到 CombatBrain（留 10% 余量防 scale 误差，不再硬夹 ≥80px）
+        _eff_px = _effective_attack_reach_px()
         _eff_world_r = (
             min(600.0, max(24.0, _eff_px * float(scale) * 0.90))
             if (scale and float(scale) > 0)
             else float(CONFIG.get("combat_skill_radius_world_px", 240.0))
         )
+        state["combat_eff_world_r"] = _eff_world_r
         brain = state.get("combat_brain")
         if brain is None:
             brain = CombatBrain(
@@ -2231,12 +2382,9 @@ def _fullmap_combat_decide(state, snap, mm, settings, now):
                 _hm.radius = _eff_world_r
         node = graph.nodes.get(int(pid)) if pid is not None else None
         bounds = (node.x_min, node.x_max) if node is not None else None
-        # 视野盲区判据：candidate_list 为空只说明「屏幕内没有怪」，不等于
-        # 「平台清场」——超出识别区视野的平台段上可能有怪（YOLO 看不到）。
-        # 仅当整段平台 x 都落入识别区视野内（留 combat_visible_margin_px 余量）
-        # 才允许 visible_clear=True，否则交还巡逻（P8 返回 patrol），避免误触
-        # L3 折返 / L4 蹲点把角色送向盲区怪群。
-        _visible_clear = not bool(meta.get("candidate_list"))
+        # 视野盲区判据：同平台怪为空只说明「当前视野内本台无怪」，不等于「整台清场」——
+        # 仅当整段平台 x 都落入识别区视野内（留 combat_visible_margin_px 余量）才允许 visible_clear=True。
+        _visible_clear = not bool(world_monsters)
         if (_visible_clear and node is not None and wp is not None
                 and bool(CONFIG.get("combat_visible_check_enabled", True))):
             try:
@@ -2246,8 +2394,8 @@ def _fullmap_combat_decide(state, snap, mm, settings, now):
                     _vm = float(CONFIG.get("combat_visible_margin_px", 20.0) or 0.0)
                     _vx0 = float(_reg[0]) + _vm
                     _vx1 = float(_reg[0]) + float(_reg[2]) - _vm
-                    _slo = rx + (float(node.x_min) - wx0) / scale
-                    _shi = rx + (float(node.x_max) - wx0) / scale
+                    _slo = rx + (float(node.x_min) - _cur_x) / scale
+                    _shi = rx + (float(node.x_max) - _cur_x) / scale
                     _visible_clear = _slo >= _vx0 and _shi <= _vx1
                     if not _visible_clear:
                         _log_once_platform(
@@ -2268,20 +2416,44 @@ def _fullmap_combat_decide(state, snap, mm, settings, now):
             fence_configured=fence_configured,
             external_hold=bool(state.get("jc_suppress") or state.get("combat_external_hold")),
             visible_clear=_visible_clear)
+        # 单体/非聚怪模式（group_enemy_enabled=False）：
+        # 直接按「最近同台怪 + 适度攻击站距（不贴脸撞怪）」靠近开打，
+        # 不为了远处两只怪跳过眼前近怪，也不站在怪正中心吃碰撞伤害。
+        if (not CONFIG.get("group_enemy_enabled", False)
+                and decision.layer == "combat"
+                and decision.action in ("engage", "attack")
+                and world_monsters
+                and bounds is not None):
+            from fullmap_combat import legal_x_bounds
+            _lbounds = legal_x_bounds(
+                bounds, fence, float(CONFIG.get("combat_edge_margin_world_px", 25.0)))
+            _elig_m = [
+                m for m in world_monsters
+                if (not fence_configured) or (fence is not None and fence.contains(m["x"], m["y"]))
+            ]
+            if _elig_m and _lbounds is not None:
+                _fac = _known_facing(state)
+                def _single_cost(m):
+                    dx = float(m["x"]) - _cur_x
+                    turn_pen = 20.0 if (_fac == "left" and dx > 12.0) or (_fac == "right" and dx < -12.0) else 0.0
+                    return abs(dx) + turn_pen
+                _nearest = min(_elig_m, key=_single_cost)
+                _mx_n = float(_nearest["x"])
+                _dx_n = _mx_n - _cur_x
+                _standoff = min(max(18.0, _eff_world_r * 0.60), max(18.0, _eff_world_r - 10.0))
+                if abs(_dx_n) > _eff_world_r:
+                    _tgt_n = (_mx_n - _standoff) if _dx_n > 0.0 else (_mx_n + _standoff)
+                    _tgt_n = min(max(_tgt_n, _lbounds[0]), _lbounds[1])
+                    decision = CombatDecision(
+                        "engage", _tgt_n, "single_nearest_approach", "combat",
+                        1, 0, ())
+                else:
+                    decision = CombatDecision(
+                        "attack", _cur_x, "single_in_range", "combat",
+                        1, 1, ())
     except Exception as exc:
         _log_once_platform("combat_world_err", f"P8 世界战斗决策不可用：{type(exc).__name__}: {exc}")
         return None
-    # 设计文档 P8（V7）：聚怪总开关 group_enemy_enabled 关闭时，仅当当前位置已经能
-    # 打到怪（current_coverage > 0）才把 engage 降级为 attack（怪一进范围就直接打）；
-    # 若 current_coverage == 0（同台有可见怪但尚未进攻击框），保留 engage 走过去清掉，
-    # 避免被 _idle_no_target 判为无目标而漏怪换台。
-    if (decision.action == "engage"
-            and not CONFIG.get("group_enemy_enabled", False)
-            and int(decision.current_coverage) > 0):
-        decision = CombatDecision(
-            "attack", decision.target_x, decision.reason + "_group_disabled",
-            decision.layer, decision.coverage, decision.current_coverage,
-            decision.covered)
     state["fullmap_combat_decision"] = {
         "action": decision.action, "target_x": decision.target_x,
         "reason": decision.reason, "layer": decision.layer,
@@ -2369,22 +2541,79 @@ def _fullmap_combat_motion(state, snap, mm, settings, decided) -> bool:
     if hasattr(mc, "clear_cancel"):
         mc.clear_cancel()
     old_checker = mc.priority_interrupt_checker
-    # 聚怪途中不能因“第一只怪刚进攻击圈”就停车；人工/测谎/外部接管仍然最高优先级。
-    mc.priority_interrupt_checker = lambda: bool(
-        state.get("jc_suppress") or state.get("combat_external_hold"))
+    # 单体追怪或仅覆盖 1 只怪时：一旦怪物进入真实攻击盒立即停步开打，不再继续往前走撞怪；
+    # 只有开启群攻聚怪且确实在奔向多怪覆盖点（coverage > 1）时才屏蔽中途早停。
+    _allow_hit_interrupt = (
+        decision.action == "engage"
+        and not (bool(CONFIG.get("group_enemy_enabled", False))
+                 and int(getattr(decision, "coverage", 0) or 0) > 1)
+    )
+    _fence_raw_cm = settings.get("combat_fence") if isinstance(settings, dict) else None
+    _fence_on_cm = isinstance(_fence_raw_cm, dict) and bool(_fence_raw_cm)
+    _hit_interrupted = [False]
+
+    _scale_cm = max(1e-6, float(state.get("combat_scale_used")
+                                or CONFIG.get("combat_screen_to_world", 1.0)))
+
+    def _combat_walk_interrupt():
+        if state.get("jc_suppress") or state.get("combat_external_hold"):
+            return True
+        if not _allow_hit_interrupt:
+            return False
+        try:
+            _s_live = _snapshot()
+            _m_live = _minimap_snapshot()
+            if _s_live is None:
+                return False
+            if _fence_on_cm:
+                _flt = state.get("combat_probe_filter")
+                _fk = state.get("combat_probe_filter_key")
+            else:
+                _rthr_cm = float(CONFIG.get("realme_attack_min_conf", 0.30))
+                _rtruth_cm = _outer_class_dets(_s_live, REALME, _rthr_cm)
+                _rtruth_cm = _realme_prior_filter(state, _s_live, _rtruth_cm, _m_live)
+                _, _rbox_cm, _, _ = _realme_resolve(
+                    state, _s_live, _rtruth_cm, _rthr_cm, _m_live, False)
+                if _rbox_cm is not None and len(_rbox_cm) >= 4:
+                    _rfy = float(_rbox_cm[3])
+                    def _same_foot_flt(det):
+                        try:
+                            return abs(float(det.screen_xyxy[3]) - _rfy) * _scale_cm <= 52.0
+                        except (TypeError, ValueError, AttributeError, IndexError):
+                            return False
+                    _flt = _same_foot_flt
+                    _fk = ("engage_live_foot", getattr(_s_live, "seq", None))
+                else:
+                    _flt = None
+                    _fk = ("engage_live", getattr(_s_live, "seq", None))
+            if _attack_probe(_s_live, state, _m_live, False,
+                             monster_filter=_flt, filter_key=_fk)[0]:
+                _hit_interrupted[0] = True
+                return True
+        except Exception:
+            return False
+        return False
+
+    mc.priority_interrupt_checker = _combat_walk_interrupt
+    _dist_walk = abs(_eff_target - current_x)
+    # 距离 > 40px 用正常连续步速（避免 <=0.5 占空比小碎步追不上跳动的怪），近距微调才降速对齐
+    _walk_speed_scale = 1.0 if _dist_walk > 40.0 else 0.5
     try:
         ok = mc.walk_to_x(
             _eff_target, tolerance=tolerance,
             timeout_sec=float(CONFIG.get("combat_walk_timeout_s", 3.5)),
             platform_bounds=(node.x_min, node.x_max),
             safe_margin=edge_margin,
-            speed_scale=0.5, arrive_jitter_px=3.0)
+            speed_scale=_walk_speed_scale, arrive_jitter_px=3.0)
         state["combat_last_walk_ok"] = bool(ok)
     finally:
         mc.priority_interrupt_checker = old_checker
         _hard_release_move_keys(state, "P8 战斗走位收尾")
     _diag(f"[P8] {decision.action} target={_eff_target:.1f} "
           f"coverage={decision.current_coverage}/{decision.coverage} {decision.reason}")
+    if _hit_interrupted[0]:
+        # 怪已进真实攻击盒触发早停：不进 2s 走位冷却，立即把控制权交给下一帧 _attack_cycle 开打
+        return True
     _end_pos = mc._pos() if hasattr(mc, "_pos") else None
     _moved_px = abs(float(_end_pos[0]) - current_x) if _end_pos is not None else 0.0
     if not ok or _moved_px < 4.0:
