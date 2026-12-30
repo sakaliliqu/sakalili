@@ -2025,9 +2025,12 @@ def _combat_screen_group_delta(state, delta, meta):
                      if abs(float(c["center"][1]) - ry) <= dy_max]
             if not cands:
                 return delta
-        _fwd_r = float(ATTACK_RANGE.get("forward", 240) or 240)
-        radius = max(1.0, min(float(ATTACK_RANGE.get("left", _fwd_r) or _fwd_r),
-                              float(ATTACK_RANGE.get("right", _fwd_r) or _fwd_r)))
+        if GROUP_ATTACK_ENABLED:
+            radius = max(1.0, float(_effective_attack_reach_px()))
+        else:
+            _fwd_r = float(ATTACK_RANGE.get("forward", 240) or 240)
+            radius = max(1.0, min(float(ATTACK_RANGE.get("left", _fwd_r) or _fwd_r),
+                                  float(ATTACK_RANGE.get("right", _fwd_r) or _fwd_r)))
         plan = scanline_stand([float(c["center"][0]) for c in cands], radius,
                               current_x=rx,
                               center_bias=float(CONFIG.get("combat_center_bias", 0.35)))
@@ -2041,8 +2044,12 @@ def _combat_screen_group_delta(state, delta, meta):
     target = (float(plan.x), float(target_y))
     dx, dy = rx - target[0], ry - target[1]
     dist = math.hypot(dx, dy)
-    needs_move = abs(plan.x - rx) > max(0.0, float(
+    _screen_tol = max(0.0, float(
         CONFIG.get("combat_screen_arrive_tol_px", 18.0)))
+    needs_move = (
+        abs(plan.x - rx) > _screen_tol
+        and (plan.current_coverage == 0 or plan.coverage > plan.current_coverage)
+    )
     meta["target"] = target
     meta["dist"] = dist
     meta["combat_group"] = {"coverage": plan.coverage,
@@ -2422,6 +2429,7 @@ def _fullmap_combat_decide(state, snap, mm, settings, now):
         if (not CONFIG.get("group_enemy_enabled", False)
                 and decision.layer == "combat"
                 and decision.action in ("engage", "attack")
+                and decision.reason != "cliff_or_fence_pullback"
                 and world_monsters
                 and bounds is not None):
             from fullmap_combat import legal_x_bounds
@@ -2527,10 +2535,17 @@ def _fullmap_combat_motion(state, snap, mm, settings, decided) -> bool:
                     "ok": preview.ok, "x": preview.x, "reason": preview.reason}
                 return preview.ok
 
+            _tp_ignore_probe = bool(
+                getattr(decision, "reason", "") == "cliff_or_fence_pullback"
+                or (bool(CONFIG.get("group_enemy_enabled", False))
+                    and int(getattr(decision, "coverage", 0) or 0)
+                    > max(1, int(getattr(decision, "current_coverage", 0) or 0)))
+            )
             if _patrol_teleport_tick(
                     state, delta, (getattr(snap, "seq", None), getattr(mm, "seq", None)),
                     (stand_screen_x, float((meta.get("realme") or (0.0, 0.0))[1])),
-                    settings, landing_guard=_landing_guard):
+                    settings, landing_guard=_landing_guard,
+                    ignore_probe_hit=_tp_ignore_probe):
                 return True
         except Exception as exc:
             _log_once_platform("combat_tp_err", f"P8 瞬移预演不可用：{type(exc).__name__}: {exc}")
@@ -2545,6 +2560,7 @@ def _fullmap_combat_motion(state, snap, mm, settings, decided) -> bool:
     # 只有开启群攻聚怪且确实在奔向多怪覆盖点（coverage > 1）时才屏蔽中途早停。
     _allow_hit_interrupt = (
         decision.action == "engage"
+        and getattr(decision, "reason", "") != "cliff_or_fence_pullback"
         and not (bool(CONFIG.get("group_enemy_enabled", False))
                  and int(getattr(decision, "coverage", 0) or 0) > 1)
     )

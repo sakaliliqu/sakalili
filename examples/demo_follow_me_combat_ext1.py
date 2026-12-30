@@ -400,7 +400,8 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                         if (_dl_tp_margin_ok(safe_zones, me_cx, me_cy, dx_tp)
                                 and _patrol_teleport_tick(
                                     state, patrol_delta, getattr(mm, "seq", None),
-                                    patrol_meta.get("box"), settings)):
+                                    patrol_meta.get("box"), settings,
+                                    ignore_probe_hit=bool(state.get("patrol_group_move")))):
                             _dl_release_dirs(state)
                             return
                     _dl_release_dirs(state)

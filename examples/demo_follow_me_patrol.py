@@ -1669,7 +1669,8 @@ def _do_patrol_teleport(state, key, order, reason) -> bool:
 
 
 def _patrol_teleport_tick(state, delta, seq, target, settings,
-                          landing_guard=None) -> bool:
+                          landing_guard=None,
+                          ignore_probe_hit: bool = False) -> bool:
     """平台巡逻的瞬移接近；返回 True 表示本帧由瞬移流程接管。
 
     - 只在「瞬移完成 +60ms 后采集的新识别帧」上判定瞬移是否有效（P2-H7），
@@ -1682,7 +1683,7 @@ def _patrol_teleport_tick(state, delta, seq, target, settings,
         state["patrol_tp_pending"] = None
         return False
     probe = state.get("probe")
-    if probe and probe[0] and not state.get("jc_suppress"):
+    if not ignore_probe_hit and probe and probe[0] and not state.get("jc_suppress"):
         if state.get("patrol_tp_pending") is not None:
             _diag("攻击范围内已有怪物，取消待判定的瞬移")
             state["patrol_tp_pending"] = None
@@ -1880,7 +1881,8 @@ def _platform_patrol_tick(state, snap, mm, settings) -> None:
             f"距 realme {float(meta.get('dist') or 0.0):.0f}px，来源={meta.get('source')}")
     # 距离超过阈值时先走「方向键 + 瞬移键」接近；小于阈值/冷却中自动回落普通走位
     if _patrol_teleport_tick(state, delta, getattr(mm, "seq", None),
-                             target, settings):
+                             target, settings,
+                             ignore_probe_hit=group_move):
         return
     _platform_tick(state, snap, mm, settings, patrol_delta=delta)
 
@@ -3163,13 +3165,23 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                     decided = None
                     decision = None
                 state["combat_interrupt_ok"] = bool(_has_ready)
-                # 仅开启群攻聚怪且确实在奔向更高多怪覆盖点时才暂缓立刻出手；
-                # 单体/非聚怪模式或途经台逆向聚怪被拦截时，只要 _has_ready 为真就立刻停步开打。
-                _defer_for_aoe = bool(
+                # 仅当战斗走位未处冷却，且「悬崖/围栏安全拉回」或「开启聚怪正奔向更高多怪覆盖点」时
+                # 才暂缓立刻出手；走位冷却期内直接原地开打，避免 2s 既不走也不打的空窗。
+                _combat_motion_ready = float(now) >= float(
+                    state.get("combat_motion_cooldown_until") or 0.0)
+                _need_safe_pullback = bool(
                     decision is not None and decision.action == "engage"
-                    and bool(CONFIG.get("group_enemy_enabled", False))
-                    and int(getattr(decision, "coverage", 0) or 0)
-                    > max(1, int(getattr(decision, "current_coverage", 0) or 0))
+                    and getattr(decision, "reason", "") == "cliff_or_fence_pullback"
+                )
+                _defer_for_aoe = bool(
+                    _combat_motion_ready
+                    and decision is not None and decision.action == "engage"
+                    and (
+                        _need_safe_pullback
+                        or (bool(CONFIG.get("group_enemy_enabled", False))
+                            and int(getattr(decision, "coverage", 0) or 0)
+                            > max(1, int(getattr(decision, "current_coverage", 0) or 0)))
+                    )
                 )
                 if decision is not None and decision.layer == "external":
                     mc = _fullmap_get_motion(mm, state)
