@@ -1,0 +1,42 @@
+name: Apply Group Enemy Positioning Patch
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - refactor/split-monoliths
+    paths:
+      - ".github/workflows/apply-group-enemy-patch.yml"
+      - "tools/apply_group_enemy_patch.py"
+
+permissions:
+  contents: write
+
+jobs:
+  patch-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: refactor/split-monoliths
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Apply group enemy patch and run verification
+        run: python tools/apply_group_enemy_patch.py --verify
+
+      - name: Commit and push patched files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add examples/
+          if ! git diff --cached --quiet; then
+            git commit -m "fix(combat): fix group-enemy screen coverage/range, cooldown stall, teleport gate & cliff/fence pullback"
+            git push origin refactor/split-monoliths
+          else
+            echo "No changes to commit."
+          fi
