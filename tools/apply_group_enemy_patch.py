@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import argparse
 import math
-import os
 import py_compile
 import sys
 from pathlib import Path
@@ -59,7 +58,7 @@ PATCHES: dict[str, list[tuple[str, str, str]]] = {
     "examples/fullmap_combat.py": [
         (
             "cliff_or_fence_pullback",
-            """            need_move = (
+            '''            need_move = (
                 abs(plan.x - current_x) > self.arrive_tol
                 and (plan.current_coverage == 0 or plan.coverage > plan.current_coverage)
             )
@@ -69,8 +68,8 @@ PATCHES: dict[str, list[tuple[str, str, str]]] = {
             action = "attack" if not need_move else "engage"
             reason = ("scanline_in_range"
                       if (not need_move and abs(plan.x - current_x) > self.arrive_tol)
-                      else "scanline_center_biased")""",
-            """            outside_bounds = not (bounds[0] <= float(current_x) <= bounds[1])
+                      else "scanline_center_biased")''',
+            '''            outside_bounds = not (bounds[0] <= float(current_x) <= bounds[1])
             need_move = (
                 abs(plan.x - current_x) > self.arrive_tol
                 and (outside_bounds or plan.current_coverage == 0
@@ -85,55 +84,55 @@ PATCHES: dict[str, list[tuple[str, str, str]]] = {
             elif not need_move and abs(plan.x - current_x) > self.arrive_tol:
                 reason = "scanline_in_range"
             else:
-                reason = "scanline_center_biased"""",
+                reason = "scanline_center_biased"''',
         ),
     ],
     "examples/demo_follow_me_combat.py": [
         (
             "screen_group_use_group_attack_range",
-            """        _fwd_r = float(ATTACK_RANGE.get("forward", 240) or 240)
+            '''        _fwd_r = float(ATTACK_RANGE.get("forward", 240) or 240)
         radius = max(1.0, min(float(ATTACK_RANGE.get("left", _fwd_r) or _fwd_r),
-                              float(ATTACK_RANGE.get("right", _fwd_r) or _fwd_r)))""",
-            """        if GROUP_ATTACK_ENABLED:
+                              float(ATTACK_RANGE.get("right", _fwd_r) or _fwd_r)))''',
+            '''        if GROUP_ATTACK_ENABLED:
             radius = max(1.0, float(_effective_attack_reach_px()))
         else:
             _fwd_r = float(ATTACK_RANGE.get("forward", 240) or 240)
             radius = max(1.0, min(float(ATTACK_RANGE.get("left", _fwd_r) or _fwd_r),
-                                  float(ATTACK_RANGE.get("right", _fwd_r) or _fwd_r)))""",
+                                  float(ATTACK_RANGE.get("right", _fwd_r) or _fwd_r)))''',
         ),
         (
             "screen_group_coverage_delta_check",
-            """    needs_move = abs(plan.x - rx) > max(0.0, float(
-        CONFIG.get("combat_screen_arrive_tol_px", 18.0)))""",
-            """    _screen_tol = max(0.0, float(
+            '''    needs_move = abs(plan.x - rx) > max(0.0, float(
+        CONFIG.get("combat_screen_arrive_tol_px", 18.0)))''',
+            '''    _screen_tol = max(0.0, float(
         CONFIG.get("combat_screen_arrive_tol_px", 18.0)))
     needs_move = (
         abs(plan.x - rx) > _screen_tol
         and (plan.current_coverage == 0 or plan.coverage > plan.current_coverage)
-    )""",
+    )''',
         ),
         (
             "preserve_pullback_in_single_mode",
-            """        if (not CONFIG.get("group_enemy_enabled", False)
+            '''        if (not CONFIG.get("group_enemy_enabled", False)
                 and decision.layer == "combat"
                 and decision.action in ("engage", "attack")
                 and world_monsters
-                and bounds is not None):""",
-            """        if (not CONFIG.get("group_enemy_enabled", False)
+                and bounds is not None):''',
+            '''        if (not CONFIG.get("group_enemy_enabled", False)
                 and decision.layer == "combat"
                 and decision.action in ("engage", "attack")
                 and decision.reason != "cliff_or_fence_pullback"
                 and world_monsters
-                and bounds is not None):""",
+                and bounds is not None):''',
         ),
         (
             "motion_teleport_ignore_probe_hit",
-            """            if _patrol_teleport_tick(
+            '''            if _patrol_teleport_tick(
                     state, delta, (getattr(snap, "seq", None), getattr(mm, "seq", None)),
                     (stand_screen_x, float((meta.get("realme") or (0.0, 0.0))[1])),
                     settings, landing_guard=_landing_guard):
-                return True""",
-            """            _tp_ignore_probe = bool(
+                return True''',
+            '''            _tp_ignore_probe = bool(
                 getattr(decision, "reason", "") == "cliff_or_fence_pullback"
                 or (bool(CONFIG.get("group_enemy_enabled", False))
                     and int(getattr(decision, "coverage", 0) or 0)
@@ -144,81 +143,81 @@ PATCHES: dict[str, list[tuple[str, str, str]]] = {
                     (stand_screen_x, float((meta.get("realme") or (0.0, 0.0))[1])),
                     settings, landing_guard=_landing_guard,
                     ignore_probe_hit=_tp_ignore_probe):
-                return True""",
+                return True''',
         ),
         (
             "motion_allow_hit_interrupt_respect_pullback",
-            """    _allow_hit_interrupt = (
+            '''    _allow_hit_interrupt = (
         decision.action == "engage"
         and not (bool(CONFIG.get("group_enemy_enabled", False))
                  and int(getattr(decision, "coverage", 0) or 0) > 1)
-    )""",
-            """    _allow_hit_interrupt = (
+    )''',
+            '''    _allow_hit_interrupt = (
         decision.action == "engage"
         and getattr(decision, "reason", "") != "cliff_or_fence_pullback"
         and not (bool(CONFIG.get("group_enemy_enabled", False))
                  and int(getattr(decision, "coverage", 0) or 0) > 1)
-    )""",
+    )''',
         ),
     ],
     "examples/demo_follow_me_patrol.py": [
         (
             "teleport_tick_ignore_probe_hit_param",
-            """def _patrol_teleport_tick(state, delta, seq, target, settings,
+            '''def _patrol_teleport_tick(state, delta, seq, target, settings,
                           landing_guard=None) -> bool:
-    \"\"\"平台巡逻的瞬移接近；返回 True 表示本帧由瞬移流程接管。
+    """平台巡逻的瞬移接近；返回 True 表示本帧由瞬移流程接管。
 
     - 只在「瞬移完成 +60ms 后采集的新识别帧」上判定瞬移是否有效（P2-H7），
       避免异步检测线程刚吐出的瞬移前旧帧误判撞墙/反向拉回；
     - 触发条件：距离 > 阈值、无 jc 抑制、冷却已过、未在退避期；
     - 触发后清空定位/怪物追踪缓存并等新鲜帧再决策。
-    \"\"\"
+    """
     enabled, threshold, order = _patrol_teleport_conf(settings)
     if not enabled or threshold <= 0:
         state["patrol_tp_pending"] = None
         return False
     probe = state.get("probe")
-    if probe and probe[0] and not state.get("jc_suppress"):""",
-            """def _patrol_teleport_tick(state, delta, seq, target, settings,
+    if probe and probe[0] and not state.get("jc_suppress"):''',
+            '''def _patrol_teleport_tick(state, delta, seq, target, settings,
                           landing_guard=None,
                           ignore_probe_hit: bool = False) -> bool:
-    \"\"\"平台巡逻的瞬移接近；返回 True 表示本帧由瞬移流程接管。
+    """平台巡逻的瞬移接近；返回 True 表示本帧由瞬移流程接管。
 
     - 只在「瞬移完成 +60ms 后采集的新识别帧」上判定瞬移是否有效（P2-H7），
       避免异步检测线程刚吐出的瞬移前旧帧误判撞墙/反向拉回；
     - 触发条件：距离 > 阈值、无 jc 抑制、冷却已过、未在退避期；
     - 触发后清空定位/怪物追踪缓存并等新鲜帧再决策。
-    \"\"\"
+    """
     enabled, threshold, order = _patrol_teleport_conf(settings)
     if not enabled or threshold <= 0:
         state["patrol_tp_pending"] = None
         return False
     probe = state.get("probe")
-    if not ignore_probe_hit and probe and probe[0] and not state.get("jc_suppress"):""",
+    if not ignore_probe_hit and probe and probe[0] and not state.get("jc_suppress"):''',
         ),
         (
             "platform_patrol_tp_ignore_probe_when_grouping",
-            """    # 距离超过阈值时先走「方向键 + 瞬移键」接近；小于阈值/冷却中自动回落普通走位
+            '''    # 距离超过阈值时先走「方向键 + 瞬移键」接近；小于阈值/冷却中自动回落普通走位
     if _patrol_teleport_tick(state, delta, getattr(mm, "seq", None),
                              target, settings):
-        return""",
-            """    # 距离超过阈值时先走「方向键 + 瞬移键」接近；小于阈值/冷却中自动回落普通走位
+        return''',
+            '''    # 距离超过阈值时先走「方向键 + 瞬移键」接近；小于阈值/冷却中自动回落普通走位
     if _patrol_teleport_tick(state, delta, getattr(mm, "seq", None),
                              target, settings,
                              ignore_probe_hit=group_move):
-        return""",
+        return''',
         ),
         (
             "patrol_tick_defer_for_aoe_cooldown_and_pullback",
-            """                # 仅开启群攻聚怪且确实在奔向更高多怪覆盖点时才暂缓立刻出手；
+            '''                # 仅开启群攻聚怪且确实在奔向更高多怪覆盖点时才暂缓立刻出手；
                 # 单体/非聚怪模式或途经台逆向聚怪被拦截时，只要 _has_ready 为真就立刻停步开打。
                 _defer_for_aoe = bool(
                     decision is not None and decision.action == "engage"
                     and bool(CONFIG.get("group_enemy_enabled", False))
                     and int(getattr(decision, "coverage", 0) or 0)
                     > max(1, int(getattr(decision, "current_coverage", 0) or 0))
-                )""",
-            """                # 仅当战斗走位未处冷却，且「悬崖/围栏安全拉回」或「开启聚怪正奔向更高多怪覆盖点」时
+                )''',
+            '''                # 仅当战斗走位未处冷却，且「悬崖/围栏安全拉回」或「开启聚怪正奔向更高多怪覆盖点」时
                 # 才暂缓立刻出手；走位冷却期内直接原地开打，避免 2s 既不走也不打的空窗。
                 _combat_motion_ready = float(now) >= float(
                     state.get("combat_motion_cooldown_until") or 0.0)
@@ -235,25 +234,25 @@ PATCHES: dict[str, list[tuple[str, str, str]]] = {
                             and int(getattr(decision, "coverage", 0) or 0)
                             > max(1, int(getattr(decision, "current_coverage", 0) or 0)))
                     )
-                )""",
+                )''',
         ),
     ],
     "examples/demo_follow_me_combat_ext1.py": [
         (
             "dual_layer_tp_ignore_probe_when_grouping",
-            """                        if (_dl_tp_margin_ok(safe_zones, me_cx, me_cy, dx_tp)
+            '''                        if (_dl_tp_margin_ok(safe_zones, me_cx, me_cy, dx_tp)
                                 and _patrol_teleport_tick(
                                     state, patrol_delta, getattr(mm, "seq", None),
                                     patrol_meta.get("box"), settings)):
                             _dl_release_dirs(state)
-                            return""",
-            """                        if (_dl_tp_margin_ok(safe_zones, me_cx, me_cy, dx_tp)
+                            return''',
+            '''                        if (_dl_tp_margin_ok(safe_zones, me_cx, me_cy, dx_tp)
                                 and _patrol_teleport_tick(
                                     state, patrol_delta, getattr(mm, "seq", None),
                                     patrol_meta.get("box"), settings,
                                     ignore_probe_hit=bool(state.get("patrol_group_move")))):
                             _dl_release_dirs(state)
-                            return""",
+                            return''',
         ),
     ],
 }
