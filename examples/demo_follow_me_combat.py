@@ -2109,6 +2109,7 @@ def _fullmap_combat_decide(state, snap, mm, settings, now):
     state["combat_probe_filter"] = None
     state["combat_probe_filter_key"] = None
     state["combat_world_monsters"] = []      # 本帧同平台怪（世界坐标），供 attack→engage 靠近用
+    state["combat_world_monsters_pid"] = None
     if not CONFIG.get("combat_brain_enabled", True) or snap is None or mm is None:
         return None
     loc = getattr(mm, "locator", None) or {}
@@ -2165,6 +2166,7 @@ def _fullmap_combat_decide(state, snap, mm, settings, now):
                 "box": cand.get("box"), "screen_center": cand.get("center"),
             })
         state["combat_world_monsters"] = world_monsters
+        state["combat_world_monsters_pid"] = int(pid) if pid is not None else None
         state["combat_all_world_mobs"] = all_world_mobs
         state["combat_live_mobs_by_pid"] = live_mobs_by_pid
         state["combat_live_mobs_at"] = float(now)
@@ -2203,11 +2205,11 @@ def _fullmap_combat_decide(state, snap, mm, settings, now):
                 if lock and not (lock_keys & allowed):
                     state["attack_lock"] = None
                     _schedule_z_release(state, "电子围栏排除栏外锁定目标")
-        # 动态同步实际攻击范围到 CombatBrain 扫描线半径（与当前单体/群攻技能一致）
+        # 动态同步实际攻击范围到 CombatBrain 扫描线半径（与当前单体/群攻技能一致；留 10% 余量防 scale 误差）
         _eff_px = (float(GROUP_ATTACK_RANGE or 240.0) if GROUP_ATTACK_ENABLED
                    else float(ATTACK_RANGE.get("forward", 240.0) or 240.0))
         _eff_world_r = (
-            min(600.0, max(80.0, _eff_px * float(scale)))
+            min(600.0, max(24.0, _eff_px * float(scale) * 0.90))
             if (scale and float(scale) > 0)
             else float(CONFIG.get("combat_skill_radius_world_px", 240.0))
         )
@@ -2225,6 +2227,8 @@ def _fullmap_combat_decide(state, snap, mm, settings, now):
             state["combat_brain"] = brain
         else:
             brain.radius = _eff_world_r
+            for _hm in brain.heatmaps.values():
+                _hm.radius = _eff_world_r
         node = graph.nodes.get(int(pid)) if pid is not None else None
         bounds = (node.x_min, node.x_max) if node is not None else None
         # 视野盲区判据：candidate_list 为空只说明「屏幕内没有怪」，不等于

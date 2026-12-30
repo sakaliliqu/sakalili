@@ -302,13 +302,16 @@ class PlatformPatrolFSM:
         self._pid_wait_since = None
         self._pid_wait_logged = False   # 未知等待期只打一次阶段日志，快速重试轮次静默
         self.last_verify = {}
+        self._arrived_count = 0
         self.log("[全图·阶段] %s · 黄点锁位/平台追踪启动" % PatrolPhase.OBSERVE.value)
 
-    def note_live_mobs(self, counts_by_pid, now=None) -> None:
+    def note_live_mobs(self, counts_by_pid, now=None, replace: bool = True) -> None:
         """写入视野内 YOLO 映射到拓扑平台的实时活怪数（供宏观选台优先响应）。"""
         if not isinstance(counts_by_pid, dict):
             return
         t = float(self._clock() if now is None else now)
+        if replace:
+            self._live_mobs.clear()
         for k, v in counts_by_pid.items():
             try:
                 pid = int(k)
@@ -317,7 +320,7 @@ class PlatformPatrolFSM:
                 continue
             if cnt > 0:
                 self._live_mobs[pid] = (cnt, t)
-            elif pid in self._live_mobs:
+            else:
                 self._live_mobs.pop(pid, None)
 
     def note_platform_mobs(self, pid: int, seen_count: int,
@@ -329,9 +332,14 @@ class PlatformPatrolFSM:
         except (TypeError, ValueError):
             return
         t = float(self._clock() if now is None else now)
-        prev = self.mob_ema.get(pid)
+        nd = self.graph.nodes.get(pid) if getattr(self.graph, "nodes", None) else None
+        if getattr(self.graph, "has_life_data", False):
+            prior = float(getattr(nd, "spawn_count", 0) or 0) if nd is not None else 0.0
+        else:
+            prior = 1.0
+        prev = self.mob_ema.get(pid, prior)
         alpha = 0.35
-        self.mob_ema[pid] = float(cnt) if prev is None else (1.0 - alpha) * float(prev) + alpha * float(cnt)
+        self.mob_ema[pid] = (1.0 - alpha) * float(prev) + alpha * float(cnt)
         if visited_complete:
             self.last_visit_at[pid] = t
             self.obs_visits[pid] = int(self.obs_visits.get(pid, 0)) + 1
@@ -764,12 +772,8 @@ class PlatformPatrolFSM:
             _blocked = self._blocked_pids()
             if _blocked:
                 pool = [p for p in pool if p not in _blocked]
-            # 自动过滤死胡同（零出边）/无怪/过窄平台（仅未设手动白名单时生效，路径仍可借道）
+            # 自动过滤无怪/死胡同（零出边）/过窄平台（仅未设手动白名单时生效，路径仍可借道）
             if allowed is None and pool:
-                if hasattr(self.graph, "get_outgoing_edges"):
-                    non_dead = [p for p in pool if self.graph.get_outgoing_edges(p)]
-                    if non_dead:
-                        pool = non_dead
                 if getattr(self.graph, "has_life_data", False):
                     spawn_pool = [
                         p for p in pool
@@ -778,7 +782,12 @@ class PlatformPatrolFSM:
                     ]
                     if spawn_pool:
                         pool = spawn_pool
-                elif self.min_platform_width_px > 0.0:
+                if hasattr(self.graph, "get_outgoing_edges"):
+                    non_dead = [p for p in pool if self.graph.get_outgoing_edges(p)]
+                    if non_dead:
+                        pool = non_dead
+                if (not getattr(self.graph, "has_life_data", False)
+                        and self.min_platform_width_px > 0.0):
                     wide_pool = []
                     for p in pool:
                         nd = self.graph.nodes.get(p)
@@ -825,13 +834,18 @@ class PlatformPatrolFSM:
                 if candidates:
                     self._whitelist_stay_logged = False
                 if not candidates:
-                    if allowed is not None and (not pool or (len(pool) == 1 and pid in pool)):
-                        # 只勾了当前这一台且当前就在该台上：原地驻留（每 3s 复检一次勾选）
+                    if ((len(pool) == 1 and pid in pool)
+                            or (allowed is not None and not pool)):
+                        # 仅剩当前这一台（勾选单台或全图仅此一台刷怪）且当前就在该台上：原地驻留 3s 后复检
                         self.dwell_until = self._clock() + 3.0
                         if not self._whitelist_stay_logged:
                             self._whitelist_stay_logged = True
-                            self._set_phase(PatrolPhase.DWELLING,
-                                            "勾选平台仅 %d 个，原地驻留 3s" % len(pool))
+                            _stay_msg = (
+                                "勾选平台仅 %d 个，原地驻留 3s" % len(pool)
+                                if allowed is not None
+                                else "刷怪目标平台仅当前 P%d，原地驻留 3s" % pid
+                            )
+                            self._set_phase(PatrolPhase.DWELLING, _stay_msg)
                         else:
                             self.phase = PatrolPhase.DWELLING
                             self.phase_at = self._clock()
@@ -885,6 +899,7 @@ class PlatformPatrolFSM:
                                     "无可达未访问平台，%.1fs 后重选" % _backoff)
                     return
                 _metric, self.target_pid, path = pick
+                self.visited.discard(int(self.target_pid))
                 self.saved_target_pid = int(self.target_pid)
                 self.saved_path = list(path)
         self.path = list(path)
@@ -1338,6 +1353,7 @@ class PlatformPatrolFSM:
             self._enter_recover("ARRIVED 平台与待验证目标不一致", count_edge=False)
             return
         self.visited.add(pid)
+        self._arrived_count += 1
         now = float(self._clock())
         self.last_visit_at[pid] = now
         if pending and pending.get("key"):

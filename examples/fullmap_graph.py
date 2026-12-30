@@ -118,6 +118,29 @@ def normalize_map_id(map_id) -> str:
     return s
 
 
+def _as_bool(val) -> bool:
+    """严格解析地图 JSON 中的布尔/数字/字符串标记，避免 '0'/'false' 被 bool() 误判为 True。"""
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return False
+    if isinstance(val, (int, float)):
+        return bool(val) and math.isfinite(float(val))
+    if isinstance(val, str):
+        return val.strip().lower() not in ("", "0", "false", "no", "off", "none", "null")
+    return bool(val)
+
+
+def _same_map_id(a, b) -> bool:
+    """按归一化口径比较两个 map_id（兼容 '000040001' 与 '40001'），拒绝 None/空串误匹配。"""
+    if a is None or b is None:
+        return False
+    sa, sb = str(a).strip(), str(b).strip()
+    if not sa or not sb:
+        return False
+    return sa == sb or normalize_map_id(sa) == normalize_map_id(sb)
+
+
 def map_id_filename_candidates(map_id) -> List[str]:
     """同时兼容旧格式 '<id>.json' 与 sakaliliqu/map 的 9 位零填充 '<id:09d>.json'。"""
     s = str(map_id or "").strip()
@@ -266,7 +289,7 @@ class PlatformNode:
             x1, x2 = float(ln["x1"]), float(ln["x2"])
             if min(x1, x2) - 1e-6 <= x <= max(x1, x2) + 1e-6:
                 matched = True
-                if ln.get("forbidFallDown"):
+                if _as_bool(ln.get("forbidFallDown")):
                     return True
         return False if matched else self.forbid_fall_down
 
@@ -942,8 +965,16 @@ class PlatformGraphBuilder:
         for m in mobs:
             if not isinstance(m, dict):
                 continue
-            if m.get("hide") in (1, True, "1", "true", "True"):
+            if _as_bool(m.get("hide")):
                 continue
+            try:
+                mt = float(m.get("mobTime", 0) or 0)
+            except (TypeError, ValueError):
+                mt = 0.0
+            if not math.isfinite(mt):
+                mt = 0.0
+            if mt < 0.0:
+                continue  # mobTime < 0 为一次性/不重生任务怪，不计入常规刷怪点与冷却
             nd: Optional[PlatformNode] = None
             fh_raw = m.get("fh")
             if fh_raw is not None:
@@ -958,6 +989,10 @@ class PlatformGraphBuilder:
                 fy = float(my) if my is not None else None
             except (TypeError, ValueError):
                 fx = fy = None
+            if fx is not None and not math.isfinite(fx):
+                fx = None
+            if fy is not None and not math.isfinite(fy):
+                fy = None
             if nd is None and fx is not None and fy is not None:
                 best_d = None
                 for cand in nodes:
@@ -974,11 +1009,19 @@ class PlatformGraphBuilder:
             nd.spawn_count += 1
             px = fx if fx is not None else 0.5 * (float(nd.x_min) + float(nd.x_max))
             py = float(nd.surface_y_at(px))
+            if not math.isfinite(py):
+                py = float(nd.y)
             nd.spawn_points.append((round(px, 1), round(py, 1)))
             rx0, rx1 = m.get("rx0"), m.get("rx1")
             try:
-                lo_x = max(float(nd.x_min), min(float(nd.x_max), float(rx0))) if rx0 is not None else px
-                hi_x = max(float(nd.x_min), min(float(nd.x_max), float(rx1))) if rx1 is not None else px
+                _r0 = float(rx0) if rx0 is not None else px
+                _r1 = float(rx1) if rx1 is not None else px
+                if not math.isfinite(_r0):
+                    _r0 = px
+                if not math.isfinite(_r1):
+                    _r1 = px
+                lo_x = max(float(nd.x_min), min(float(nd.x_max), _r0))
+                hi_x = max(float(nd.x_min), min(float(nd.x_max), _r1))
                 if lo_x > hi_x:
                     lo_x, hi_x = hi_x, lo_x
             except (TypeError, ValueError):
@@ -988,15 +1031,16 @@ class PlatformGraphBuilder:
             else:
                 nd.spawn_x_range = (min(nd.spawn_x_range[0], lo_x),
                                     max(nd.spawn_x_range[1], hi_x))
-            try:
-                mt = float(m.get("mobTime", 0) or 0)
-            except (TypeError, ValueError):
-                mt = 0.0
-            respawn_acc[nd.id].append(mt if mt > 0.0 else base_respawn_s)
+            eff_mt = min(mt, 60.0) if mt > 0.0 else base_respawn_s
+            respawn_acc[nd.id].append(eff_mt)
         for nd in nodes:
             vals = respawn_acc.get(nd.id)
             if vals:
-                nd.respawn_s = round(sum(vals) / len(vals), 2)
+                svals = sorted(vals)
+                mid_i = len(svals) // 2
+                med = (svals[mid_i] if (len(svals) % 2 == 1)
+                       else 0.5 * (svals[mid_i - 1] + svals[mid_i]))
+                nd.respawn_s = round(med, 2)
         return True, mob_rate
 
     def _merge_short_platforms(self, nodes: List[PlatformNode],
@@ -1032,7 +1076,7 @@ class PlatformGraphBuilder:
                     host.foothold_ids = list(host.foothold_ids) + list(nd.foothold_ids)
                     host.raw_lines = list(host.raw_lines) + list(nd.raw_lines)
                     host.forbid_fall_down = bool(host.raw_lines) and all(
-                        bool(ln.get("forbidFallDown")) for ln in host.raw_lines)
+                        _as_bool(ln.get("forbidFallDown")) for ln in host.raw_lines)
                     work.pop(idx)
                     merged_any = True
                     break
@@ -1050,7 +1094,7 @@ class PlatformGraphBuilder:
         """
         out: List[List[dict]] = []
         for f in raw:
-            if not isinstance(f, dict) or f.get("is_wall") is True:
+            if not isinstance(f, dict) or _as_bool(f.get("is_wall")):
                 continue
             try:
                 if abs(float(f["x2"]) - float(f["x1"])) < 2.0:
@@ -1076,7 +1120,7 @@ class PlatformGraphBuilder:
                 xs += [x1, x2]
                 ys += [y1, y2]
                 ln = {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
-                if f.get("forbidFallDown"):
+                if _as_bool(f.get("forbidFallDown")):
                     ln["forbidFallDown"] = True
                 lines.append(ln)
                 if "id" in f and f["id"] is not None:
@@ -1110,7 +1154,7 @@ class PlatformGraphBuilder:
         for x_min, x_max, y, lines, fh_ids in groups:
             if x_max - x_min < 1:
                 continue
-            forbid_all = bool(lines) and all(bool(ln.get("forbidFallDown")) for ln in lines)
+            forbid_all = bool(lines) and all(_as_bool(ln.get("forbidFallDown")) for ln in lines)
             nodes.append(PlatformNode(
                 id=len(nodes) + 1, x_min=x_min, x_max=x_max, y=y,
                 foothold_ids=fh_ids, raw_lines=lines,
@@ -1256,7 +1300,7 @@ class PlatformGraphBuilder:
                 bot = int(max(ld["y1"], ld["y2"]))
             except (KeyError, TypeError, ValueError):
                 continue
-            is_lad = bool(ld.get("l")) if "l" in ld else (str(ld.get("kind", "")).lower() == "ladder")
+            is_lad = _as_bool(ld.get("l")) if "l" in ld else (str(ld.get("kind", "")).lower() == "ladder")
             node = LadderRopeNode(id=i + 1, x=x, y1=top, y2=bot,
                                   is_ladder=is_lad)
             # 文档 04 §4.3：梯绳 X 必须落在平台 [x_min, x_max] 之间（不加外扩），
@@ -2004,7 +2048,8 @@ def _file_signature(path):
 # 4（2026-12-17 #37）：上升侧跳加「过沿高度」约束；回滚 #34 误删的 gap=0 上升边
 # 5（2026-12-20）：合并节点 y 取 raw_lines 竖直中点；104030001 两条连续斜坡合并
 # 6（2026-12-30）：实机耗时秒数标定边权 + sakaliliqu/map 双格式(foothold/ladderRope/portal/life.mobs/forbidFallDown) + 位置感知 Dijkstra
-TOPOLOGY_RULES_VERSION = 6
+# 7（2026-12-30）：Boss mobTime 中位数截断 + 严格字符串布尔解析(_as_bool) + 9位/5位 map_id 缓存一致性修复
+TOPOLOGY_RULES_VERSION = 7
 
 
 def topology_source_signature(map_path, calibration_path=None, wz_signature=None,
@@ -2058,11 +2103,11 @@ def cache_is_current(payload, map_id, merge_short_platforms, signature,
     except (TypeError, ValueError):
         return False
     return bool(
-        str(payload.get("map_id")) == str(map_id)
+        _same_map_id(payload.get("map_id"), map_id)
         and bool(payload.get("merge_short_platforms")) == bool(merge_short_platforms)
         and bool(payload.get("enable_teleport")) == bool(enable_teleport)
         and cached_tp == want_tp
-        and str(graph.get("map_id")) == str(map_id)
+        and _same_map_id(graph.get("map_id"), map_id)
         and graph.get("source_signature") == signature
         and payload.get("source_signature") == signature
     )
@@ -2103,6 +2148,7 @@ def load_or_build_topology(map_id, map_path, cache_dir,
             enable_teleport=enable_teleport,
             teleport_distance_px=teleport_distance_px,
             merge_short_platforms=bool(merge_short_platforms)).build(data)
+        graph.map_id = mid
         calibrations = _read_json_file(calibration_path) if calibration_path else None
         graph_dict = graph.to_cache_dict(
             data, merge_short_platforms, enable_teleport, signature, calibrations,

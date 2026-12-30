@@ -2228,6 +2228,240 @@ def _test_three_tier_patrol_upgrade() -> None:
     print("[PASS] regression: 3-tier patrol upgrade (dual-schema/Dijkstra/clamp/macro-score/transit/CombatBrain/canvas-overlay)")
 
 
+def _test_review_p0_p1_fixes() -> None:
+    """审查报告 P0-1~P0-3 & P1-1~P1-3 离线回归测试。"""
+    import ast
+    import json
+    import tempfile
+    import types
+    import fullmap_graph as fg
+    import fullmap_motion as fm
+    import fullmap_combat as fc
+
+    # --- P0-1: JUMP_UP / DOWN_JUMP 窗外走位必须停在触发窗内（含 16px 量化与拟人抖动） + 取消前不发跳键 ---
+    for q_val, hum in ((0.0, None), (16.0, None), (16.0, lambda s: s)):
+        pos = [10.0, 100.0]
+        t_sim = [0.0]
+        held = [None]
+        events = []
+
+        class _SimDrv(fm.MockDriver):
+            def key_down(self, k):
+                super().key_down(k)
+                if k in ("left", "right"):
+                    held[0] = k
+                else:
+                    events.append((k, pos[0]))
+
+            def key_up(self, k):
+                super().key_up(k)
+                if held[0] == k:
+                    held[0] = None
+
+        def _sim_sleep(dt):
+            t_sim[0] += dt
+            if held[0] == "right":
+                pos[0] += 125.0 * dt
+            elif held[0] == "left":
+                pos[0] -= 125.0 * dt
+
+        drv = _SimDrv()
+        mc = fm.MotionController(
+            drv, lambda: (pos[0], pos[1]), clock=lambda: t_sim[0], sleep=_sim_sleep,
+            get_quantum=(lambda q=q_val: q) if q_val > 0 else None,
+            humanize_hold=hum,
+        )
+        e_dj = fg.PlatformEdge(
+            1, 2, fg.ACT_DOWN_JUMP, cost=1.1,
+            trigger_x=250.0, trigger_x_range=(100.0, 400.0), target_y=250.0,
+        )
+        mc.down_jump = lambda **_kw: (events.append(("dj", pos[0])), True)[1]
+        for sx in (10.0, 95.0, 500.0, 405.0):
+            pos[0] = sx
+            events.clear()
+            assert mc.execute_edge(e_dj) is True
+            assert 100.0 <= events[-1][1] <= 400.0, f"P0-1 DOWN_JUMP outside [100,400] at {events[-1][1]} (q={q_val})"
+            assert not drv.pressed
+        if q_val == 0.0:
+            pos[0] = 10.0
+            events.clear()
+            e_ju = fg.PlatformEdge(2, 1, fg.ACT_JUMP_UP, cost=1.0, trigger_x_range=(100.0, 120.0), target_y=50.0)
+            assert mc.execute_edge(e_ju) is True
+            assert 100.0 <= events[0][1] <= 120.0, f"P0-1 narrow JUMP_UP outside [100,120]: {events[0][1]}"
+            assert not drv.pressed
+            pos[0] = 110.0
+            events.clear()
+            mc.request_cancel()
+            assert mc.execute_edge(e_ju) is False and not events
+            mc.clear_cancel()
+
+    # --- P0-3: note_live_mobs 清空已清台 + 活怪重访多跳目标在过路台不丢失 ---
+    g3 = fg.PlatformGraphBuilder(merge_gap=5).build({
+        "id": "000088888",
+        "info": {"mobRate": 1.0},
+        "foothold": [
+            {"id": 1, "x1": 0, "y1": 200, "x2": 300, "y2": 200},
+            {"id": 2, "x1": 310, "y1": 200, "x2": 600, "y2": 200},
+            {"id": 3, "x1": 610, "y1": 200, "x2": 950, "y2": 200},
+            {"id": 4, "x1": 0, "y1": 140, "x2": 300, "y2": 140},
+        ],
+        "ladderRope": [], "portal": [],
+        "life": {"mobs": [
+            {"id": "1", "x": 100, "cy": 200, "fh": 1, "rx0": 20, "rx1": 280, "mobTime": 0},
+            {"id": "1", "x": 700, "cy": 200, "fh": 3, "rx0": 650, "rx1": 900, "mobTime": 0},
+            {"id": "1", "x": 100, "cy": 140, "fh": 4, "rx0": 20, "rx1": 280, "mobTime": 0},
+        ]},
+    })
+    p1 = g3.node_at(150, 200, 5).id
+    p2 = g3.node_at(450, 200, 5).id
+    p3 = g3.node_at(780, 200, 5).id
+    p4 = g3.node_at(150, 140, 5).id
+    clk = [100.0]
+    fsm3 = fm.PlatformPatrolFSM(
+        g3, fm.MotionController(fm.MockDriver(), lambda: (150.0, 200.0), sleep=lambda _s: None),
+        clock=lambda: clk[0], dwell_sampler=lambda: 0.0, target_rng=lambda lo, hi: lo,
+    )
+    fsm3.note_live_mobs({p4: 4}, now=100.0)
+    fsm3.note_live_mobs({}, now=100.5)
+    assert fsm3._query_live_mobs(100.6) == {}, "P0-3 note_live_mobs({}) must clear stale mobs"
+    clk[0] = 200.0
+    fsm3.visited = {p1, p3}
+    fsm3.last_visit_at = {p1: 199.0, p3: 190.0, p4: 199.0}
+    fsm3.note_live_mobs({p3: 5}, now=200.0)
+    fsm3._observe({"platform_id": p1, "world_pos": (150.0, 200.0)})
+    fsm3._plan()
+    assert fsm3.target_pid == p3 and fsm3.saved_target_pid == p3
+    clk[0] = 202.0
+    fsm3.pending = {"to": p2, "edge": fsm3.path[0]}
+    fsm3.last_verify = {"pid": p2}
+    fsm3._observe({"platform_id": p2, "world_pos": (350.0, 200.0)})
+    fsm3._arrived()
+    fsm3._plan()
+    assert fsm3.target_pid == p3, f"P0-3 transit dropped live-mob target P{p3}: got P{fsm3.target_pid}"
+
+    # --- P1-1: 旧图单次空台 EMA 平滑（不 20 倍塌缩） + 效率统计防串台/关战斗/链式到达 ---
+    g_old = fg.PlatformGraph("old_ema", {
+        1: fg.PlatformNode(1, 0, 200, 200),
+        2: fg.PlatformNode(2, 220, 420, 200),
+        3: fg.PlatformNode(3, 500, 700, 200),
+    }, [], [
+        fg.PlatformEdge(1, 2, fg.ACT_JUMP_RIGHT, cost=1.0, takeoff_x=180, landing_x=240),
+        fg.PlatformEdge(1, 3, fg.ACT_JUMP_RIGHT, cost=15.0, takeoff_x=180, landing_x=520),
+    ])
+    fsm_old = fm.PlatformPatrolFSM(
+        g_old, fm.MotionController(fm.MockDriver(), lambda: (100.0, 200.0), sleep=lambda _s: None),
+        clock=lambda: 100.0, dwell_sampler=lambda: 0.0, target_rng=lambda lo, hi: lo,
+    )
+    fsm_old.note_platform_mobs(2, 0, visited_complete=True, now=10.0)
+    assert abs(fsm_old.mob_ema[2] - 0.65) < 1e-6
+    fsm_old._observe({"platform_id": 1, "world_pos": (100.0, 200.0)})
+    assert fsm_old._best_target(1, [2, 3])[1] == 2
+    # has_life_data=True 下 0 刷怪台不得被先验抬高
+    fsm3.note_platform_mobs(p2, 0, visited_complete=True, now=205.0)
+    assert fsm3.mob_ema[p2] == 0.0
+
+    patrol_src = open(os.path.join(ROOT, "examples", "demo_follow_me_patrol.py"), encoding="utf-8").read()
+    combat_src = open(os.path.join(ROOT, "examples", "demo_follow_me_combat.py"), encoding="utf-8").read()
+    # P0-2 / P1-1 / P1-2 关键防回归结构校验
+    assert 'if int(getattr(e, "from_id", -1)) == int(_loc_pid_tr)' in patrol_src
+    assert 'combat_transit_skip_pid' in patrol_src
+    assert 'decision.action != "engage" or _transit_engage_blocked' in patrol_src
+    assert '_approach_miss' in patrol_src
+    assert 'max(24.0, _eff_px * float(scale) * 0.90)' in combat_src
+    assert 'for _hm in brain.heatmaps.values():' in combat_src
+
+    tree = ast.parse(patrol_src)
+    fn_eff = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_fullmap_efficiency_tick")
+    eff_cfg = {"fullmap_combat_enabled": True}
+    eff_ns = {"CONFIG": eff_cfg, "log": lambda _s: None}
+    exec(compile(ast.Module(body=[fn_eff], type_ignores=[]), "demo_follow_me_patrol.py", "exec"), eff_ns)
+    eff_tick = eff_ns["_fullmap_efficiency_tick"]
+
+    class _EffFsm:
+        def __init__(self):
+            self._arrived_count = 0
+            self.rec = []
+
+        def note_platform_mobs(self, pid, cnt, visited_complete=False, now=None):
+            self.rec.append((pid, cnt, visited_complete))
+
+    ef1 = _EffFsm()
+    st_eff = {
+        "fullmap_fsm": ef1, "fullmap_phase": "OBSERVE", "fullmap_graph_mid": "40001",
+        "fullmap_rope_or_grabbing": False, "combat_world_monsters": [{"x": 100}],
+        "combat_world_monsters_pid": 1, "atk_count": 0,
+    }
+    mm_eff = types.SimpleNamespace(locator={"platform_id": 1, "map_id": "40001"})
+    eff_tick(st_eff, mm_eff, 10.0, False, False)
+    eff_tick(st_eff, mm_eff, 10.5, False, False)
+    st_eff["fullmap_rope_or_grabbing"] = True
+    mm_eff.locator["platform_id"] = 2
+    eff_tick(st_eff, mm_eff, 11.0, False, False)
+    assert ef1.rec == [(1, 1, True)] and st_eff["_eff_metrics"]["pid_max_seen"] == 0
+    eff_cfg["fullmap_combat_enabled"] = False
+    st_eff["fullmap_rope_or_grabbing"] = False
+    mm_eff.locator["platform_id"] = 3
+    eff_tick(st_eff, mm_eff, 12.0, False, False)
+    assert ef1.rec == [(1, 1, True)]
+
+    # --- P1-2: 近战 radius=55*0.90=49.5 不再被 80px 下限吞掉 ---
+    br_melee = fc.CombatBrain(radius=min(600.0, max(24.0, 55.0 * 0.90)), edge_margin=25.0, arrive_tol=18.0)
+    d_melee = br_melee.update(
+        now=1.0, seq=1, map_id="m", platform_id=1, current_x=100.0, current_y=0.0,
+        platform_bounds=(0.0, 600.0), monsters=[{"x": 170.0, "y": 0.0, "track_id": 1}],
+    )
+    assert d_melee.action == "engage" and d_melee.current_coverage == 0
+
+    # --- P1-3: 9位/5位缓存命中 + Boss mobTime 中位数截断 + mobTime=-1 忽略 + 字符串'0'布尔 + 单刷怪台驻留 ---
+    with tempfile.TemporaryDirectory() as td:
+        mp = os.path.join(td, "40001.json")
+        with open(mp, "w", encoding="utf-8") as fh:
+            json.dump({"map_id": "40001", "footholds": [{"id": 1, "x1": 0, "y1": 0, "x2": 200, "y2": 0}]}, fh)
+        cdir = os.path.join(td, "cache")
+        fg._TOPOLOGY_MEMORY.clear()
+        fg.load_or_build_topology("000040001", mp, cdir)
+        payload = json.load(open(fg.topology_cache_path(cdir, "000040001"), encoding="utf-8"))
+        sig = fg.topology_source_signature(mp, merge_pairs=fg.PLATFORM_MERGE_PAIRS.get("40001"))
+        assert fg.cache_is_current(payload, "000040001", False, sig) is True
+        assert fg.cache_is_current(payload, "40001", False, sig) is True
+
+    g_boss = fg.PlatformGraphBuilder().build({
+        "id": "000010000", "info": {"mobRate": 1.0},
+        "foothold": [{"id": 1, "x1": 0, "y1": 0, "x2": 500, "y2": 0, "forbidFallDown": "0", "is_wall": "0"}],
+        "ladderRope": [{"id": 1, "x": 150, "y1": 0, "y2": 100, "l": "0", "kind": "rope"}],
+        "life": {"mobs": [
+            {"id": "100", "x": 100, "cy": 0, "fh": 1, "mobTime": 0},
+            {"id": "100", "x": 200, "cy": 0, "fh": 1, "mobTime": 0},
+            {"id": "100", "x": 300, "cy": 0, "fh": 1, "mobTime": 0},
+            {"id": "100", "x": 400, "cy": 0, "fh": 1, "mobTime": 0},
+            {"id": "999", "x": 250, "cy": 0, "fh": 1, "mobTime": 3600},
+            {"id": "888", "x": 260, "cy": 0, "fh": 1, "mobTime": -1},
+        ]},
+    })
+    nd_b = next(iter(g_boss.nodes.values()))
+    assert nd_b.spawn_count == 5 and nd_b.respawn_s == 7.0
+    assert nd_b.forbid_fall_down is False and g_boss.ladders[0].is_ladder is False
+
+    g_one = fg.PlatformGraphBuilder().build({
+        "id": "000077777", "info": {"mobRate": 1.0},
+        "foothold": [
+            {"id": 1, "x1": 0, "y1": 200, "x2": 400, "y2": 200},
+            {"id": 2, "x1": 0, "y1": 100, "x2": 400, "y2": 100},
+        ],
+        "life": {"mobs": [{"id": "1", "x": 200, "cy": 200, "fh": 1, "mobTime": 0}]},
+    })
+    p_one = g_one.node_at(200, 200, 5).id
+    fsm_one = fm.PlatformPatrolFSM(
+        g_one, fm.MotionController(fm.MockDriver(), lambda: (200.0, 200.0), sleep=lambda _s: None),
+        clock=lambda: 100.0, dwell_sampler=lambda: 0.0,
+    )
+    fsm_one._observe({"platform_id": p_one, "world_pos": (200.0, 200.0)})
+    fsm_one._plan()
+    assert fsm_one.phase == fm.PatrolPhase.DWELLING and fsm_one.dwell_until == 103.0
+
+    print("[PASS] regression: review P0-1~P0-3 & P1-1~P1-3 fixes")
+
+
 def main() -> int:
     _step_py_compile()
     _step_builtin_selftests()
@@ -2244,6 +2478,7 @@ def main() -> int:
     _test_part2_audit_fixes()
     _test_part3_audit_fixes()
     _test_three_tier_patrol_upgrade()
+    _test_review_p0_p1_fixes()
     print("ALL PATROL REGRESSION TESTS PASSED.")
     return 0
 

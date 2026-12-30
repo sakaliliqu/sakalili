@@ -2415,6 +2415,45 @@ class MotionController:
             return min(max(float(anchor), lo), hi)
         return random.uniform(j_lo, j_hi)
 
+    def _walk_into_trigger_range(self, rng, fallback_tx=None,
+                                 inner_pad: float = 12.0) -> bool:
+        """若当前不在触发窗安全内缩带内，走到窗内最近一侧并保证停点严格落入 [lo, hi]。"""
+        lo, hi = float(rng[0]), float(rng[1])
+        if lo > hi:
+            lo, hi = hi, lo
+        span = max(0.0, hi - lo)
+        cur_pos = self._pos()
+        cx = None
+        if cur_pos is not None:
+            _fx = self._fine_x(cur_pos)
+            cx = (float(_fx)
+                  if (_fx is not None and math.isfinite(float(_fx)))
+                  else float(cur_pos[0]))
+        tol = min(6.0, max(2.0, span * 0.25))
+        in_pad = min(float(inner_pad), span * 0.25)
+        _q = self._quantum()
+        _stop_tol = max(
+            tol,
+            (_q * 0.7 if _q > 4.0 else 0.0),
+            (12.0 if getattr(self, "_fine_is_continuous", False) else 0.0),
+        )
+        if cx is not None and math.isfinite(cx):
+            if (lo + in_pad) <= cx <= (hi - in_pad):
+                return True
+            walk_pad = min(max(float(inner_pad), _stop_tol + 6.0), span * 0.45)
+            tx = (lo + walk_pad) if cx < lo + in_pad else (hi - walk_pad)
+        else:
+            tx = (float(fallback_tx)
+                  if fallback_tx is not None else 0.5 * (lo + hi))
+            tx = min(max(tx, lo), hi)
+        if self.humanize_hold is not None:
+            safe_lo, safe_hi = lo + _stop_tol, hi - _stop_tol
+            if safe_hi > safe_lo:
+                tx = self._jitter_in_range(
+                    tx, (safe_lo, safe_hi),
+                    max_jitter=min(8.0, (safe_hi - safe_lo) * 0.25))
+        return bool(self.walk_to_x(tx, tolerance=tol))
+
     def _execute_edge_impl(self, edge, from_bounds: Optional[Tuple[float, float]] = None,
                            to_bounds: Optional[Tuple[float, float]] = None,
                            from_y: Optional[float] = None) -> bool:
@@ -2518,30 +2557,10 @@ class MotionController:
         if act == "JUMP_UP":
             rng = edge.trigger_x_range
             if rng:
-                lo, hi = float(rng[0]), float(rng[1])
-                if lo > hi:
-                    lo, hi = hi, lo
-                cur_pos = None
-                try:
-                    cur_pos = self.get_world_pos()
-                except Exception:
-                    cur_pos = None
-                need_walk = True
-                if cur_pos is not None:
-                    cx = float(cur_pos[0])
-                    if lo <= cx <= hi:
-                        need_walk = False
-                        _jtx = cx
-                    else:
-                        pad = min(8.0, 0.25 * max(0.0, hi - lo))
-                        _jtx = (lo + pad) if cx < lo else (hi - pad)
-                else:
-                    _jtx = 0.5 * (lo + hi)
-                if need_walk:
-                    if self.humanize_hold is not None:
-                        _jtx = self._jitter_in_range(_jtx, (lo, hi), max_jitter=10.0)
-                    if not self.walk_to_x(_jtx):
-                        return False
+                if not self._walk_into_trigger_range(rng, inner_pad=10.0):
+                    return False
+            if self.is_canceled():
+                return False
             try:
                 self.driver.key_down(self.jump_key)
                 self._sleep_hold(JUMP_HOLD_S)
@@ -2551,36 +2570,12 @@ class MotionController:
             return True
         if act == "DOWN_JUMP":
             rng = edge.trigger_x_range
-            need_walk = False
-            tx = None
             if rng:
-                lo, hi = float(rng[0]), float(rng[1])
-                if lo > hi:
-                    lo, hi = hi, lo
-                cur_pos = None
-                try:
-                    cur_pos = self.get_world_pos()
-                except Exception:
-                    cur_pos = None
-                if cur_pos is not None:
-                    cx = float(cur_pos[0])
-                    if lo <= cx <= hi:
-                        need_walk = False
-                    else:
-                        pad = min(10.0, 0.25 * max(0.0, hi - lo))
-                        tx = (lo + pad) if cx < lo else (hi - pad)
-                        need_walk = True
-                else:
-                    tx = (edge.trigger_x if edge.trigger_x is not None
-                          else 0.5 * (lo + hi))
-                    need_walk = True
+                if not self._walk_into_trigger_range(
+                        rng, fallback_tx=edge.trigger_x, inner_pad=12.0):
+                    return False
             elif edge.trigger_x is not None:
-                tx = float(edge.trigger_x)
-                need_walk = True
-            if need_walk and tx is not None:
-                if self.humanize_hold is not None and rng is not None:
-                    tx = self._jitter_in_range(tx, rng, max_jitter=10.0)
-                if not self.walk_to_x(tx):
+                if not self.walk_to_x(float(edge.trigger_x)):
                     return False
             return self.down_jump(timings=getattr(edge, "down_jump_timings", None))
         if act in ("WALK_LEFT_DROP", "WALK_RIGHT_DROP"):
