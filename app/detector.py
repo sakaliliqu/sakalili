@@ -480,6 +480,10 @@ class YoloDetector:
             if not resolved_out or any(d <= 0 for d in resolved_out):
                 raise RuntimeError(
                     f"ONNX 动态输出探测形状无效 {resolved_out}，跳过快路径")
+        if (len(resolved_out) != 3 or resolved_out[0] != 1
+                or resolved_out[1] < 5 or resolved_out[2] < 16):
+            raise RuntimeError(
+                f"ONNX 输出形状 {resolved_out} 非标准 3D 原始头 (1, C>=5, N>=16)，跳过快路径")
         return inp, out_meta, resolved_out
 
     def _init_ort_dml_path(self, path: str) -> str | None:
@@ -508,7 +512,7 @@ class YoloDetector:
                 parsed_names = self._parse_ort_names(sess)
                 if parsed_names:
                     self.names = parsed_names
-            np_dtype = np.float16 if "float16" in inp.type else np.float32
+            np_dtype = np.float16 if "float16" in str(inp.type) else np.float32
             self._ort = {"sess": sess, "inp_name": inp.name, "np_dtype": np_dtype}
             self._fast_dev = None
             self._fast_half = (np_dtype == np.float16)
@@ -546,31 +550,37 @@ class YoloDetector:
                 parsed_names = self._parse_ort_names(sess)
                 if parsed_names:
                     self.names = parsed_names
-            np_dtype = np.float16 if "float16" in inp.type else np.float32
-            half = (np_dtype == np.float16)
-            torch_dtype = torch.float16 if half else torch.float32
+            in_half = "float16" in str(inp.type)
+            in_np_dtype = np.float16 if in_half else np.float32
+            in_torch_dtype = torch.float16 if in_half else torch.float32
+            out_half = "float16" in str(out_meta.type)
+            out_np_dtype = np.float16 if out_half else np.float32
+            out_torch_dtype = torch.float16 if out_half else torch.float32
+            half = bool(in_half or out_half)
             dev = torch.device(f"cuda:{idx}")
             static_u8 = torch.zeros((1, _FAST_IMGSZ, _FAST_IMGSZ, 3),
                                     dtype=torch.uint8, device=dev)
             x = torch.zeros((1, 3, _FAST_IMGSZ, _FAST_IMGSZ),
-                            dtype=torch_dtype, device=dev)
+                            dtype=in_torch_dtype, device=dev)
             out_t = torch.zeros(list(out_shape),
-                                dtype=torch_dtype, device=dev)
+                                dtype=out_torch_dtype, device=dev)
             io = sess.io_binding()
             io.bind_input(name=inp.name, device_type="cuda", device_id=int(idx),
-                          element_type=np_dtype, shape=tuple(x.shape),
+                          element_type=in_np_dtype, shape=tuple(x.shape),
                           buffer_ptr=x.data_ptr())
             io.bind_output(name=out_meta.name, device_type="cuda", device_id=int(idx),
-                           element_type=np_dtype, shape=tuple(out_t.shape),
+                           element_type=out_np_dtype, shape=tuple(out_t.shape),
                            buffer_ptr=out_t.data_ptr())
             self._ort = {"sess": sess, "io": io, "static_u8": static_u8,
                          "x": x, "out": out_t}
             self._fast_dev = dev
-            self._fast_half = bool(half)
+            self._fast_half = half
             self._fast_cuda = idx
             self._fast_kind = "ort"
             self._note = (f"[识别] YOLO 加速已启用：ONNX Runtime CUDA"
                           f"{'+FP16' if half else ''}（imgsz={_FAST_IMGSZ}）")
+            if half and not self._gpu_supports_fast_fp16(idx):
+                self._note += "｜⚠️ 检测到 Pascal/旧架构显卡运行外部 FP16 ONNX，可能严重降速，建议改载 .pt 自动导出 FP32 或重导 FP32 ONNX"
             return None
         except Exception as exc:
             self._clear_fast_path()
@@ -751,7 +761,8 @@ class YoloDetector:
         torch.cuda.current_stream().synchronize()
         st["sess"].run_with_iobinding(st["io"])
         st["io"].synchronize_outputs()
-        detections = self._postprocess(st["out"], conf, iou, classes,
+        out_t = st["out"].float() if st["out"].dtype == torch.float16 else st["out"]
+        detections = self._postprocess(out_t, conf, iou, classes,
                                        h, w, r, left, top)
         ms = (time.perf_counter() - t0) * 1000.0
         return detections, {"infer_ms": ms, "total_ms": ms}

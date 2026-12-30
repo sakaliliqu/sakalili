@@ -424,7 +424,7 @@ def _tracked_monsters(snap, state):
         state["monster_tracker_stamp"] = stamp
     tracks = state.get("monster_tracker_tracks") or []
     max_age = float(CONFIG.get("attack_observation_max_age_ms", 500)) / 1000.0
-    track_age = float(CONFIG.get("attack_track_max_age_ms", 300)) / 1000.0
+    track_age = float(CONFIG.get("attack_track_max_age_ms", 420)) / 1000.0
     max_misses = int(CONFIG.get("attack_observation_max_misses", 2))
     out = []
     for track in tracks:

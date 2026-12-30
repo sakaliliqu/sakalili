@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import threading
@@ -161,12 +162,19 @@ class Detection:
         self.source = source
         self.seq = seq
         self.ts = ts
-        _cs = raw.get("cv_star")
-        _cn = raw.get("cv_name")
-        _ch = raw.get("cv_hat")
-        self.cv_star = float(_cs) if _cs is not None else None
-        self.cv_name = float(_cn) if _cn is not None else None
-        self.cv_hat = float(_ch) if _ch is not None else None
+
+        def _opt_score(val) -> float | None:
+            if val is None or isinstance(val, bool):
+                return None
+            try:
+                v = float(val)
+                return v if math.isfinite(v) else None
+            except (TypeError, ValueError):
+                return None
+
+        self.cv_star = _opt_score(raw.get("cv_star"))
+        self.cv_name = _opt_score(raw.get("cv_name"))
+        self.cv_hat = _opt_score(raw.get("cv_hat"))
 
     @property
     def x1(self) -> float:

@@ -1753,8 +1753,8 @@ def _test_part3_audit_fixes() -> None:
     assert 'kwargs["quantize"]' not in det_src, "quantize=16 typo must be removed"
     assert 'kwargs["half"] = True' in det_src
     assert "DmlExecutionProvider" in det_src
-    assert det_mod._FAST_TAG == "ts_v2"
-    assert det_mod._FAST_TAG_ONNX == "onnx_v2"
+    assert det_mod._FAST_TAG.startswith("ts_v") and int(det_mod._FAST_TAG.split("_v", 1)[1]) >= 2
+    assert det_mod._FAST_TAG_ONNX.startswith("onnx_v") and int(det_mod._FAST_TAG_ONNX.split("_v", 1)[1]) >= 2
 
     # 验证 imgsz=512 与 imgsz=320（<=640）均走 _predict_fast_frame 而不回退 ultralytics.predict
     yd = det_mod.YoloDetector()
@@ -2459,7 +2459,89 @@ def _test_review_p0_p1_fixes() -> None:
     fsm_one._plan()
     assert fsm_one.phase == fm.PatrolPhase.DWELLING and fsm_one.dwell_until == 103.0
 
-    print("[PASS] regression: review P0-1~P0-3 & P1-1~P1-3 fixes")
+    # --- 新 P0-1 (N4): 同帧 CV 生产者/消费者闭环 + live_results 非法值防护 ---
+    import app.live_results as lr_mod
+    det_ok = lr_mod.Detection(
+        {"cls_id": 0, "name": "realme", "conf": 0.9, "xyxy": [10, 20, 60, 90],
+         "cv_star": 0.85, "cv_name": "0.5", "cv_hat": 0.25},
+        region=[0, 0, 800, 600], source="screen", seq=1, ts=1.0,
+    )
+    assert det_ok.cv_star == 0.85 and det_ok.cv_name == 0.5 and det_ok.cv_hat == 0.25
+    det_bad = lr_mod.Detection(
+        {"cls_id": 0, "name": "realme", "conf": 0.9, "xyxy": [10, 20, 60, 90],
+         "cv_star": "not_a_num", "cv_name": float("nan"), "cv_hat": True},
+        region=[0, 0, 800, 600], source="screen", seq=2, ts=1.0,
+    )
+    assert det_bad.cv_star is None and det_bad.cv_name is None and det_bad.cv_hat is None
+
+    shared_src = open(os.path.join(ROOT, "app", "main_window_shared.py"), encoding="utf-8").read()
+    cap_src = open(os.path.join(ROOT, "app", "main_window_capture.py"), encoding="utf-8").read()
+    vis_src = open(os.path.join(ROOT, "examples", "demo_follow_me_vision.py"), encoding="utf-8").read()
+    det_src2 = open(os.path.join(ROOT, "app", "detector.py"), encoding="utf-8").read()
+    assert 'def _score_realme_cv(' in shared_src and 'meta.get("realme_cv")' in shared_src
+    assert 'cv_star=cv_star, cv_name=cv_name, cv_hat=cv_hat' in shared_src
+    assert '"hat_enabled": bool(self.key_config.get("realme_hat_enabled", True))' in cap_src
+    assert '_need_ctx = any(' in vis_src and '_ps1 = getattr(_vdet, "cv_star", None)' in vis_src
+
+    # --- 新 P0-2 (N1 + M8): ts_v3/onnx_v3 + Pascal CC<7 FP32 + 3D 原始头校验 + 独立输出 dtype ---
+    import app.detector as det_mod2
+    assert det_mod2._FAST_TAG == "ts_v3" and det_mod2._FAST_TAG_ONNX == "onnx_v3"
+    assert det_mod2.YoloDetector._gpu_supports_fast_fp16(None) is False
+    _orig_torch = sys.modules.get("torch")
+    try:
+        sys.modules["torch"] = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(get_device_capability=lambda _i: (6, 1))
+        )
+        assert det_mod2.YoloDetector._gpu_supports_fast_fp16(0) is False
+        sys.modules["torch"] = types.SimpleNamespace(
+            cuda=types.SimpleNamespace(get_device_capability=lambda _i: (7, 5))
+        )
+        assert det_mod2.YoloDetector._gpu_supports_fast_fp16(0) is True
+    finally:
+        if _orig_torch is None:
+            sys.modules.pop("torch", None)
+        else:
+            sys.modules["torch"] = _orig_torch
+
+    _stub_np2 = False
+    if "numpy" not in sys.modules:
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            _np2 = types.ModuleType("numpy")
+            _np2.float16 = "float16"
+            _np2.float32 = "float32"
+            _np2.zeros = lambda shape, dtype=None: types.SimpleNamespace(shape=tuple(shape), dtype=dtype)
+            sys.modules["numpy"] = _np2
+            _stub_np2 = True
+    try:
+        class _FakeNmsSess:
+            def get_inputs(self):
+                return [types.SimpleNamespace(name="images", shape=[1, 3, 640, 640], type="tensor(float)")]
+
+            def get_outputs(self):
+                return [types.SimpleNamespace(name="output0", shape=[1, 1, 6], type="tensor(float)")]
+
+        _nms_rejected = False
+        try:
+            det_mod2.YoloDetector._validate_ort_static_io(_FakeNmsSess())
+        except RuntimeError:
+            _nms_rejected = True
+        assert _nms_rejected, "M8: built-in NMS (1,1,6) ONNX output must be rejected from fast path"
+    finally:
+        if _stub_np2:
+            sys.modules.pop("numpy", None)
+    assert 'out_half = "float16" in str(out_meta.type)' in det_src2
+    assert 'element_type=out_np_dtype' in det_src2
+    assert 'Pascal/旧架构显卡运行外部 FP16 ONNX' in det_src2
+
+    # --- 新 P1-1 (N2): capture_ts 在 _push_frame 入帧处打点 + attack_track_max_age_ms 对齐 ---
+    assert 'self._frame_capture_ts = time.time()' in cap_src
+    assert 'getattr(self, "_frame_capture_ts", 0.0)' in cap_src
+    core_src = open(os.path.join(ROOT, "examples", "demo_follow_me_core.py"), encoding="utf-8").read()
+    assert '"attack_track_max_age_ms": 420' in core_src
+
+    print("[PASS] regression: review P0-1~P0-3, P1-1~P1-3 & N1/N2/N4/M8 fixes")
 
 
 def main() -> int:

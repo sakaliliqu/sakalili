@@ -1085,10 +1085,16 @@ def _realme_prior_filter(state, snap, candidates, mm):
     # 把当前门控椭圆（中心 + 半径，采集帧坐标）留给宿主可视化
     state["rp_gate"] = (acx, acy, gate_x, gate_y)
 
+    _hat_on = bool(CONFIG.get("realme_hat_enabled", False))
+    _need_ctx = any(
+        (_RP_STAR_ENABLED and getattr(d, "cv_star", None) is None)
+        or (_RP_NAME_ENABLED and getattr(d, "cv_name", None) is None)
+        or (_hat_on and getattr(d, "cv_hat", None) is None)
+        for d, *_ in valid
+    )
     star_ctx = None
-    if ((_RP_STAR_ENABLED or _RP_NAME_ENABLED
-         or CONFIG.get("realme_hat_enabled", False)) and _IMAGING_OK
-            and len(valid) >= _RP_STAR_MIN_CANDS):
+    if (_need_ctx and (_RP_STAR_ENABLED or _RP_NAME_ENABLED or _hat_on)
+            and _IMAGING_OK and len(valid) >= _RP_STAR_MIN_CANDS):
         star_ctx = _realme_star_frame_ctx()
 
     scored = []
@@ -1121,9 +1127,9 @@ def _realme_prior_filter(state, snap, candidates, mm):
         else:
             nam = 0.0
         _pre_hat = getattr(det, "cv_hat", None)
-        if _pre_hat is not None and CONFIG.get("realme_hat_enabled", False):
+        if _pre_hat is not None and _hat_on:
             hat = float(_pre_hat)
-        elif star_ctx is not None and CONFIG.get("realme_hat_enabled", False):
+        elif star_ctx is not None and _hat_on:
             try:
                 hat = _realme_hat_score(star_ctx, det)
             except Exception:
@@ -1179,18 +1185,23 @@ def _realme_prior_filter(state, snap, candidates, mm):
         _vdet, _vbox, _vcx, _vcy, _vw, _vh = valid[0]
         _vconf = float(getattr(_vdet, "conf", 0.0))
         _cv_confirmed = False
-        if ((_RP_STAR_ENABLED or _RP_NAME_ENABLED
-             or CONFIG.get("realme_hat_enabled", False)) and _IMAGING_OK):
-            _sc1 = star_ctx if star_ctx is not None else _realme_star_frame_ctx()
-            if _sc1 is not None:
-                try:
-                    _s1 = _realme_star_score(_sc1, _vdet) if _RP_STAR_ENABLED else 0.0
-                    _n1 = _realme_name_score(_sc1, _vdet) if _RP_NAME_ENABLED else 0.0
-                    _h1 = (_realme_hat_score(_sc1, _vdet)
-                           if CONFIG.get("realme_hat_enabled", False) else 0.0)
-                    _cv_confirmed = (_s1 > 0.0 or _n1 > 0.0 or _h1 > 0.0)
-                except Exception:
-                    _cv_confirmed = False
+        if _RP_STAR_ENABLED or _RP_NAME_ENABLED or _hat_on:
+            _ps1 = getattr(_vdet, "cv_star", None) if _RP_STAR_ENABLED else 0.0
+            _pn1 = getattr(_vdet, "cv_name", None) if _RP_NAME_ENABLED else 0.0
+            _ph1 = getattr(_vdet, "cv_hat", None) if _hat_on else 0.0
+            _sc1 = None
+            if (_ps1 is None or _pn1 is None or _ph1 is None) and _IMAGING_OK:
+                _sc1 = star_ctx if star_ctx is not None else _realme_star_frame_ctx()
+            try:
+                _s1 = (float(_ps1) if _ps1 is not None
+                       else (_realme_star_score(_sc1, _vdet) if _sc1 is not None else 0.0))
+                _n1 = (float(_pn1) if _pn1 is not None
+                       else (_realme_name_score(_sc1, _vdet) if _sc1 is not None else 0.0))
+                _h1 = (float(_ph1) if _ph1 is not None
+                       else (_realme_hat_score(_sc1, _vdet) if _sc1 is not None else 0.0))
+                _cv_confirmed = (_s1 > 0.0 or _n1 > 0.0 or _h1 > 0.0)
+            except Exception:
+                _cv_confirmed = False
         if (_vconf >= 0.25 and (_in_switch or _cv_confirmed
                                 or (_anchor_age >= 0.6 and _vconf >= 0.50))):
             anchor["cx"], anchor["cy"] = float(_vcx), float(_vcy)

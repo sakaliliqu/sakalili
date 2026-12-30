@@ -289,7 +289,7 @@ CONFIG = {
     "attack_skirmish_distance_px": 60,
     "attack_facing_lock_s": 0.45,       # 02 §5 攻击动作保护锁
     "attack_observation_max_age_ms": 500,
-    "attack_track_max_age_ms": 300,
+    "attack_track_max_age_ms": 420,
     "attack_observation_max_misses": 2,
     "monster_tracker_buffer_ms": 120,
     "monster_tracker_assoc_px": 65.0,

@@ -379,6 +379,7 @@ class DetectWorker(QObject):
         self._seq = 0
         self._result_path = result_path()
         self._warned: set[str] = set()
+        self._realme_cv_cache: dict = {}
 
     def submit(self, req_id: int, path: str, jobs: list, conf: float, iou: float,
                meta: dict | None = None) -> None:
@@ -498,12 +499,208 @@ class DetectWorker(QObject):
             self._warn_once(f"[分域] 模型里没有类别 {'/'.join(missing)}，对应的区域跳过检测")
         return ids
 
+    def _load_realme_tpl(self, path: str, flags: int):
+        """按 (path, mtime_ns) 缓存读取模板图（支持中文路径）；缺失返回 None。"""
+        cache = self._realme_cv_cache
+        key = (path, int(flags))
+        try:
+            st = os.stat(path)
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            cache.pop(key, None)
+            return None
+        hit = cache.get(key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+        try:
+            tpl = cv2.imdecode(np.fromfile(path, dtype=np.uint8), flags)
+            if tpl is None or getattr(tpl, "size", 0) == 0:
+                tpl = None
+        except Exception:
+            tpl = None
+        cache[key] = (sig, tpl)
+        return tpl
+
+    def _get_star_tpl(self):
+        cache = self._realme_cv_cache
+        tpl = cache.get("_star_tpl")
+        if tpl is not None:
+            return tpl, cache["_star_kernel"]
+        w, h, s = 15, 11, 8
+        canvas = np.zeros((h * s, w * s), np.uint8)
+        cx, cy = w * s / 2.0, h * s / 2.0
+        rad_out = min(w, h) * s * 0.5
+        rad_in = rad_out * 0.45
+        pts = []
+        for i in range(10):
+            ang = -np.pi / 2 + i * np.pi / 5
+            rad = rad_out if i % 2 == 0 else rad_in
+            pts.append((cx + rad * np.cos(ang), cy + rad * np.sin(ang)))
+        cv2.fillPoly(canvas, [np.array(pts, np.int32)], 255)
+        tpl = cv2.resize(canvas, (w, h), interpolation=cv2.INTER_AREA)
+        kernel = np.ones((3, 3), np.uint8)
+        cache["_star_tpl"] = tpl
+        cache["_star_kernel"] = kernel
+        return tpl, kernel
+
+    @staticmethod
+    def _hat_hsv_mask_from_hsv(hsv_img, center):
+        h, s, v = (int(x) for x in center)
+        dh = np.abs(hsv_img[:, :, 0].astype(np.int16) - h)
+        dh = np.minimum(dh, 180 - dh)
+        mask = ((dh <= 14)
+                & (hsv_img[:, :, 1].astype(np.int16) >= max(0, s - 80))
+                & (hsv_img[:, :, 1].astype(np.int16) <= min(255, s + 80))
+                & (hsv_img[:, :, 2].astype(np.int16) >= max(0, v - 80))
+                & (hsv_img[:, :, 2].astype(np.int16) <= min(255, v + 80)))
+        return mask.astype(np.uint8) * 255
+
+    def _score_realme_cv(self, frame_rgb, xyxy: tuple[float, float, float, float],
+                         cv_cfg: dict) -> tuple[float | None, float | None, float | None]:
+        """在推理同一帧的局部 ROI 上计算五角星/名字/帽子得分（只转小 ROI，不整帧转色）。"""
+        if frame_rgb is None or getattr(frame_rgb, "ndim", 0) != 3:
+            return None, None, None
+        H, W = int(frame_rgb.shape[0]), int(frame_rgb.shape[1])
+        if H <= 0 or W <= 0:
+            return None, None, None
+        x1, y1, x2, y2 = (float(v) for v in xyxy)
+        bw, bh = x2 - x1, y2 - y1
+        star_on = bool(cv_cfg.get("star_enabled", True))
+        hat_on = bool(cv_cfg.get("hat_enabled", True))
+        rid = str(cv_cfg.get("realme_id") or "").strip() or "Sakalili"
+        safe = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in rid)
+        app_d = str(cv_cfg.get("app_dir") or "").strip()
+
+        cv_star: float | None = 0.0 if star_on else None
+        cv_name: float | None = 0.0
+        cv_hat: float | None = 0.0 if hat_on else None
+
+        if bw < 16.0 or bh < 20.0:
+            return cv_star, cv_name, cv_hat
+
+        # 1) 金色五角星（与 demo_follow_me_vision._realme_star_score 同算法）
+        if star_on:
+            try:
+                star_tpl, kernel = self._get_star_tpl()
+                rx1 = int(max(0, x1 + bw * 0.10))
+                rx2 = int(min(W, x2 - bw * 0.10))
+                ry1 = int(max(0, y1 - bh * 0.18))
+                ry2 = int(min(H, y1 + bh * 0.34))
+                if rx2 - rx1 >= 12 and ry2 - ry1 >= 10:
+                    roi = frame_rgb[ry1:ry2, rx1:rx2]
+                    hsv = cv2.cvtColor(roi, cv2.COLOR_RGB2HSV)
+                    mask = cv2.inRange(hsv, (15, 115, 125), (42, 255, 255))
+                    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+                    tw = max(6, int(round(bw * (15.0 / 73.0))))
+                    th = max(5, int(round(tw * float(star_tpl.shape[0]) / star_tpl.shape[1])))
+                    if tw < mask.shape[1] and th < mask.shape[0]:
+                        tpl_r = cv2.resize(star_tpl, (tw, th), interpolation=cv2.INTER_AREA)
+                        best = float(cv2.minMaxLoc(
+                            cv2.matchTemplate(mask, tpl_r, cv2.TM_CCORR_NORMED))[1])
+                        if np.isfinite(best) and best >= 0.68:
+                            cv_star = round(float(min(1.0, (best - 0.68) / 0.32)), 4)
+            except Exception:
+                cv_star = 0.0
+
+        # 2) 名字牌模板（与 demo_follow_me_vision._realme_name_score 同算法）
+        if app_d:
+            try:
+                name_tpl = self._load_realme_tpl(
+                    os.path.join(app_d, "realme_name_%s.png" % safe),
+                    cv2.IMREAD_GRAYSCALE)
+                if name_tpl is not None:
+                    cx = int((x1 + x2) / 2.0)
+                    by1 = int(max(0, y1 - 30))
+                    by2 = int(min(H, y2 + 45))
+                    bx1 = int(max(0, cx - 90))
+                    bx2 = int(min(W, cx + 90))
+                    if by2 - by1 >= 8 and bx2 - bx1 >= 20:
+                        band = frame_rgb[by1:by2, bx1:bx2]
+                        gray = cv2.cvtColor(band, cv2.COLOR_RGB2GRAY)
+                        hsv = cv2.cvtColor(band, cv2.COLOR_RGB2HSV)
+                        mask = ((gray >= 190) & (hsv[:, :, 1] <= 80)).astype(np.uint8) * 255
+                        if name_tpl.shape[0] <= mask.shape[0] and name_tpl.shape[1] <= mask.shape[1]:
+                            best = float(cv2.minMaxLoc(
+                                cv2.matchTemplate(mask, name_tpl, cv2.TM_CCORR_NORMED))[1])
+                            if np.isfinite(best) and best >= 0.75:
+                                cv_name = round(float(min(1.0, (best - 0.75) / 0.25)), 4)
+            except Exception:
+                cv_name = 0.0
+
+        # 3) 帽子模板/颜色（与 demo_follow_me_vision._realme_hat_score 同算法）
+        if hat_on:
+            try:
+                hsv_center = cv_cfg.get("hat_hsv") or []
+                hat_tpl = (self._load_realme_tpl(
+                    os.path.join(app_d, "realme_hat_%s.png" % safe),
+                    cv2.IMREAD_COLOR) if app_d else None)
+                if hat_tpl is not None or len(hsv_center) == 3:
+                    rx1 = int(max(0, x1 - bw * 0.25))
+                    rx2 = int(min(W, x2 + bw * 0.25))
+                    ry1 = int(max(0, y1 - bh * 0.30))
+                    ry2 = int(min(H, y1 + bh * 0.55))
+                    if rx2 - rx1 >= 16 and ry2 - ry1 >= 12:
+                        roi = frame_rgb[ry1:ry2, rx1:rx2]
+                        roi_mask = None
+                        if len(hsv_center) == 3:
+                            roi_hsv = cv2.cvtColor(roi, cv2.COLOR_RGB2HSV)
+                            roi_mask = self._hat_hsv_mask_from_hsv(roi_hsv, hsv_center)
+                        if hat_tpl is None:
+                            ratio = float(cv2.countNonZero(roi_mask)) / max(1, roi_mask.size)
+                            cv_hat = round(float(min(0.6, max(0.0, (ratio - 0.015) / 0.20))), 4)
+                        else:
+                            roi_gray = cv2.cvtColor(roi, cv2.COLOR_RGB2GRAY)
+                            tpl_gray = cv2.cvtColor(hat_tpl, cv2.COLOR_BGR2GRAY)
+                            tpl_mask = None
+                            if roi_mask is not None:
+                                tpl_hsv = cv2.cvtColor(hat_tpl, cv2.COLOR_BGR2HSV)
+                                tpl_mask = self._hat_hsv_mask_from_hsv(tpl_hsv, hsv_center)
+                                if cv2.countNonZero(tpl_mask) == 0:
+                                    tpl_mask = None
+                            best_shape = -1.0
+                            best_color = -1.0
+                            for scale in (0.85, 1.0, 1.15):
+                                tw = max(6, int(round(hat_tpl.shape[1] * scale)))
+                                th = max(4, int(round(hat_tpl.shape[0] * scale)))
+                                if tw >= roi_gray.shape[1] or th >= roi_gray.shape[0]:
+                                    continue
+                                gt = cv2.resize(tpl_gray, (tw, th), interpolation=cv2.INTER_AREA)
+                                val = float(cv2.minMaxLoc(
+                                    cv2.matchTemplate(roi_gray, gt, cv2.TM_CCOEFF_NORMED))[1])
+                                if np.isfinite(val):
+                                    best_shape = max(best_shape, val)
+                                if tpl_mask is not None:
+                                    mt = cv2.resize(tpl_mask, (tw, th), interpolation=cv2.INTER_AREA)
+                                    val = float(cv2.minMaxLoc(
+                                        cv2.matchTemplate(roi_mask, mt, cv2.TM_CCORR_NORMED))[1])
+                                    if np.isfinite(val):
+                                        best_color = max(best_color, val)
+                            shape = min(1.0, max(0.0, (best_shape - 0.45) / 0.45))
+                            if tpl_mask is None:
+                                cv_hat = round(float(shape), 4)
+                            else:
+                                color = min(1.0, max(0.0, (best_color - 0.40) / 0.50))
+                                cv_hat = round(float(min(1.0, 0.70 * shape + 0.30 * color)), 4)
+            except Exception:
+                cv_hat = 0.0
+
+        return cv_star, cv_name, cv_hat
+
     def _infer_jobs(self, jobs: list, conf: float, iou: float,
                     meta: dict) -> tuple[list, dict]:
         """逐块推理；每条结果只映射回自己那一块，坐标不串块、不重复计数。"""
         detections: list = []
         total_ms = 0.0
         outer = meta.get("outer")
+        cv_cfg = meta.get("realme_cv") if isinstance(meta.get("realme_cv"), dict) else None
+        rc_pref = str((cv_cfg or {}).get("realme_class") or "realme").strip().lower().rstrip("*")
+        outer_job_frame = None
+        outer_job_rect = None
+        for _j in jobs:
+            if _j.get("zone") == "outer" and _j.get("frame") is not None:
+                outer_job_frame = _j.get("frame")
+                outer_job_rect = _j.get("rect")
+                break
         for job in jobs:
             image = job.get("frame")
             if image is None or getattr(image, "size", 0) == 0:
@@ -521,18 +718,35 @@ class DetectWorker(QObject):
                 self.warned.emit(note)
             total_ms += float(speed.get("infer_ms", 0.0))
             rect = job.get("rect")
+            zone = job.get("zone")
             dx = dy = 0.0
             if rect and outer:
                 dx = float(rect[0]) - float(outer[0])
                 dy = float(rect[1]) - float(outer[1])
             for d in found:
                 x1, y1, x2, y2 = d.xyxy
+                cv_star = cv_name = cv_hat = None
+                if cv_cfg is not None and zone in ("outer", "outer_zoom") and rc_pref:
+                    dlow = str(d.name or "").strip().lower()
+                    if dlow == rc_pref or dlow.startswith(rc_pref + "_"):
+                        if (zone == "outer_zoom" and outer_job_frame is not None
+                                and rect and outer_job_rect):
+                            ox_off = float(rect[0]) - float(outer_job_rect[0])
+                            oy_off = float(rect[1]) - float(outer_job_rect[1])
+                            cv_star, cv_name, cv_hat = self._score_realme_cv(
+                                outer_job_frame,
+                                (x1 + ox_off, y1 + oy_off, x2 + ox_off, y2 + oy_off),
+                                cv_cfg)
+                        else:
+                            cv_star, cv_name, cv_hat = self._score_realme_cv(
+                                image, (x1, y1, x2, y2), cv_cfg)
                 detections.append(type(d)(
                     cls_id=d.cls_id, name=d.name, conf=d.conf,
                     xyxy=(x1, y1, x2, y2),
-                    zone=job.get("zone"),
+                    zone=zone,
                     region=tuple(int(v) for v in rect) if rect else None,
                     display_xyxy=(x1 + dx, y1 + dy, x2 + dx, y2 + dy),
+                    cv_star=cv_star, cv_name=cv_name, cv_hat=cv_hat,
                 ))
         return detections, {"infer_ms": total_ms, "total_ms": total_ms}
 
