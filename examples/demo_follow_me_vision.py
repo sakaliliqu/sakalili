@@ -1100,24 +1100,36 @@ def _realme_prior_filter(state, snap, candidates, mm):
         ny = abs(cy - acy) / gate_y
         d2 = nx * nx + ny * ny
         conf = float(getattr(det, "conf", 0.0))
-        star = 0.0
-        if star_ctx is not None and _RP_STAR_ENABLED:
+        _pre_star = getattr(det, "cv_star", None)
+        if _pre_star is not None and _RP_STAR_ENABLED:
+            star = float(_pre_star)
+        elif star_ctx is not None and _RP_STAR_ENABLED:
             try:
                 star = _realme_star_score(star_ctx, det)
             except Exception:
                 star = 0.0
-        nam = 0.0
-        if star_ctx is not None and _RP_NAME_ENABLED:
+        else:
+            star = 0.0
+        _pre_nam = getattr(det, "cv_name", None)
+        if _pre_nam is not None and _RP_NAME_ENABLED:
+            nam = float(_pre_nam)
+        elif star_ctx is not None and _RP_NAME_ENABLED:
             try:
                 nam = _realme_name_score(star_ctx, det)
             except Exception:
                 nam = 0.0
-        hat = 0.0
-        if star_ctx is not None and CONFIG.get("realme_hat_enabled", False):
+        else:
+            nam = 0.0
+        _pre_hat = getattr(det, "cv_hat", None)
+        if _pre_hat is not None and CONFIG.get("realme_hat_enabled", False):
+            hat = float(_pre_hat)
+        elif star_ctx is not None and CONFIG.get("realme_hat_enabled", False):
             try:
                 hat = _realme_hat_score(star_ctx, det)
             except Exception:
                 hat = 0.0
+        else:
+            hat = 0.0
         score = (conf / (1.0 + d2)
                  / (1.0 + 0.35 * max(0.0, size_ratio - 1.0))
                  * (1.0 + _RP_STAR_WEIGHT * star)

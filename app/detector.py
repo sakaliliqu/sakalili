@@ -36,6 +36,9 @@ class Detection:
     zone: str | None = None
     region: tuple[int, int, int, int] | None = None
     display_xyxy: tuple[float, float, float, float] | None = None
+    cv_star: float | None = None
+    cv_name: float | None = None
+    cv_hat: float | None = None
 
     @property
     def x1(self) -> float:
@@ -67,8 +70,8 @@ def summarize(detections: list[Detection]) -> list[dict]:
 
 
 _FAST_IMGSZ = 640          # 快路径固定输入边长
-_FAST_TAG = "ts_v2"        # TorchScript 缓存键版本标记（P3-H1: 修复 half=True 后递增）
-_FAST_TAG_ONNX = "onnx_v2" # ONNX Runtime 缓存键版本标记（P3-H1: 修复 half=True 后递增）
+_FAST_TAG = "ts_v3"        # P0: Pascal(GTX1060) 强制 FP32 后递增
+_FAST_TAG_ONNX = "onnx_v3" # P0: Pascal(GTX1060) 强制 FP32 后递增
 
 
 class YoloDetector:
@@ -159,6 +162,18 @@ class YoloDetector:
         self._fast_cuda = None
 
     @staticmethod
+    def _gpu_supports_fast_fp16(cuda_idx: int | None) -> bool:
+        """仅 Volta/Turing+ (CC >= 7.0, 含 Tensor Core) 启用 FP16；Pascal(GTX 1060, CC 6.1) 强制 FP32。"""
+        if cuda_idx is None:
+            return False
+        try:
+            import torch
+            major, _minor = torch.cuda.get_device_capability(int(cuda_idx))
+            return int(major) >= 7
+        except Exception:
+            return False
+
+    @staticmethod
     def _cuda_index(device, torch):
         """把界面/配置里的设备写法换算成 CUDA 序号；非 GPU 返回 None。"""
         if not torch.cuda.is_available():
@@ -189,8 +204,9 @@ class YoloDetector:
 
     def _ensure_torchscript(self, path: str, cuda_idx: int) -> tuple[str, bool]:
         """返回 (TorchScript 文件路径, 是否 FP16)。命中缓存则直接复用。"""
+        allow_fp16 = self._gpu_supports_fast_fp16(cuda_idx)
         cache_dir, ts16 = self._ts_cache_paths(path, "ts16")
-        if os.path.isfile(ts16) and os.path.getsize(ts16) > 0:
+        if allow_fp16 and os.path.isfile(ts16) and os.path.getsize(ts16) > 0:
             return ts16, True
         _, ts32 = self._ts_cache_paths(path, "ts32")
         if os.path.isfile(ts32) and os.path.getsize(ts32) > 0:
@@ -199,7 +215,8 @@ class YoloDetector:
 
         os.makedirs(cache_dir, exist_ok=True)
         last_exc: Exception | None = None
-        for use_half, ts_path in ((True, ts16), (False, ts32)):
+        plans = ((True, ts16), (False, ts32)) if allow_fp16 else ((False, ts32),)
+        for use_half, ts_path in plans:
             exp_dir = tempfile.mkdtemp(prefix="exp_", dir=cache_dir)
             try:
                 # ultralytics 导出内部用 ts.save(路径)，含中文路径会失败；
@@ -371,8 +388,9 @@ class YoloDetector:
         """返回 (ONNX 文件路径, 是否 FP16)；直接加载 .onnx 或按需导出（优先 FP16，失败再试 FP32）。"""
         if str(path).lower().endswith(".onnx") and os.path.isfile(path):
             return path, False
+        allow_fp16 = self._gpu_supports_fast_fp16(cuda_idx)
         cache_dir, f16 = self._onnx_cache_paths(path, "fp16")
-        if cuda_idx is not None and os.path.isfile(f16) and os.path.getsize(f16) > 0:
+        if allow_fp16 and os.path.isfile(f16) and os.path.getsize(f16) > 0:
             return f16, True
         _, f32 = self._onnx_cache_paths(path, "fp32")
         if os.path.isfile(f32) and os.path.getsize(f32) > 0:
@@ -381,7 +399,7 @@ class YoloDetector:
 
         os.makedirs(cache_dir, exist_ok=True)
         last_exc: Exception | None = None
-        plans = ((True, f16), (False, f32)) if cuda_idx is not None else ((False, f32),)
+        plans = ((True, f16), (False, f32)) if allow_fp16 else ((False, f32),)
         for use_half, dst in plans:
             exp_dir = tempfile.mkdtemp(prefix="exp_", dir=cache_dir)
             try:

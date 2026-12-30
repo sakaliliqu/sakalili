@@ -135,7 +135,8 @@ class Detection:
     """
 
     __slots__ = ("cls_id", "name", "conf", "xyxy", "center", "screen_xyxy",
-                 "screen_center", "region", "image_size", "source", "seq", "ts", "zone")
+                 "screen_center", "region", "image_size", "source", "seq", "ts", "zone",
+                 "cv_star", "cv_name", "cv_hat")
 
     def __init__(self, raw: dict, region: list | None, source: str, seq: int, ts: float,
                  image_size: tuple[int, int] | None = None) -> None:
@@ -160,6 +161,12 @@ class Detection:
         self.source = source
         self.seq = seq
         self.ts = ts
+        _cs = raw.get("cv_star")
+        _cn = raw.get("cv_name")
+        _ch = raw.get("cv_hat")
+        self.cv_star = float(_cs) if _cs is not None else None
+        self.cv_name = float(_cn) if _cn is not None else None
+        self.cv_hat = float(_ch) if _ch is not None else None
 
     @property
     def x1(self) -> float:

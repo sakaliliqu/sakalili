@@ -3022,6 +3022,15 @@ class MainWindowCaptureMixin:
             "zone_rects": {},
             "reason": "",
             "generation": int(getattr(self, "_map_generation", 0)),
+            "capture_ts": time.time(),
+            "realme_cv": {
+                "realme_id": str(self.key_config.get("realme_id") or "Sakalili"),
+                "realme_class": str(self.realme_class or "realme").lower().rstrip("*"),
+                "star_enabled": bool(self.key_config.get("realme_star_enabled", True)),
+                "hat_enabled": bool(self.key_config.get("realme_hat_enabled", False)),
+                "hat_hsv": list(self.key_config.get("realme_hat_hsv") or []),
+                "app_dir": app_dir(),
+            },
         }
         jobs = self._build_zone_jobs()
         meta["zone_rects"] = {j["zone"]: list(j["rect"]) for j in jobs}

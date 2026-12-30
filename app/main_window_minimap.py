@@ -646,11 +646,7 @@ class MainWindowMinimapMixin:
                 # 首帧先算一次框：否则进入全图巡路后的头几帧会发布空标记，
                 # 脚本侧会误判成"黄点丢失"。检测失败就保持 None 走空标记。
                 try:
-                    _af_frame = (cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-                                 if cv2 is not None and getattr(frame, "ndim", 0) == 3
-                                 else frame)
-                    res = minimap_autoframe.find_inner_box(
-                        _af_frame, self._autoframe_roi())
+                    res = self._find_autoframe_box(frame)
                     if res.get("ok"):
                         auto_zone = [int(res["x"]), int(res["y"]),
                                      int(res["w"]), int(res["h"])]
@@ -842,11 +838,7 @@ class MainWindowMinimapMixin:
                 reason = "cv_unavailable"
             else:
                 try:
-                    _af_frame2 = (cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-                                  if cv2 is not None and getattr(frame, "ndim", 0) == 3
-                                  else frame)
-                    res = minimap_autoframe.find_inner_box(
-                        _af_frame2, self._autoframe_roi())
+                    res = self._find_autoframe_box(frame)
                 except Exception as exc:      # 保护主线程：检测失败只记原因
                     res = {"ok": False, "reason": type(exc).__name__}
                 if res.get("ok"):
@@ -1451,6 +1443,31 @@ class MainWindowMinimapMixin:
             return path
         except Exception:
             return None
+
+    def _find_autoframe_box(self, frame) -> dict:
+        """P0: 先裁左上角 ROI 再转 BGR，避免 1080p 整帧转色卡主线程。"""
+        roi = self._autoframe_roi()
+        if frame is None or cv2 is None:
+            return {"ok": False, "reason": "unavailable"}
+        fh, fw = frame.shape[:2]
+        if roi is None:
+            rx, ry, rw, rh = 0, 0, int(fw * minimap_autoframe.ROI_W_RATIO), int(fh * minimap_autoframe.ROI_H_RATIO)
+        else:
+            rx, ry, rw, rh = (int(v) for v in roi)
+        rx = max(0, min(rx, fw - 1))
+        ry = max(0, min(ry, fh - 1))
+        rw = max(1, min(rw, fw - rx))
+        rh = max(1, min(rh, fh - ry))
+        sub = frame[ry:ry + rh, rx:rx + rw]
+        if sub.size == 0:
+            return {"ok": False, "reason": "empty_roi"}
+        sub_bgr = cv2.cvtColor(sub, cv2.COLOR_RGB2BGR) if getattr(sub, "ndim", 0) == 3 else sub
+        res = minimap_autoframe.find_inner_box(sub_bgr, (0, 0, rw, rh))
+        if res.get("ok"):
+            res = dict(res)
+            res["x"] = int(res["x"]) + rx
+            res["y"] = int(res["y"]) + ry
+        return res
 
     def _autoframe_roi(self):
         """寻框 ROI：识别区左上 40%×50%，坐标必须是 **frame 内坐标**。

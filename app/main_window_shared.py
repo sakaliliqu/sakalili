@@ -545,7 +545,7 @@ class DetectWorker(QObject):
         self._seq += 1
         publish({
             "seq": self._seq,
-            "ts": time.time(),
+            "ts": float(meta.get("capture_ts") or time.time()),
             "generation": meta.get("generation"),
             "source": meta.get("source", "screen"),
             "reason": meta.get("reason", ""),
@@ -556,7 +556,10 @@ class DetectWorker(QObject):
             "detections": [
                 {"cls_id": d.cls_id, "name": d.name, "conf": d.conf,
                  "xyxy": list(d.xyxy), "zone": d.zone,
-                 "region": list(d.region) if d.region else None}
+                 "region": list(d.region) if d.region else None,
+                 **({"cv_star": d.cv_star} if getattr(d, "cv_star", None) is not None else {}),
+                 **({"cv_name": d.cv_name} if getattr(d, "cv_name", None) is not None else {}),
+                 **({"cv_hat": d.cv_hat} if getattr(d, "cv_hat", None) is not None else {})}
                 for d in detections
             ],
         }, self._result_path)
