@@ -1384,7 +1384,7 @@ class MainWindowIOMixin:
         for t in tags:
             if t in ("LKVM", "LKVM发布", "分域", "小地图", "区域", "识别", "DEBUG",
                      "预览", "采集卡", "双层挂机", "多层挂机", "平台挂机", "挂机",
-                     "安全区", "离区提醒"):
+                     "安全区", "离区提醒", "测谎检测", "测谎"):
                 return "识别画面"
         return "其他"
 
@@ -1634,6 +1634,14 @@ class MainWindowIOMixin:
             self.vital_worker.shutdown()
             self.vital_thread.quit()
             self.vital_thread.wait(1000)
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "lie_worker"):
+                self.lie_worker.shutdown()
+            if hasattr(self, "lie_thread"):
+                self.lie_thread.quit()
+                self.lie_thread.wait(1000)
         except Exception:
             pass
         # 退出前把内存缓存强制落盘，避免最后 200ms 的降频窗口里的状态丢失

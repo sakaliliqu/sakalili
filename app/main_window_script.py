@@ -436,6 +436,195 @@ class MainWindowScriptMixin:
         # 启动即发布一次（enabled/区域状态），避免脚本读到上一次运行残留的旧状态
         self._publish_vital_state()
 
+    # ---------------------- 测谎弹窗检测（本地 OpenCV） --------------------- #
+    def _setup_lie_thread(self) -> None:
+        self.lie_thread = QThread(self)
+        self.lie_worker = LieDetectWorker()
+        self.lie_worker.moveToThread(self.lie_thread)
+        self.lie_thread.started.connect(self.lie_worker.run)
+        self.lie_worker.updated.connect(self._on_lie_detected)
+        self.lie_worker.warning.connect(self._log_script)
+        self.lie_thread.start()
+        self._refresh_lie_status_idle()
+
+    def _lie_detect_enabled(self) -> bool:
+        chk = getattr(self, "lie_detect_enabled_check", None)
+        if chk is not None:
+            return bool(chk.isChecked())
+        return bool(self.key_config.get("lie_detect_enabled", True))
+
+    def _lie_detect_interval_s(self) -> float:
+        combo = getattr(self, "lie_detect_freq_combo", None)
+        if combo is not None:
+            ms = int(combo.currentData() or 500)
+        else:
+            ms = int(self.key_config.get("lie_detect_interval_ms", 500) or 500)
+        return max(0.1, min(5.0, ms / 1000.0))
+
+    def _lie_detect_frame_crop(self, frame):
+        if frame is None or getattr(frame, "size", 0) == 0:
+            return None
+        if self.capture_source in ("camera", "lkvm") and self.region:
+            fh, fw = int(frame.shape[0]), int(frame.shape[1])
+            rx, ry, rw, rh = (int(v) for v in self.region[:4])
+            rx = max(0, min(rx, max(0, fw - 1)))
+            ry = max(0, min(ry, max(0, fh - 1)))
+            rw = max(1, min(rw, fw - rx))
+            rh = max(1, min(rh, fh - ry))
+            if (rx, ry, rw, rh) != (0, 0, fw, fh) and rw >= 64 and rh >= 64:
+                return frame[ry:ry + rh, rx:rx + rw]
+        return frame
+
+    def _maybe_lie_detect(self, frame, *, manual: bool = False) -> None:
+        worker = getattr(self, "lie_worker", None)
+        if worker is None or frame is None:
+            return
+        if not manual and not self._lie_detect_enabled():
+            return
+        now = time.monotonic()
+        if not manual:
+            if now - float(getattr(self, "_lie_last_submit_at", 0.0)) < self._lie_detect_interval_s():
+                return
+        self._lie_last_submit_at = now
+        crop = self._lie_detect_frame_crop(frame)
+        if crop is None:
+            return
+        loose = bool(
+            self.lie_detect_loose_check.isChecked()
+            if hasattr(self, "lie_detect_loose_check")
+            else self.key_config.get("lie_detect_loose", False))
+        worker.submit(crop, loose_popup=loose, manual=manual, color_order="RGB")
+
+    def _on_lie_test_now(self) -> None:
+        if self.frame is None:
+            self._log_script("[测谎检测] 当前没有可用画面，请先启动预览或选择抓取源")
+            if hasattr(self, "lie_detect_status_label"):
+                self.lie_detect_status_label.setText("状态：无可用画面")
+            return
+        self._maybe_lie_detect(self.frame, manual=True)
+
+    def _refresh_lie_status_idle(self) -> None:
+        lbl = getattr(self, "lie_detect_status_label", None)
+        if lbl is None:
+            return
+        if not self._lie_detect_enabled():
+            lbl.setText("状态：未启用（勾选上方开关开启后台低频检测）")
+        else:
+            lbl.setText("状态：监控中（等待画面…）")
+
+    def _on_lie_settings_changed(self, *_args) -> None:
+        self._save_key_config_now()
+        worker = getattr(self, "lie_worker", None)
+        if worker is not None:
+            worker.reset_streak()
+        self._lie_active = False
+        self._refresh_lie_status_idle()
+
+    def _play_lie_beep(self) -> None:
+        def _run() -> None:
+            try:
+                import winsound
+                for _ in range(2):
+                    winsound.Beep(1180, 220)
+                    time.sleep(0.08)
+                return
+            except Exception:
+                pass
+            try:
+                QApplication.beep()
+            except Exception:
+                pass
+        threading.Thread(target=_run, daemon=True, name="lie-beep").start()
+
+    def _on_lie_detected(self, res: dict) -> None:
+        if not isinstance(res, dict):
+            return
+        self._lie_last_result = res
+        cost_ms = float(res.get("cost_ms", 0.0) or 0.0)
+        win = getattr(self, "_lie_cost_win", None)
+        if win is not None:
+            win.append(cost_ms)
+            avg_ms = sum(win) / len(win)
+        else:
+            avg_ms = cost_ms
+        sz = res.get("analysis_size") or (0, 0)
+        if hasattr(self, "lie_detect_perf_label"):
+            hz = 1.0 / max(0.1, self._lie_detect_interval_s())
+            self.lie_detect_perf_label.setText(
+                f"耗时：本次 {cost_ms:.1f} ms · 近 {len(win) if win else 1} 次均 {avg_ms:.1f} ms"
+                f"（分析 {sz[0]}×{sz[1]} @ {hz:.0f} 次/秒）")
+        manual = bool(res.get("manual", False))
+        detected = bool(res.get("detected", False))
+        confirmed = bool(res.get("confirmed", False))
+        label = str(res.get("label") or "无")
+        now_str = time.strftime("%H:%M:%S")
+        if hasattr(self, "lie_detect_status_label"):
+            if detected:
+                tag = "测试命中" if manual else ("已确认告警" if confirmed else "待确认")
+                self.lie_detect_status_label.setText(f"状态：⚠ {label}（{tag} · {now_str}）")
+            elif manual:
+                self.lie_detect_status_label.setText(f"状态：测试未发现测谎弹窗（{now_str}）")
+            elif self._lie_detect_enabled():
+                self.lie_detect_status_label.setText(f"状态：监控中 · 正常（{now_str}）")
+            else:
+                self.lie_detect_status_label.setText("状态：未启用")
+        if manual:
+            self._log_script(
+                f"[测谎检测] 手动检测结果：{label if detected else '未命中'}"
+                f"（耗时 {cost_ms:.1f} ms，测试模式不触发停机/推送）")
+            return
+        if not self._lie_detect_enabled():
+            return
+        if confirmed:
+            was_active = bool(getattr(self, "_lie_active", False))
+            self._lie_active = True
+            self._handle_lie_confirmed(res, first_edge=not was_active)
+        else:
+            if getattr(self, "_lie_active", False):
+                self._lie_active = False
+                self._log_script("[测谎检测] 测谎弹窗已消失，恢复正常监控")
+
+    def _handle_lie_confirmed(self, res: dict, first_edge: bool = True) -> None:
+        now = time.monotonic()
+        label = str(res.get("label") or "测谎弹窗")
+        action = (str(self.lie_detect_action_combo.currentData() or "stop")
+                  if hasattr(self, "lie_detect_action_combo")
+                  else str(self.key_config.get("lie_detect_action", "stop") or "stop"))
+        if first_edge:
+            self._log_script(f"[测谎检测] ⚠ 确认命中：{label}（耗时 {res.get('cost_ms', 0):.1f} ms）")
+        # 自动停止或暂停挂机脚本（带 3s 冷却防止连续帧重复动作）
+        if self.script_runner.running and (now - float(getattr(self, "_lie_last_action_at", 0.0)) >= 3.0):
+            if action == "stop":
+                self._lie_last_action_at = now
+                self._log_script(f"[测谎检测] 命中 {label} → 自动停止挂机脚本")
+                self._stop_script()
+            elif action == "pause":
+                self._lie_last_action_at = now
+                ok = self.script_runner.set_paused(True)
+                self._log_script(
+                    f"[测谎检测] 命中 {label} → 已自动暂停挂机脚本（按 F10 恢复）"
+                    if ok else
+                    f"[测谎检测] 命中 {label} → 暂停指令发送失败，改用停止脚本")
+                if not ok:
+                    self._stop_script()
+        # 本地提示音（5s 冷却）
+        beep_on = bool(
+            self.lie_detect_beep_check.isChecked()
+            if hasattr(self, "lie_detect_beep_check")
+            else self.key_config.get("lie_detect_beep", True))
+        if beep_on and (now - float(getattr(self, "_lie_last_beep_at", 0.0)) >= 5.0):
+            self._lie_last_beep_at = now
+            self._play_lie_beep()
+        # 企业微信提醒（30s 冷却，复用异步通道不卡 UI）
+        wx_on = bool(
+            self.lie_detect_wechat_check.isChecked()
+            if hasattr(self, "lie_detect_wechat_check")
+            else self.key_config.get("lie_detect_wechat", True))
+        if wx_on and (now - float(getattr(self, "_lie_last_wechat_at", 0.0)) >= 30.0):
+            self._lie_last_wechat_at = now
+            act_txt = {"stop": "已自动停止挂机脚本", "pause": "已自动暂停挂机脚本"}.get(action, "仅告警")
+            self._notify_ugp1_async(f"⚠ 检测到{label}（{act_txt}）", "[测谎检测]")
+
     def _on_vital_ocr_updated(self, result) -> None:
         if not isinstance(result, dict):
             return
@@ -656,13 +845,23 @@ class MainWindowScriptMixin:
             self._set_auto_check(False)
             self._update_script_buttons()
 
-    def _prepare_link(self) -> None:
+    def _bridge_enabled(self) -> bool:
+        """脚本桥接总开关：未勾选时不启用、开启脚本也不自动连接。"""
+        chk = getattr(self, "ugp1_auto_connect_check", None)
+        if chk is not None:
+            return bool(chk.isChecked())
+        return bool(self.key_config.get("bridge_auto_connect", False))
+
+    def _prepare_link(self) -> bool:
         """「运行」= 只做链路准备：启动桥接监听 + 主程序执行插件指令。
 
         不启动挂机脚本、不触发识别；串口只在真正收到 move_px/click 时才懒打开。
         转发归属切到主程序，脚本运行时会再切回脚本。
         """
         self._stop_all_active = False     # 用户重新开始：允许转发回调恢复
+        if not self._bridge_enabled():
+            self._log_script("[桥接] 未勾选「启用脚本桥接」，不启用桥接监听")
+            return False
         # 转发前提：鼠标输出总开关必须开启；未勾选时自动勾上并记录
         if hasattr(self, "ugp1_mouse_output_check") \
                 and not self.ugp1_mouse_output_check.isChecked():
@@ -673,12 +872,16 @@ class MainWindowScriptMixin:
             self.ugp1.set_mouse_forward(True)
         self._log_script(
             "[链路] 已准备：桥接监听中，插件 move_px/click 由主程序执行（脚本未运行）")
+        return True
 
     def _run_link(self) -> None:
         """点「运行」：只准备链路，不启动脚本、不做识别。"""
-        self._prepare_link()
-        self.statusBar().showMessage(
-            "链路已准备：插件指令由主程序执行；勾选「开始挂机」才启动脚本")
+        if self._prepare_link():
+            self.statusBar().showMessage(
+                "链路已准备：插件指令由主程序执行；勾选「开始挂机」才启动脚本")
+        else:
+            self.statusBar().showMessage(
+                "未勾选「启用脚本桥接」（可在「测谎页面」勾选），桥接未启动")
 
     def _forward_client_rect(self, hwnd: int):
         if not hwnd:
@@ -699,9 +902,9 @@ class MainWindowScriptMixin:
             f"{self._backend_label(str(self.key_config.get('input_backend') or 'serial'))}")
         # 手动转发必须先停：同一根串口只能有一个整帧写者
         self._stop_forward("脚本启动")
-        self._prepare_link()
+        bridge_on = self._prepare_link()
         # 转发交给脚本：先关主程序转发，等上一次停机/急停后台补发彻底结束，再主动释放串口，避免与脚本抢 COM 口
-        if hasattr(self, "ugp1"):
+        if bridge_on and hasattr(self, "ugp1"):
             self.ugp1.set_mouse_forward(False)
         if hasattr(self, "_wait_release_done"):
             self._wait_release_done(timeout=3.0, cancel_pending=True)

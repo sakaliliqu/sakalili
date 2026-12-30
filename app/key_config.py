@@ -87,6 +87,13 @@ DEFAULT_KEY_CONFIG = {
     # 只监听本机回环，插件在另一台机时需自行改 host 并评估暴露面。
     "bridge_host": "127.0.0.1",
     "bridge_port": 24910,
+    "bridge_auto_connect": False,      # 脚本桥接总开关：勾选时开启脚本自动连接，未勾选不启用
+    "lie_detect_enabled": True,        # 测谎弹窗检测开关（本地 OpenCV 低频后台线程）
+    "lie_detect_loose": False,         # 测谎弹窗宽松模式（无标题时校验纹理与外框）
+    "lie_detect_interval_ms": 500,     # 测谎弹窗检测间隔（毫秒，默认 500ms = 2 次/秒）
+    "lie_detect_action": "stop",       # 命中测谎动作：stop=停止脚本；pause=暂停脚本；alert_only=仅告警
+    "lie_detect_wechat": True,         # 命中测谎弹窗时发企业微信提醒
+    "lie_detect_beep": True,           # 命中测谎弹窗时本地提示音
     "grind_mode": "platform_patrol",     # platform_patrol=平台巡逻；dual_layer=双层挂机；multi_layer=多层挂机；patrol=全图巡路
     "detect_fps": 12,                  # 屏幕/窗口抓图与识别提交的帧率上限（5~20）
     "tolerance_px": 12,                # 平台挂机的容错半径（小地图像素）
@@ -295,6 +302,13 @@ def _coerce(data) -> dict:
         "ugp1_prewarm_click": list(DEFAULT_KEY_CONFIG["ugp1_prewarm_click"]),
         "bridge_host": str(DEFAULT_KEY_CONFIG["bridge_host"]),
         "bridge_port": int(DEFAULT_KEY_CONFIG["bridge_port"]),
+        "bridge_auto_connect": bool(DEFAULT_KEY_CONFIG["bridge_auto_connect"]),
+        "lie_detect_enabled": bool(DEFAULT_KEY_CONFIG["lie_detect_enabled"]),
+        "lie_detect_loose": bool(DEFAULT_KEY_CONFIG["lie_detect_loose"]),
+        "lie_detect_interval_ms": int(DEFAULT_KEY_CONFIG["lie_detect_interval_ms"]),
+        "lie_detect_action": str(DEFAULT_KEY_CONFIG["lie_detect_action"]),
+        "lie_detect_wechat": bool(DEFAULT_KEY_CONFIG["lie_detect_wechat"]),
+        "lie_detect_beep": bool(DEFAULT_KEY_CONFIG["lie_detect_beep"]),
         "bridge_esc_enabled": bool(DEFAULT_KEY_CONFIG["bridge_esc_enabled"]),
         "bridge_esc_delay_s": list(DEFAULT_KEY_CONFIG["bridge_esc_delay_s"]),
         "bridge_esc_hold_ms": list(DEFAULT_KEY_CONFIG["bridge_esc_hold_ms"]),
@@ -885,7 +899,9 @@ def _coerce(data) -> dict:
                 "fullmap_enable_long_drop", "fullmap_scroll_capture",
                 "fullmap_combat_enabled", "attack_mouse_enabled",
                 "normal_enable", "jc_alert_enabled", "jc_result_esc_enabled",
-                "away_alert_enabled", "jz_alert_enabled", "jc_rec_enabled"):
+                "away_alert_enabled", "jz_alert_enabled", "jc_rec_enabled",
+                "bridge_auto_connect", "lie_detect_enabled", "lie_detect_loose",
+                "lie_detect_wechat", "lie_detect_beep"):
         _ev = data.get(_ef, DEFAULT_KEY_CONFIG[_ef])
         if isinstance(_ev, str):
             _ev = _ev.strip().lower() in ("1", "true", "yes", "on")
@@ -908,6 +924,14 @@ def _coerce(data) -> dict:
                 "hud_mask_bottom_px", DEFAULT_KEY_CONFIG["hud_mask_bottom_px"])))))
     except (TypeError, ValueError):
         out["hud_mask_bottom_px"] = int(DEFAULT_KEY_CONFIG["hud_mask_bottom_px"])
+    try:
+        out["lie_detect_interval_ms"] = max(
+            100, min(5000, int(float(data.get("lie_detect_interval_ms",
+                                              out["lie_detect_interval_ms"])))))
+    except (TypeError, ValueError):
+        pass
+    _lie_act = str(data.get("lie_detect_action") or out["lie_detect_action"]).strip().lower()
+    out["lie_detect_action"] = _lie_act if _lie_act in ("stop", "pause", "alert_only") else "stop"
     return out
 
 

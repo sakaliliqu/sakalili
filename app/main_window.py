@@ -88,6 +88,14 @@ class MainWindow(MainWindowUIMixin, MainWindowCaptureMixin, MainWindowMinimapMix
         self._vital_ocr_at = 0.0
         self._vital_seq = 0
         self._vital_log_at: dict[str, float] = {}
+        # 本地 OpenCV 测谎弹窗检测状态（低频后台线程）
+        self._lie_last_submit_at = 0.0
+        self._lie_last_result: dict = {}
+        self._lie_last_action_at = 0.0
+        self._lie_last_wechat_at = 0.0
+        self._lie_last_beep_at = 0.0
+        self._lie_active = False
+        self._lie_cost_win = deque(maxlen=20)
         # 脚本按键 / 攻击范围配置（界面编辑，落 key_config.json 供脚本读取）
         self.key_config = load_key_config()
         # 跨线程安全布尔缓存：供 _log_verbose 在后台线程读取，不直接访问 Qt 控件
@@ -258,6 +266,7 @@ class MainWindow(MainWindowUIMixin, MainWindowCaptureMixin, MainWindowMinimapMix
                 self._log_files = {}
         self._setup_detect_thread()
         self._setup_vital_thread()
+        self._setup_lie_thread()
         self._setup_monitor()
 
         self.capture_timer = QTimer(self)

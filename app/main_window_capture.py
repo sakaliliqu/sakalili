@@ -635,6 +635,34 @@ class MainWindowCaptureMixin:
                             if hasattr(self, "ugp1_port_spin")
                             else int(self.key_config.get("bridge_port")
                                      or BRIDGE_DEFAULT_PORT)),
+            "bridge_auto_connect": (
+                bool(self.ugp1_auto_connect_check.isChecked())
+                if hasattr(self, "ugp1_auto_connect_check")
+                else bool(self.key_config.get("bridge_auto_connect", False))),
+            "lie_detect_enabled": (
+                bool(self.lie_detect_enabled_check.isChecked())
+                if hasattr(self, "lie_detect_enabled_check")
+                else bool(self.key_config.get("lie_detect_enabled", True))),
+            "lie_detect_loose": (
+                bool(self.lie_detect_loose_check.isChecked())
+                if hasattr(self, "lie_detect_loose_check")
+                else bool(self.key_config.get("lie_detect_loose", False))),
+            "lie_detect_interval_ms": (
+                int(self.lie_detect_freq_combo.currentData() or 500)
+                if hasattr(self, "lie_detect_freq_combo")
+                else int(self.key_config.get("lie_detect_interval_ms", 500) or 500)),
+            "lie_detect_action": (
+                str(self.lie_detect_action_combo.currentData() or "stop")
+                if hasattr(self, "lie_detect_action_combo")
+                else str(self.key_config.get("lie_detect_action", "stop") or "stop")),
+            "lie_detect_wechat": (
+                bool(self.lie_detect_wechat_check.isChecked())
+                if hasattr(self, "lie_detect_wechat_check")
+                else bool(self.key_config.get("lie_detect_wechat", True))),
+            "lie_detect_beep": (
+                bool(self.lie_detect_beep_check.isChecked())
+                if hasattr(self, "lie_detect_beep_check")
+                else bool(self.key_config.get("lie_detect_beep", True))),
             # 旧 UGP1 命名管道已由脚本桥接替代，密钥原样保留、不随保存清空
             "ugp1_token_hex": str(self.key_config.get("ugp1_token_hex") or ""),
             "ugp1_mouse_gain": (float(self.ugp1_gain_spin.value())
@@ -2150,6 +2178,12 @@ class MainWindowCaptureMixin:
             if now_mm - float(getattr(self, "_idle_mm_pub_at", 0.0)) >= 0.2:
                 self._idle_mm_pub_at = now_mm
                 self._publish_minimap(frame)
+        try:
+            self._maybe_lie_detect(frame)
+        except Exception as exc:  # noqa: BLE001 - 测谎检测异常不影响主识别
+            if not getattr(self, "_lie_submit_err_logged", False):
+                self._lie_submit_err_logged = True
+                self._log_script(f"[测谎检测] 提交异常（忽略）：{exc}")
         if self.detect_auto_check.isChecked():
             self._maybe_auto_detect()
 
@@ -3456,7 +3490,8 @@ class MainWindowCaptureMixin:
 
     def _update_ugp1_buttons(self) -> None:
         listening = bool(self.ugp1.running)
-        self.btn_ugp1_listen.setEnabled(not listening)
+        enabled = self._bridge_enabled()
+        self.btn_ugp1_listen.setEnabled(enabled and not listening)
         self.btn_ugp1_stop.setEnabled(listening)
 
     def _stop_ugp1_if_active(self, reason: str) -> None:
@@ -3517,6 +3552,10 @@ class MainWindowCaptureMixin:
         return region
 
     def _connect_ugp1(self) -> None:
+        if not self._bridge_enabled():
+            self._log_script("[桥接] 未勾选「启用脚本桥接」，不启动监听")
+            self._update_ugp1_buttons()
+            return
         if self.ugp1.running:
             return
         self._save_key_config_now()
@@ -3568,6 +3607,20 @@ class MainWindowCaptureMixin:
         if hasattr(self, "ugp1"):
             self.ugp1.set_gain(float(value), log=False)
         self._save_key_config_now()
+
+    def _on_ugp1_auto_connect_changed(self, checked: bool) -> None:
+        """脚本桥接总开关：未勾选时不启用；取消勾选时若正在监听则立即停止。"""
+        self._save_key_config_now()
+        if not checked and hasattr(self, "ugp1") and (
+                self.ugp1.running or self.ugp1.state != "disconnected"):
+            self._disconnect_ugp1()
+            self._log_script("[桥接] 已取消勾选「启用脚本桥接」，已停止当前监听")
+        else:
+            self._log_script(
+                "[桥接] 已启用脚本桥接（开启脚本时自动连接）"
+                if checked else
+                "[桥接] 已停用脚本桥接（开启脚本时不连接）")
+        self._update_ugp1_buttons()
 
     def _on_ugp1_mouse_output_changed(self, checked: bool) -> None:
         """鼠标输出开关：立即作用于桥接（运行中生效）并落盘。"""

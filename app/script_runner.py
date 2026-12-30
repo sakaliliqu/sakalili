@@ -467,6 +467,12 @@ class ScriptRunner:
             proc = self._proc
         return self._send_control_cmd(proc, "TOGGLE_PAUSE")
 
+    def set_paused(self, paused: bool) -> bool:
+        """通过 stdin 控制管道显式暂停或恢复运行中的脚本子进程。"""
+        with self._lock:
+            proc = self._proc
+        return self._send_control_cmd(proc, "PAUSE" if paused else "RESUME")
+
     def stop(self, wait: float = 0.0) -> bool:
         """停止脚本进程：先经 stdin 管道发 STOP 触发优雅释放，超时再强杀兜底（H1）。
 

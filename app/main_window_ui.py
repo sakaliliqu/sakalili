@@ -125,6 +125,7 @@ class MainWindowUIMixin:
         tab_canvas, page_canvas, lay_canvas = _make_tab_page()
         tab_keys, page_keys, lay_keys = _make_tab_page()
         tab_auto, page_auto, lay_auto = _make_tab_page()
+        tab_lie, page_lie, lay_lie = _make_tab_page()
         tab_pub, page_pub, lay_pub = _make_tab_page()
 
         # 画布视图标签页内的分组（控件在下方按键组构建时逐一放入这些布局）
@@ -1440,9 +1441,98 @@ class MainWindowUIMixin:
         self._refresh_forward_window_label()
         lay_auto.addWidget(g_forward)
 
+        # ---------------- 测谎弹窗检测（本地 OpenCV） ----------------
+        g_lie = QGroupBox("测谎弹窗检测（本地 OpenCV）")
+        v_lie = QVBoxLayout(g_lie)
+        self.lie_detect_enabled_check = QCheckBox("启用测谎弹窗检测（低频后台线程）")
+        self.lie_detect_enabled_check.setChecked(
+            bool(self.key_config.get("lie_detect_enabled", True)))
+        self.lie_detect_enabled_check.setToolTip(
+            "使用独立低频后台线程识别居中测谎/倒计时弹窗（默认 2 次/秒，CPU 占用 <0.5%）；\n"
+            "UM 正在接管测谎小游戏期间自动休眠。")
+        self.lie_detect_enabled_check.toggled.connect(self._on_lie_settings_changed)
+        v_lie.addWidget(self.lie_detect_enabled_check)
+
+        self.lie_detect_loose_check = QCheckBox("宽松模式（标题未命中时校验纹理与外框）")
+        self.lie_detect_loose_check.setChecked(
+            bool(self.key_config.get("lie_detect_loose", False)))
+        self.lie_detect_loose_check.setToolTip(
+            "标题模板匹配不到时，允许通过内部纹理复杂度与外框平滑度连续 2 帧确认。")
+        self.lie_detect_loose_check.toggled.connect(self._on_lie_settings_changed)
+        v_lie.addWidget(self.lie_detect_loose_check)
+
+        lie_form = QFormLayout()
+        self.lie_detect_freq_combo = QComboBox()
+        self.lie_detect_freq_combo.addItem("1 次/秒（省电）", 1000)
+        self.lie_detect_freq_combo.addItem("2 次/秒（推荐）", 500)
+        self.lie_detect_freq_combo.addItem("4 次/秒（高灵敏）", 250)
+        _lie_iv = int(self.key_config.get("lie_detect_interval_ms", 500) or 500)
+        _lie_iv_idx = self.lie_detect_freq_combo.findData(_lie_iv)
+        self.lie_detect_freq_combo.setCurrentIndex(_lie_iv_idx if _lie_iv_idx >= 0 else 1)
+        self.lie_detect_freq_combo.currentIndexChanged.connect(self._on_lie_settings_changed)
+        lie_form.addRow("检测频率", self.lie_detect_freq_combo)
+
+        self.lie_detect_action_combo = QComboBox()
+        self.lie_detect_action_combo.addItem("自动停止挂机脚本（推荐）", "stop")
+        self.lie_detect_action_combo.addItem("自动暂停挂机脚本（F10 通道）", "pause")
+        self.lie_detect_action_combo.addItem("仅告警不停止脚本", "alert_only")
+        _lie_act = str(self.key_config.get("lie_detect_action", "stop") or "stop")
+        _lie_act_idx = self.lie_detect_action_combo.findData(_lie_act)
+        self.lie_detect_action_combo.setCurrentIndex(_lie_act_idx if _lie_act_idx >= 0 else 0)
+        self.lie_detect_action_combo.setToolTip(
+            "检测到测谎弹窗时对挂机脚本执行的动作：\n"
+            "- 自动停止：立即终止挂机脚本并释放全部键鼠；\n"
+            "- 自动暂停：发 PAUSE 暂停挂机并释放键鼠（按 F10 恢复）；\n"
+            "- 仅告警：只写日志、发通知与提示音。")
+        self.lie_detect_action_combo.currentIndexChanged.connect(self._on_lie_settings_changed)
+        lie_form.addRow("命中动作", self.lie_detect_action_combo)
+        self._wheel_safe(self.lie_detect_freq_combo, self.lie_detect_action_combo)
+        v_lie.addLayout(lie_form)
+
+        lie_alert_row = QHBoxLayout()
+        self.lie_detect_wechat_check = QCheckBox("企业微信提醒")
+        self.lie_detect_wechat_check.setChecked(
+            bool(self.key_config.get("lie_detect_wechat", True)))
+        self.lie_detect_wechat_check.toggled.connect(self._on_lie_settings_changed)
+        self.lie_detect_beep_check = QCheckBox("本地提示音")
+        self.lie_detect_beep_check.setChecked(
+            bool(self.key_config.get("lie_detect_beep", True)))
+        self.lie_detect_beep_check.toggled.connect(self._on_lie_settings_changed)
+        lie_alert_row.addWidget(self.lie_detect_wechat_check)
+        lie_alert_row.addWidget(self.lie_detect_beep_check)
+        lie_alert_row.addStretch(1)
+        v_lie.addLayout(lie_alert_row)
+
+        lie_btn_row = QHBoxLayout()
+        self.btn_lie_test_now = QPushButton("立即检测当前帧")
+        self.btn_lie_test_now.setToolTip("对当前预览画面跑一次测谎弹窗检测并显示耗时（测试不触发停机/推送）")
+        self.btn_lie_test_now.clicked.connect(self._on_lie_test_now)
+        lie_btn_row.addWidget(self.btn_lie_test_now)
+        lie_btn_row.addStretch(1)
+        v_lie.addLayout(lie_btn_row)
+
+        self.lie_detect_status_label = QLabel("状态：等待画面…")
+        self.lie_detect_status_label.setObjectName("Hint")
+        self.lie_detect_status_label.setWordWrap(True)
+        v_lie.addWidget(self.lie_detect_status_label)
+
+        self.lie_detect_perf_label = QLabel("耗时：—")
+        self.lie_detect_perf_label.setObjectName("Hint")
+        self.lie_detect_perf_label.setWordWrap(True)
+        v_lie.addWidget(self.lie_detect_perf_label)
+        lay_lie.addWidget(g_lie)
+
         # ---------------- 脚本桥接（TCP NDJSON 服务） ----------------
         g_ugp1 = QGroupBox("7 · 脚本桥接（TCP NDJSON 服务）")
         v = QVBoxLayout(g_ugp1)
+        self.ugp1_auto_connect_check = QCheckBox("启用脚本桥接（开启脚本时自动连接）")
+        self.ugp1_auto_connect_check.setChecked(
+            bool(self.key_config.get("bridge_auto_connect", False)))
+        self.ugp1_auto_connect_check.setToolTip(
+            "勾选后：开启挂机脚本或点击「运行」时自动启动脚本桥接监听；\n"
+            "不勾选：完全不启用脚本桥接，开启脚本也不连接（取消勾选会立即停止当前监听）。")
+        self.ugp1_auto_connect_check.toggled.connect(self._on_ugp1_auto_connect_changed)
+        v.addWidget(self.ugp1_auto_connect_check)
         ugp1_form = QFormLayout()
         self.ugp1_host_edit = QLineEdit(
             str(self.key_config.get("bridge_host") or BRIDGE_DEFAULT_HOST))
@@ -1530,7 +1620,7 @@ class MainWindowUIMixin:
         ugp1_hint.setObjectName("Hint")
         ugp1_hint.setWordWrap(True)
         v.addWidget(ugp1_hint)
-        lay_auto.addWidget(g_ugp1)
+        lay_lie.addWidget(g_ugp1)
 
         # ---------------- 企业微信通知与测谎录像 ----------------
         g_notify = QGroupBox("8 · 企业微信通知与测谎录像")
@@ -1587,7 +1677,7 @@ class MainWindowUIMixin:
         rec_row.addWidget(self.btn_jc_rec_browse)
         ntf_form.addRow("录像保存目录", rec_row)
         v_ntf.addLayout(ntf_form)
-        lay_auto.addWidget(g_notify)
+        lay_lie.addWidget(g_notify)
 
         # ---------------- 发布 LKVM（原独立 lkvm_publisher.py 集成进主程序） ----------------
         g_pub = QGroupBox("发布 LKVM（采集卡 → 共享内存）")
@@ -1634,13 +1724,14 @@ class MainWindowUIMixin:
         v_pub.addWidget(pub_hint)
         lay_pub.addWidget(g_pub)
 
-        for _lay in (lay_screen, lay_canvas, lay_keys, lay_auto, lay_pub):
+        for _lay in (lay_screen, lay_canvas, lay_keys, lay_auto, lay_lie, lay_pub):
             _lay.addStretch(1)
         self.right_tabs = QTabWidget()
         self.right_tabs.addTab(tab_screen, "屏幕与识别")
         self.right_tabs.addTab(tab_canvas, "画布视图")
         self.right_tabs.addTab(tab_keys, "按键")
         self.right_tabs.addTab(tab_auto, "自动化")
+        self.right_tabs.addTab(tab_lie, "测谎页面")
         self.right_tabs.addTab(tab_pub, "发布LKVM")
         right_layout.addWidget(self.right_tabs)
 
@@ -1652,7 +1743,7 @@ class MainWindowUIMixin:
         # 右侧控件栏：宽度按各标签页内容的最大宽度一次定死，
         # 保证所有控件完整显示、不需要横向滚动；固定下来避免按钮文字变化
         # （如"识别中…"）导致整栏宽度抖动。每个标签页内部各自纵向滚动。
-        _pages = (page_screen, page_canvas, page_keys, page_auto, page_pub)
+        _pages = (page_screen, page_canvas, page_keys, page_auto, page_lie, page_pub)
         bar_w = max(max(p.sizeHint().width(), p.minimumSizeHint().width())
                     for p in _pages)
         bar_w += tab_screen.verticalScrollBar().sizeHint().width()

@@ -175,6 +175,7 @@ from .script_runner import ScriptRunner
 from .vitals import (VitalWorker,
                      build_state as build_vital_state,
                      write_state as write_vital_state)
+from .lie_detector import LieDetectWorker, detect_dialogs_fullframe
 from .window_capture import (
     WindowCapturer,
     WindowError,
