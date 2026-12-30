@@ -34,7 +34,7 @@ WALK_TOL = 18            # 走位到位容差（px）
 WALK_TIMEOUT = 3.5       # 走位超时（s）
 WALK_SPEED_EST = 120.0   # 走位速度估计（px/s），超时按距离自适应用
 WALK_POS_LOST_STOP_S = 0.4  # 走位中位置读数连续丢失超过该时长：立即松键退出（不盲按方向键）
-EDGE_BLOCK_S = 0.0       # 0 = 关闭边拉黑（自订路线不拉黑，失败直接重试）
+EDGE_BLOCK_S = 25.0      # A3：同边连续失败≥2次后短拉黑 25s，引导 Dijkstra 自动换路
 SAFE_MARGIN = 25         # 防跌落安全裕量（离平台边缘）
 SAFE_MARGIN_MAX = 35     # 05 §9.2：140% 移速对应的上限
 
@@ -2518,11 +2518,30 @@ class MotionController:
         if act == "JUMP_UP":
             rng = edge.trigger_x_range
             if rng:
-                _jtx = 0.5 * (float(rng[0]) + float(rng[1]))
-                if self.humanize_hold is not None:
-                    _jtx = self._jitter_in_range(_jtx, rng, max_jitter=10.0)
-                if not self.walk_to_x(_jtx):
-                    return False
+                lo, hi = float(rng[0]), float(rng[1])
+                if lo > hi:
+                    lo, hi = hi, lo
+                cur_pos = None
+                try:
+                    cur_pos = self.get_world_pos()
+                except Exception:
+                    cur_pos = None
+                need_walk = True
+                if cur_pos is not None:
+                    cx = float(cur_pos[0])
+                    if lo <= cx <= hi:
+                        need_walk = False
+                        _jtx = cx
+                    else:
+                        pad = min(8.0, 0.25 * max(0.0, hi - lo))
+                        _jtx = (lo + pad) if cx < lo else (hi - pad)
+                else:
+                    _jtx = 0.5 * (lo + hi)
+                if need_walk:
+                    if self.humanize_hold is not None:
+                        _jtx = self._jitter_in_range(_jtx, (lo, hi), max_jitter=10.0)
+                    if not self.walk_to_x(_jtx):
+                        return False
             try:
                 self.driver.key_down(self.jump_key)
                 self._sleep_hold(JUMP_HOLD_S)
@@ -2532,9 +2551,33 @@ class MotionController:
             return True
         if act == "DOWN_JUMP":
             rng = edge.trigger_x_range
-            tx = edge.trigger_x if edge.trigger_x is not None else (
-                0.5 * (rng[0] + rng[1]) if rng else None)
-            if tx is not None:
+            need_walk = False
+            tx = None
+            if rng:
+                lo, hi = float(rng[0]), float(rng[1])
+                if lo > hi:
+                    lo, hi = hi, lo
+                cur_pos = None
+                try:
+                    cur_pos = self.get_world_pos()
+                except Exception:
+                    cur_pos = None
+                if cur_pos is not None:
+                    cx = float(cur_pos[0])
+                    if lo <= cx <= hi:
+                        need_walk = False
+                    else:
+                        pad = min(10.0, 0.25 * max(0.0, hi - lo))
+                        tx = (lo + pad) if cx < lo else (hi - pad)
+                        need_walk = True
+                else:
+                    tx = (edge.trigger_x if edge.trigger_x is not None
+                          else 0.5 * (lo + hi))
+                    need_walk = True
+            elif edge.trigger_x is not None:
+                tx = float(edge.trigger_x)
+                need_walk = True
+            if need_walk and tx is not None:
                 if self.humanize_hold is not None and rng is not None:
                     tx = self._jitter_in_range(tx, rng, max_jitter=10.0)
                 if not self.walk_to_x(tx):
@@ -2570,6 +2613,15 @@ from fullmap_patrol_fsm import (  # noqa: E402,F401
     PatrolPhase,
     PlatformPatrolFSM,
 )
+
+
+def __getattr__(name: str):
+    """延迟导出测试桩（MockDriver），避免与 fullmap_motion_selftest 循环导入。"""
+    if name == "MockDriver":
+        from fullmap_motion_selftest import MockDriver
+        return MockDriver
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 if __name__ == "__main__":
     from fullmap_motion_selftest import _patrol_selftest, _selftest

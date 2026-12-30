@@ -466,7 +466,7 @@ CONFIG = {
     "fullmap_dynamic_node_threshold": 6,
     "fullmap_dynamic_retry_s": 600.0,
     "fullmap_dwell_s": (0.0, 0.0),       # 用户要求取消平台驻留：到台直接遍历下一平台（原 (0.25,1.0) 短驻留保留为可配）
-    "fullmap_roam_prob": 0.75,           # 到台后顺路往平台空间较大一侧多走半段路的概率（75%，0=关闭）
+    "fullmap_roam_prob": 0.30,           # 到目标台无怪时顺路多走半段的概率（30%，中途过路台不触发，0=关闭）
     # 全图巡路 · 驻留点拟人化（A+B）：#19 起默认 "arrival_bias"（到达偏置随机驻留 + 前瞻下一动作站位）；
     # 改回 "center" 则退回平台几何中心。
     "fullmap_dwell_point_mode": "arrival_bias",

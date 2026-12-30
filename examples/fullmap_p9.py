@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from typing import Callable, Optional
@@ -219,12 +220,15 @@ def filter_action_types(graph, allow_jump_grab: bool,
         list(getattr(graph, "ladders", ())),
         new_edges,
         portals=list(getattr(graph, "portals", ())),
+        has_life_data=bool(getattr(graph, "has_life_data", False)),
+        mob_rate=float(getattr(graph, "mob_rate", 1.0) or 1.0),
     )
 
 
 def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str,
-                        log_fn: Optional[Callable[[str], None]] = None) -> None:
-    """把当前规划路径（平台 id 序列 + 目标平台）写入共享内存与 JSON，供画布面板实时叠加。"""
+                        log_fn: Optional[Callable[[str], None]] = None,
+                        live_mobs: Optional[list] = None) -> None:
+    """把当前规划路径与实时 YOLO 世界怪点写入共享内存与 JSON，供画布面板实时叠加。"""
     now = time.monotonic()
     path_edges = list(getattr(fsm, "path", None) or ())
     if not path_edges:
@@ -257,7 +261,20 @@ def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str,
     if target_pid is None and len(pids) >= 2:
         target_pid = pids[-1]
     action = str(getattr(path_edges[0], "action", "")) if path_edges else ""
-    sig = (tuple(pids), target_pid, action)
+    mobs_clean: list = []
+    mobs_sig_items: list = []
+    for item in (live_mobs or ())[:40]:
+        try:
+            wx = round(float(item[0]), 1)
+            wy = round(float(item[1]), 1)
+            mpid = int(item[2]) if len(item) >= 3 and item[2] is not None else None
+            if not (math.isfinite(wx) and math.isfinite(wy)):
+                continue
+            mobs_clean.append([wx, wy, mpid])
+            mobs_sig_items.append((int(round(wx / 16.0)), int(round(wy / 16.0)), mpid))
+        except (TypeError, ValueError, IndexError):
+            continue
+    sig = (tuple(pids), target_pid, action, tuple(mobs_sig_items))
     if (sig == state.get("_patrol_path_sig")
             and now - float(state.get("_patrol_path_at") or 0.0) < 1.5):
         return
@@ -276,6 +293,7 @@ def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str,
         "path": pids,
         "target_pid": target_pid,
         "action": action,
+        "live_mobs": mobs_clean,
         "ts": time.time(),
     }
     out_path = os.path.join(out_dir, "patrol_path.json")

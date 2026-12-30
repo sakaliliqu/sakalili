@@ -2148,17 +2148,32 @@ def _fullmap_combat_decide(state, snap, mm, settings, now):
         rx, ry = float(realme[0]), float(realme[1])
         pid = loc.get("platform_id")
         world_monsters = []
+        all_world_mobs = []          # [[wx, wy_foot, pid]] 供画布实时红点叠加
+        live_mobs_by_pid = {}        # {pid: count} 供宏观 FSM 动态收益比加权
         for cand in meta.get("candidate_list") or []:
             mx, my = (float(cand["center"][0]), float(cand["center"][1]))
             wx, wy = wx0 + (mx - rx) * scale, wy0 + (my - ry) * scale
             nd = graph.node_at(wx, wy + 45.0, y_tol=90.0)
-            if pid is not None and (nd is None or int(nd.id) != int(pid)):
+            nd_id = int(nd.id) if nd is not None else None
+            all_world_mobs.append([round(wx, 1), round(wy + 45.0, 1), nd_id])
+            if nd_id is not None:
+                live_mobs_by_pid[nd_id] = live_mobs_by_pid.get(nd_id, 0) + 1
+            if pid is not None and (nd_id is None or nd_id != int(pid)):
                 continue
             world_monsters.append({
                 "x": wx, "y": wy, "track_id": cand.get("track_id"),
                 "box": cand.get("box"), "screen_center": cand.get("center"),
             })
         state["combat_world_monsters"] = world_monsters
+        state["combat_all_world_mobs"] = all_world_mobs
+        state["combat_live_mobs_by_pid"] = live_mobs_by_pid
+        state["combat_live_mobs_at"] = float(now)
+        _fsm_live = state.get("fullmap_fsm")
+        if _fsm_live is not None and hasattr(_fsm_live, "note_live_mobs"):
+            try:
+                _fsm_live.note_live_mobs(live_mobs_by_pid, now=float(now))
+            except Exception:
+                pass
         fence_raw = settings.get("combat_fence")
         fence_configured = isinstance(fence_raw, dict) and bool(fence_raw)
         fence = WorldRect.from_dict(settings.get("combat_fence_world"))
@@ -2188,10 +2203,18 @@ def _fullmap_combat_decide(state, snap, mm, settings, now):
                 if lock and not (lock_keys & allowed):
                     state["attack_lock"] = None
                     _schedule_z_release(state, "电子围栏排除栏外锁定目标")
+        # 动态同步实际攻击范围到 CombatBrain 扫描线半径（与当前单体/群攻技能一致）
+        _eff_px = (float(GROUP_ATTACK_RANGE or 240.0) if GROUP_ATTACK_ENABLED
+                   else float(ATTACK_RANGE.get("forward", 240.0) or 240.0))
+        _eff_world_r = (
+            min(600.0, max(80.0, _eff_px * float(scale)))
+            if (scale and float(scale) > 0)
+            else float(CONFIG.get("combat_skill_radius_world_px", 240.0))
+        )
         brain = state.get("combat_brain")
         if brain is None:
             brain = CombatBrain(
-                radius=float(CONFIG.get("combat_skill_radius_world_px", 240.0)),
+                radius=_eff_world_r,
                 edge_margin=float(CONFIG.get("combat_edge_margin_world_px", 25.0)),
                 center_bias=float(CONFIG.get("combat_center_bias", 0.35)),
                 arrive_tol=float(CONFIG.get("combat_arrive_tol_world_px", 18.0)),
@@ -2200,6 +2223,8 @@ def _fullmap_combat_decide(state, snap, mm, settings, now):
                 early_return_step=float(CONFIG.get("combat_early_return_step_world_px", 120.0)),
                 heat_half_life_s=float(CONFIG.get("combat_heat_half_life_s", 45.0)))
             state["combat_brain"] = brain
+        else:
+            brain.radius = _eff_world_r
         node = graph.nodes.get(int(pid)) if pid is not None else None
         bounds = (node.x_min, node.x_max) if node is not None else None
         # 视野盲区判据：candidate_list 为空只说明「屏幕内没有怪」，不等于
@@ -2242,10 +2267,13 @@ def _fullmap_combat_decide(state, snap, mm, settings, now):
     except Exception as exc:
         _log_once_platform("combat_world_err", f"P8 世界战斗决策不可用：{type(exc).__name__}: {exc}")
         return None
-    # 设计文档 P8（V7）：聚怪总开关 group_enemy_enabled 关闭时，「全图世界聚怪把
-    # engage 降级为 attack（怪一进范围就直接打）」；开启时才走聚怪站位。
+    # 设计文档 P8（V7）：聚怪总开关 group_enemy_enabled 关闭时，仅当当前位置已经能
+    # 打到怪（current_coverage > 0）才把 engage 降级为 attack（怪一进范围就直接打）；
+    # 若 current_coverage == 0（同台有可见怪但尚未进攻击框），保留 engage 走过去清掉，
+    # 避免被 _idle_no_target 判为无目标而漏怪换台。
     if (decision.action == "engage"
-            and not CONFIG.get("group_enemy_enabled", False)):
+            and not CONFIG.get("group_enemy_enabled", False)
+            and int(decision.current_coverage) > 0):
         decision = CombatDecision(
             "attack", decision.target_x, decision.reason + "_group_disabled",
             decision.layer, decision.coverage, decision.current_coverage,

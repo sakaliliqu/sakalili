@@ -1306,13 +1306,18 @@ class MainWindowMinimapMixin:
             if time.monotonic() - float(
                     getattr(self, "_platform_graph_fail_at", 0.0)) < 30.0:
                 return None
-        # 定位完整 maps JSON
+        # 定位完整 maps JSON（兼容 fullmap_data_dir + <id>.json / sakaliliqu/map 9位零填充 <id:09d>.json）
+        import sys as _sys
+        _ex_dir = resource("examples")
+        if _ex_dir and _ex_dir not in _sys.path:
+            _sys.path.insert(0, _ex_dir)
         target = None
         path = str(cfg.get("fullmap_map_json") or "").strip()
         if path and os.path.isfile(path):
             target = path
         else:
-            for p in self._fullmap_map_json_candidates(mid, cfg):
+            cands = self._fullmap_map_json_candidates(mid, cfg, explicit_dir=path if os.path.isdir(path) else "")
+            for p in cands:
                 if p and os.path.isfile(p):
                     target = p
                     break
@@ -1321,10 +1326,6 @@ class MainWindowMinimapMixin:
             self._log_script(f"[全图·拓扑] 未找到 map={mid} 的 maps JSON")
         else:
             try:
-                import sys as _sys
-                _ex_dir = resource("examples")
-                if _ex_dir and _ex_dir not in _sys.path:
-                    _sys.path.insert(0, _ex_dir)
                 import fullmap_graph as _fg
                 calibration_path = resource("assets", "minimap_x_calibrations.json")
                 if not os.path.isfile(calibration_path):
@@ -1337,9 +1338,11 @@ class MainWindowMinimapMixin:
                         cfg.get("fullmap_teleport_distance_px", 150.0)),
                     calibration_path=calibration_path)
                 st = graph.stats()
+                _sp_tot = sum(int(getattr(n, "spawn_count", 0) or 0) for n in graph.nodes.values())
+                _sp_tag = f" 刷怪点={_sp_tot}" if getattr(graph, "has_life_data", False) else ""
                 self._log_script(
                     f"[全图·拓扑] map={mid} 平台={st['platforms']} "
-                    f"边={st['edges']} {st['by_action']}")
+                    f"边={st['edges']}{_sp_tag} {st['by_action']}")
             except Exception as exc:
                 self._log_script(f"[全图·拓扑] 构建失败：{exc}")
                 graph = None
@@ -1349,12 +1352,12 @@ class MainWindowMinimapMixin:
         return graph
 
     def _load_map_meta(self, canvas, cx, cy, scroll_off) -> dict | None:
-        """加载当前地图的 miniMap 段（maps 目录格式）。
+        """加载当前地图的 miniMap 段（兼容旧 mxdjson 与 sakaliliqu/map 双格式）。
 
         优先级（从高到低）：
           1. 内存缓存（同一地图只加载一次；fullmap_map_id 变化时清掉）
-          2. CONFIG["fullmap_map_json"] 显式指定的 JSON 文件
-          3. CONFIG["fullmap_map_id"] 在 maps 目录查找 <id>.json
+          2. CONFIG["fullmap_map_json"] 显式指定的 JSON 文件或目录
+          3. CONFIG["fullmap_map_id"] 在 fullmap_data_dir 及 maps 目录查找 <id>.json / <id:09d>.json
 
         找不到或解析失败返回 None，locator 继续输出画布坐标。
         """
@@ -1368,13 +1371,13 @@ class MainWindowMinimapMixin:
         except Exception:
             pass
         mid = str(cfg.get("fullmap_map_id") or "").strip()
-        # 尝试 1：显式 JSON 路径
         path = str(cfg.get("fullmap_map_json") or "").strip()
         if path and os.path.isfile(path):
             target = path
         elif mid:
-            # 尝试 2：按 map_id 在 maps 目录查找（依次候选）
-            candidates = self._fullmap_map_json_candidates(mid, cfg)
+            # 尝试 2：按 map_id 在配置的地图目录与默认候选目录查找（含 9 位零填充命名）
+            candidates = self._fullmap_map_json_candidates(
+                mid, cfg, explicit_dir=path if os.path.isdir(path) else "")
             for p in candidates:
                 if p and os.path.isfile(p):
                     target = p
@@ -1386,12 +1389,16 @@ class MainWindowMinimapMixin:
                 j = json.load(fp)
         except Exception:
             return None
-        mm = j.get("minimap") if isinstance(j, dict) else None
+        if not isinstance(j, dict):
+            return None
+        mm = j.get("miniMap") if isinstance(j.get("miniMap"), dict) else j.get("minimap")
         if not isinstance(mm, dict):
             return None
         mm = dict(mm)
-        if "footholds" not in mm and isinstance(j.get("footholds"), list):
-            mm["footholds"] = j["footholds"]
+        if "footholds" not in mm:
+            fhs = j.get("footholds") if isinstance(j.get("footholds"), list) else j.get("foothold")
+            if isinstance(fhs, list):
+                mm["footholds"] = fhs
         self._map_meta_cache = mm
         return mm
 
@@ -1826,17 +1833,32 @@ class MainWindowMinimapMixin:
             return None
 
     # ---------------------- 地图搜索（全图巡路） ---------------------- #
-    def _fullmap_map_json_candidates(self, mid: str, cfg: dict | None = None) -> list[str]:
+    def _fullmap_map_json_candidates(self, mid: str, cfg: dict | None = None,
+                                     explicit_dir: str = "") -> list[str]:
         base = str((cfg or self.key_config).get("fullmap_data_dir") or "").strip()
-        cands: list[str] = []
+        s = str(mid or "").strip()
+        names: list[str] = [f"{s}.json"] if s else []
+        if s.isdigit():
+            for fn in (f"{int(s):09d}.json", f"{int(s)}.json"):
+                if fn not in names:
+                    names.append(fn)
+        dirs: list[str] = []
+        if explicit_dir:
+            dirs.append(explicit_dir)
         if base:
-            cands.append(os.path.join(base, "maps", f"{mid}.json"))
-            cands.append(os.path.join(base, f"{mid}.json"))
-        cands.extend([
-            resource("..", "maps", f"{mid}.json"),
-            resource("maps", f"{mid}.json"),
-            r"E:\w11\XUEXI\mxdjson\data\maps" + os.sep + f"{mid}.json",
+            dirs.append(os.path.join(base, "maps"))
+            dirs.append(base)
+        dirs.extend([
+            resource("..", "maps"),
+            resource("maps"),
+            r"E:\w11\XUEXI\mxdjson\data\maps",
         ])
+        cands: list[str] = []
+        for d in dirs:
+            if not d:
+                continue
+            for fn in names:
+                cands.append(os.path.join(d, fn))
         return cands
 
     def _fullmap_lib_candidates(self) -> list[str]:

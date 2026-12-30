@@ -121,7 +121,7 @@ DEFAULT_KEY_CONFIG = {
     "fullmap_dwell_danger_radius_px": 18.0,        # 梯绳/传送门/下跳触发点排除半径（px）
     "fullmap_dwell_repeat_shift_px": 20.0,         # 同平台重复访问最小错位（px）
     "fullmap_dwell_stay_prob": 0.30,               # 原地驻留概率（0~1；落点安全且去重不冲突时）
-    "fullmap_roam_prob": 0.75,                     # 顺路往平台空间较大一侧多走半段的概率（0~1）
+    "fullmap_roam_prob": 0.30,                     # 到目标台后无怪时顺路多走半段的概率（0~1，中途过路台不触发）
     "fullmap_interrupt_observe_s": [0.0, 0.0],     # 攻击中断/战斗结束后的观察停顿（s）；2026-12-20 用户要求去掉 → (0,0) 不等
     "ui_verbose_log": False,                       # 详细日志开关：False=仅保留关键信息（隐藏全图画布/参考/预览等刷屏日志）
     "vital_mode": "color",                         # 血蓝条识别模式：color=像素色条极速(<0.2ms)；ocr=EasyOCR

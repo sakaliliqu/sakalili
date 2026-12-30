@@ -106,7 +106,7 @@ def _fullmap_dot_saturated(mm) -> bool:
 
 
 def _fullmap_get_graph(loc):
-    """按 locator.map_id 加载 maps/<id>.json 并构建拓扑图（按 id 缓存）。"""
+    """按 locator.map_id / CONFIG['fullmap_map_json'] 加载地图并构建拓扑图（按 id 缓存）。"""
     mid = str((loc or {}).get("map_id") or "").strip()
     if not mid:
         return None
@@ -116,24 +116,43 @@ def _fullmap_get_graph(loc):
     try:
         import json as _json
         import fullmap_graph as _fg
-        cands = []
+        _base_repo = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+        _data_dir = str(CONFIG.get("fullmap_data_dir") or "").strip()
+        _search_dirs = []
+        if _data_dir:
+            _search_dirs.append(os.path.join(_data_dir, "maps"))
+            _search_dirs.append(_data_dir)
+        _search_dirs.extend([
+            os.path.join(_base_repo, "maps"),
+            os.path.join(_base_repo, "..", "maps"),
+            r"E:\w11\XUEXI\mxdjson\data\maps",
+        ])
         _explicit = str(CONFIG.get("fullmap_map_json") or "").strip()
-        if _explicit:
-            cands.append(_explicit)
-        _base = str(CONFIG.get("fullmap_data_dir") or "").strip()
-        if _base:
-            cands.append(os.path.join(_base, "maps", mid + ".json"))
-            cands.append(os.path.join(_base, mid + ".json"))
-        cands.append(os.path.join(r"E:\w11\XUEXI\mxdjson\data\maps", mid + ".json"))
-        path = next((p for p in cands if p and os.path.isfile(p)), cands[0])
-        if os.path.isfile(path):
-            with open(path, encoding="utf-8") as fh:
-                data = _json.load(fh)
-            graph = _fg.PlatformGraphBuilder().build(data)
-            log("[全图·拓扑] map=%s 平台=%d 边=%d" % (
-                mid, len(graph.nodes), len(graph.edges)))
+        path = _fg.resolve_map_json_path(mid, explicit_path=_explicit, search_dirs=_search_dirs)
+        if path and os.path.isfile(path):
+            _cache_dir = os.path.join(_base_repo, "assets", "topology_cache")
+            _cal_path = os.path.join(_base_repo, "assets", "minimap_x_calibrations.json")
+            if not os.path.isfile(_cal_path):
+                _cal_path = None
+            try:
+                graph = _fg.load_or_build_topology(
+                    mid, path, _cache_dir,
+                    merge_short_platforms=bool(CONFIG.get("fullmap_merge_short_platforms", False)),
+                    enable_teleport=bool(CONFIG.get("fullmap_enable_teleport", True)),
+                    teleport_distance_px=float(CONFIG.get("fullmap_teleport_distance_px", 150.0)),
+                    calibration_path=_cal_path)
+            except Exception:
+                with open(path, encoding="utf-8") as fh:
+                    data = _json.load(fh)
+                data.setdefault("map_id", mid)
+                graph = _fg.PlatformGraphBuilder().build(data)
+            _sp_tot = sum(int(getattr(n, "spawn_count", 0) or 0) for n in graph.nodes.values())
+            _sp_tag = (" 刷怪点=%d" % _sp_tot) if getattr(graph, "has_life_data", False) else ""
+            log("[全图·拓扑] map=%s 平台=%d 边=%d%s" % (
+                mid, len(graph.nodes), len(graph.edges), _sp_tag))
         else:
-            log("[全图·拓扑] 未找到地图文件 %s" % path)
+            log("[全图·拓扑] 未找到地图文件 map=%s（data_dir=%s explicit=%s）" % (
+                mid, _data_dir or "-", _explicit or "-"))
     except Exception as exc:
         log("[全图·拓扑] 构建失败：%s" % exc)
         graph = None
@@ -174,7 +193,9 @@ def _fullmap_filtered_graph(base, blocked_lids):
             edges.append(e)
         g = _fg.PlatformGraph(str(getattr(base, "map_id", "") or ""),
                               nodes, ladders, edges,
-                              portals=list(getattr(base, "portals", None) or []))
+                              portals=list(getattr(base, "portals", None) or []),
+                              has_life_data=bool(getattr(base, "has_life_data", False)),
+                              mob_rate=float(getattr(base, "mob_rate", 1.0) or 1.0))
     except Exception:
         return base
     _FULLMAP_FILTERED_GRAPH[key] = g

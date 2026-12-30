@@ -37,11 +37,14 @@ _VIEW_H = 340
 
 _fs_mod = None
 
-# 平台拓扑叠加层配色：平台线/P编号、当前所在平台、梯子、绳
+# 平台拓扑叠加层配色：平台线/P编号、当前所在平台、无怪平台、梯子、绳、刷怪点、实时怪
 _COL_PLATFORM = QColor(126, 231, 135)
+_COL_PLATFORM_EMPTY = QColor(110, 118, 129)
 _COL_PLATFORM_CUR = QColor(255, 255, 255)
 _COL_LADDER = QColor(88, 166, 255)
 _COL_ROPE = QColor(210, 168, 255)
+_COL_SPAWN_DOT = QColor(185, 130, 255, 195)
+_COL_LIVE_MOB = QColor(255, 72, 72)
 
 
 def _terrain_pair(crop_rgb):
@@ -59,7 +62,7 @@ def _terrain_pair(crop_rgb):
 
 
 class FullmapCanvasPanel(QWidget):
-    """「画布视图」停靠面板：参考底图（或累积拼接）+ 窗口框 + 黄点。"""
+    """「画布视图」停靠面板：参考底图（或累积拼接）+ 窗口框 + 黄点 + 拓扑/怪物叠加。"""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -80,10 +83,12 @@ class FullmapCanvasPanel(QWidget):
         # 画平台线 + P 编号，当前所在平台高亮
         self._topo = None
         self._topo_visible = True
+        self._mobs_visible = True      # 静态刷怪点 + 实时 YOLO 怪点叠加开关
         self._cur_pid = None
         self._patrol_path = []         # 当前规划路径的平台 id 序列
         self._patrol_target_pid = None # 当前巡路目标平台 id
         self._patrol_action = ""       # 当前动作说明（可选）
+        self._live_mobs = []           # 实时 YOLO 怪点 [(wx, wy, pid), ...]（世界坐标）
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 6, 6, 6)
@@ -100,6 +105,12 @@ class FullmapCanvasPanel(QWidget):
         self.topo_check.setStyleSheet("QCheckBox{color:#c9d1d9;}")
         self.topo_check.toggled.connect(self._on_topo_toggled)
         lay.addWidget(self.topo_check)
+        # 怪物/刷怪点叠加开关：默认开（浅紫空心圈=静态刷怪点，红点=实时 YOLO 识别怪）
+        self.mobs_check = QCheckBox("怪物/刷怪点（默认开）")
+        self.mobs_check.setChecked(True)
+        self.mobs_check.setStyleSheet("QCheckBox{color:#c9d1d9;}")
+        self.mobs_check.toggled.connect(self._on_mobs_toggled)
+        lay.addWidget(self.mobs_check)
         self.view_label = QLabel("画布尚未开始累积（进入全图巡路后自动构建）")
         self.view_label.setAlignment(Qt.AlignCenter)
         self.view_label.setMinimumSize(_VIEW_W + 12, _VIEW_H + 12)
@@ -124,6 +135,7 @@ class FullmapCanvasPanel(QWidget):
         self._patrol_path = []
         self._patrol_target_pid = None
         self._patrol_action = ""
+        self._live_mobs = []
         self._status = "画布已重置（换图/框变化）"
         self.info_label.setText(self._status)
         self.view_label.setPixmap(QPixmap())
@@ -140,20 +152,27 @@ class FullmapCanvasPanel(QWidget):
         self._topo_visible = bool(checked)
         self._redraw()
 
+    def _on_mobs_toggled(self, checked) -> None:
+        """静态刷怪点与实时 YOLO 怪物叠加开关。"""
+        self._mobs_visible = bool(checked)
+        self._redraw()
+
     def set_topology(self, payload) -> None:
         """宿主注入平台拓扑（坐标已是 canvas 面板坐标）；None 表示清空。
 
         payload 结构：
             {"map_id": str,
-             "nodes": [{"id", "x_min", "x_max", "y", "lines": [(x1,y1,x2,y2)]}],
+             "has_life_data": bool,
+             "coord_meta": {"cx", "cy", "k"},
+             "nodes": [{"id", "x_min", "x_max", "y", "lines", "spawn_count", "spawn_points"}],
              "ladders": [{"x", "y1", "y2", "is_ladder"}]}
         """
         self._topo = payload or None
         self._redraw()
 
     def set_patrol_path(self, path_pids=None, target_pid=None,
-                        action: str = "") -> None:
-        """宿主注入当前规划的巡路路径（平台 id 序列）及目标平台 id。"""
+                        action: str = "", live_mobs=None) -> None:
+        """宿主注入当前规划的巡路路径（平台 id 序列）、目标平台 id 及实时 YOLO 世界怪点。"""
         new_path = []
         for pid in (path_pids or ()):
             try:
@@ -165,13 +184,25 @@ class FullmapCanvasPanel(QWidget):
         except (TypeError, ValueError):
             new_target = None
         new_action = str(action or "")
+        new_mobs = self._live_mobs if live_mobs is None else []
+        if live_mobs is not None:
+            for item in (live_mobs or ())[:40]:
+                try:
+                    wx = round(float(item[0]), 1)
+                    wy = round(float(item[1]), 1)
+                    mpid = int(item[2]) if len(item) >= 3 and item[2] is not None else None
+                    new_mobs.append((wx, wy, mpid))
+                except (TypeError, ValueError, IndexError):
+                    continue
         if (new_path == self._patrol_path
                 and new_target == self._patrol_target_pid
-                and new_action == self._patrol_action):
+                and new_action == self._patrol_action
+                and new_mobs == self._live_mobs):
             return
         self._patrol_path = new_path
         self._patrol_target_pid = new_target
         self._patrol_action = new_action
+        self._live_mobs = new_mobs
         self._redraw()
 
     def set_reference(self, img_rgb, box_size=None, origin=None) -> None:
@@ -461,11 +492,19 @@ class FullmapCanvasPanel(QWidget):
             mid = QPointF(a.x() + 3, (a.y() + b.y()) * 0.5 + 3)
             p.drawText(mid, ("L%d" if is_lad else "R%d") % lid)
 
-        # 2) 平台线（有 foothold 原始折线画折线，否则画水平段）
+        # 2) 平台线（有 foothold 原始折线画折线，否则画水平段；无刷怪点平台灰化显示）
+        has_life = bool(topo.get("has_life_data", False))
         for nd in topo.get("nodes") or ():
             is_cur = (cur_pid is not None and int(nd["id"]) == int(cur_pid))
-            p.setPen(QPen(_COL_PLATFORM_CUR if is_cur else _COL_PLATFORM,
-                          3.0 if is_cur else 1.6))
+            sp_cnt = int(nd.get("spawn_count", 0) or 0)
+            is_empty = has_life and sp_cnt <= 0
+            if is_cur:
+                pen_col, pen_w = _COL_PLATFORM_CUR, 3.0
+            elif is_empty:
+                pen_col, pen_w = _COL_PLATFORM_EMPTY, 1.2
+            else:
+                pen_col, pen_w = _COL_PLATFORM, 1.6
+            p.setPen(QPen(pen_col, pen_w))
             lines = nd.get("lines") or []
             if lines:
                 for (lx1, ly1, lx2, ly2) in lines:
@@ -473,6 +512,17 @@ class FullmapCanvasPanel(QWidget):
             else:
                 p.drawLine(to_view(nd["x_min"], nd["y"]),
                            to_view(nd["x_max"], nd["y"]))
+
+        # 2.5) 静态刷怪点（浅紫空心圈，来自 sakaliliqu/map 的 life.mobs）
+        if self._mobs_visible:
+            p.setPen(QPen(_COL_SPAWN_DOT, 1.2))
+            p.setBrush(Qt.NoBrush)
+            for nd in topo.get("nodes") or ():
+                for pt in nd.get("spawn_points") or ():
+                    try:
+                        p.drawEllipse(to_view(pt[0], pt[1]), 2.6, 2.6)
+                    except (TypeError, ValueError, IndexError):
+                        continue
 
         # 3) 规划巡路路径叠加（橙色虚线连结途经平台中点 + 目标平台高亮环）
         if self._patrol_path or self._patrol_target_pid is not None:
@@ -499,10 +549,40 @@ class FullmapCanvasPanel(QWidget):
                 p.setBrush(Qt.NoBrush)
                 p.drawEllipse(tpt, 6.0, 6.0)
 
-        # 4) P 编号（最后画，压在线上层）
+        # 3.5) 实时 YOLO 识别怪（鲜红实心圆点 + 细白边，经 SHM patrol_path 通道实时回传）
+        if self._mobs_visible and self._live_mobs:
+            cm = topo.get("coord_meta") if isinstance(topo.get("coord_meta"), dict) else None
+            if cm is not None:
+                try:
+                    _cx = float(cm.get("cx", 0.0) or 0.0)
+                    _cy = float(cm.get("cy", 0.0) or 0.0)
+                    _k = float(cm.get("k", 16.0) or 16.0)
+                    if _k <= 0:
+                        _k = 16.0
+                except (TypeError, ValueError):
+                    _cx, _cy, _k = 0.0, 0.0, 16.0
+                p.setPen(QPen(QColor(255, 255, 255, 220), 0.9))
+                p.setBrush(_COL_LIVE_MOB)
+                for item in self._live_mobs:
+                    try:
+                        mx = (float(item[0]) + _cx) / _k
+                        my = (float(item[1]) + _cy) / _k
+                        p.drawEllipse(to_view(mx, my), 3.2, 3.2)
+                    except (TypeError, ValueError, IndexError):
+                        continue
+
+        # 4) P 编号（最后画，压在线上层；含静态刷怪数据时附带怪数 P16·5）
         for nd in topo.get("nodes") or ():
             is_cur = (cur_pid is not None and int(nd["id"]) == int(cur_pid))
+            sp_cnt = int(nd.get("spawn_count", 0) or 0)
+            is_empty = has_life and sp_cnt <= 0
             mid = to_view(0.5 * (nd["x_min"] + nd["x_max"]), nd["y"])
-            p.setPen(QPen(_COL_PLATFORM_CUR if is_cur
-                          else QColor(255, 240, 150)))
-            p.drawText(mid + QPointF(-8, -3), "P%d" % int(nd["id"]))
+            if is_cur:
+                txt_col = _COL_PLATFORM_CUR
+            elif is_empty:
+                txt_col = QColor(150, 158, 168)
+            else:
+                txt_col = QColor(255, 240, 150)
+            p.setPen(QPen(txt_col))
+            lbl = ("P%d·%d" % (int(nd["id"]), sp_cnt)) if (has_life and sp_cnt > 0) else ("P%d" % int(nd["id"]))
+            p.drawText(mid + QPointF(-8, -3), lbl)

@@ -2308,13 +2308,124 @@ def _fullmap_edge_toggles(mm):
 
 
 def _publish_patrol_path(state, fsm, cur_pid) -> None:
-    """把当前规划路径原子写给宿主画布面板（委派给 fullmap_p9 模块）。"""
+    """把当前规划路径与实时 YOLO 世界怪点原子写给宿主画布面板（委派给 fullmap_p9 模块）。"""
     try:
         from fullmap_p9 import publish_patrol_path as _p9_pub
+        _now = time.monotonic()
+        _mobs = (state.get("combat_all_world_mobs") or []) if (
+            _now - float(state.get("combat_live_mobs_at") or 0.0) <= 1.8
+        ) else []
         _p9_pub(state, fsm, cur_pid, os.path.dirname(_MINIMAP_DEMAND_PATH),
-                log_fn=_fullmap_log)
+                log_fn=_fullmap_log, live_mobs=_mobs)
     except Exception:
         pass
+
+
+def _fullmap_efficiency_tick(state, mm, now: float,
+                             combat_takeover: bool,
+                             loot_takeover: bool) -> None:
+    """轻量 60s 效率汇总日志：统计攻击占比、跑图/漫游/恢复耗时、跨台耗时、空台率与 VERIFY 失败率。"""
+    now_f = float(now)
+    m = state.get("_eff_metrics")
+    if not isinstance(m, dict):
+        m = {
+            "win_start": now_f, "last_t": now_f,
+            "atk_s": 0.0, "travel_s": 0.0, "roam_s": 0.0,
+            "recover_s": 0.0, "loot_s": 0.0,
+            "legs": 0, "leg_sec_sum": 0.0, "leg_start": None,
+            "verify_total": 0, "verify_fail": 0,
+            "last_phase": None, "last_pid": None, "pid_max_seen": 0,
+            "plat_visits": 0, "empty_visits": 0, "attacks": 0,
+        }
+        state["_eff_metrics"] = m
+        return
+    dt = min(1.0, max(0.0, now_f - float(m["last_t"])))
+    m["last_t"] = now_f
+    fsm = state.get("fullmap_fsm")
+    ph = str(state.get("fullmap_phase") or "")
+    if combat_takeover:
+        m["atk_s"] += dt
+    elif loot_takeover:
+        m["loot_s"] += dt
+    elif ph == "RECOVER":
+        m["recover_s"] += dt
+    elif ph == "POSITIONING":
+        m["roam_s"] += dt
+    else:
+        m["travel_s"] += dt
+
+    # 追踪单次跨台耗时 & VERIFY 成败
+    prev_ph = m.get("last_phase")
+    if ph != prev_ph:
+        if ph in ("PLAN", "EXECUTE") and m.get("leg_start") is None:
+            m["leg_start"] = now_f
+        elif prev_ph == "VERIFY":
+            m["verify_total"] += 1
+            if ph == "RECOVER":
+                m["verify_fail"] += 1
+            elif ph in ("ARRIVED", "POSITIONING", "OBSERVE", "DWELLING"):
+                if m.get("leg_start") is not None:
+                    m["legs"] += 1
+                    m["leg_sec_sum"] += max(0.0, now_f - float(m["leg_start"]))
+                    m["leg_start"] = None
+        m["last_phase"] = ph
+
+    # 追踪当前平台观测怪数并在切台时回写给 FSM（用于 EMA 与空台衰减统计）
+    loc = getattr(mm, "locator", None) or {}
+    cur_pid = loc.get("platform_id")
+    seen_now = len(state.get("combat_world_monsters") or ())
+    prev_pid = m.get("last_pid")
+    if cur_pid is not None:
+        try:
+            cur_pid_i = int(cur_pid)
+        except (TypeError, ValueError):
+            cur_pid_i = None
+    else:
+        cur_pid_i = None
+    if cur_pid_i is not None:
+        if prev_pid is None:
+            m["last_pid"] = cur_pid_i
+            m["pid_max_seen"] = seen_now
+        elif cur_pid_i == prev_pid:
+            if seen_now > int(m.get("pid_max_seen", 0)):
+                m["pid_max_seen"] = seen_now
+        else:
+            prev_seen = int(m.get("pid_max_seen", 0))
+            m["plat_visits"] += 1
+            if prev_seen <= 0:
+                m["empty_visits"] += 1
+            if fsm is not None and hasattr(fsm, "note_platform_mobs"):
+                try:
+                    fsm.note_platform_mobs(prev_pid, prev_seen,
+                                           visited_complete=True, now=now_f)
+                except Exception:
+                    pass
+            m["last_pid"] = cur_pid_i
+            m["pid_max_seen"] = seen_now
+
+    win_s = now_f - float(m["win_start"])
+    if win_s >= 60.0:
+        tot = max(1e-3, m["atk_s"] + m["travel_s"] + m["roam_s"] + m["recover_s"] + m["loot_s"])
+        avg_leg = (m["leg_sec_sum"] / m["legs"]) if m["legs"] > 0 else 0.0
+        empty_pct = (100.0 * m["empty_visits"] / m["plat_visits"]) if m["plat_visits"] > 0 else 0.0
+        vfail_pct = (100.0 * m["verify_fail"] / m["verify_total"]) if m["verify_total"] > 0 else 0.0
+        log("[全图·效率] %.0fs | 攻击=%.0f%% 跑图=%.0f%% 漫游=%.0f%% 恢复=%.0f%% | "
+            "跨台=%d次(均%.2fs) 空台率=%.0f%%(%d/%d) VERIFY失败=%.0f%%(%d/%d) 攻击=%d次" % (
+                win_s,
+                100.0 * m["atk_s"] / tot,
+                100.0 * m["travel_s"] / tot,
+                100.0 * m["roam_s"] / tot,
+                100.0 * m["recover_s"] / tot,
+                m["legs"], avg_leg,
+                empty_pct, m["empty_visits"], m["plat_visits"],
+                vfail_pct, m["verify_fail"], m["verify_total"],
+                m["attacks"]))
+        m["win_start"] = now_f
+        m["atk_s"] = m["travel_s"] = m["roam_s"] = m["recover_s"] = m["loot_s"] = 0.0
+        m["legs"] = 0
+        m["leg_sec_sum"] = 0.0
+        m["verify_total"] = m["verify_fail"] = 0
+        m["plat_visits"] = m["empty_visits"] = m["attacks"] = 0
 
 
 def _fullmap_autopilot_step(state, mm, now):
@@ -2432,9 +2543,14 @@ def _fullmap_autopilot_step(state, mm, now):
             dwell_danger_radius=float(CONFIG.get("fullmap_dwell_danger_radius_px", 18.0)),
             dwell_repeat_shift=float(CONFIG.get("fullmap_dwell_repeat_shift_px", 20.0)),
             dwell_stay_prob=float(CONFIG.get("fullmap_dwell_stay_prob", 0.30)),
-            roam_prob=float(CONFIG.get("fullmap_roam_prob", 0.75)),
+            roam_prob=float(CONFIG.get("fullmap_roam_prob", 0.30)),
             interrupt_observe_s=CONFIG.get("fullmap_interrupt_observe_s", (0.0, 0.0)),
-            non_blocking=bool(CONFIG.get("fullmap_non_blocking_motion", True)))
+            non_blocking=bool(CONFIG.get("fullmap_non_blocking_motion", True)),
+            get_live_mobs=lambda: (
+                (state.get("combat_live_mobs_by_pid") or {})
+                if (time.monotonic() - float(state.get("combat_live_mobs_at") or 0.0) <= 1.8)
+                else {}
+            ))
         state["fullmap_fsm"] = fsm
         state["fullmap_visited"] = fsm.visited
         state["fullmap_edge_fail"] = fsm.failures
@@ -2821,10 +2937,38 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                         "[全图·五步] 决策=%s 但无攻击目标，交还巡路" % decision.action)
                 _yield_since = state.get("combat_yield_since")
                 _yield_max = max(1.0, float(CONFIG.get("combat_yield_max_s", 20.0)))
+                # 中途过路台清怪限流：不逆向追怪粘死、顺路清怪上限 3.5s
+                _fsm_tr = state.get("fullmap_fsm")
+                _loc_pid_tr = (getattr(mm, "locator", None) or {}).get("platform_id")
+                _is_transit_plat = bool(
+                    _fsm_tr is not None
+                    and getattr(_fsm_tr, "saved_target_pid", None) is not None
+                    and _loc_pid_tr is not None
+                    and int(_loc_pid_tr) != int(_fsm_tr.saved_target_pid)
+                )
+                _transit_engage_blocked = False
+                if _is_transit_plat:
+                    _tr_max = max(1.0, float(CONFIG.get("combat_transit_max_s", 3.5)))
+                    _yield_max = min(_yield_max, _tr_max)
+                    if (decision is not None and decision.action == "engage"
+                            and not has and decision.target_x is not None):
+                        _sp_tr = getattr(_fsm_tr, "saved_path", None) or ()
+                        _wp_tr = (getattr(mm, "locator", None) or {}).get("world_pos")
+                        if _sp_tr and _wp_tr and len(_wp_tr) >= 1:
+                            _e0 = _sp_tr[0]
+                            _nx = getattr(_e0, "takeoff_x", None)
+                            if _nx is None:
+                                _nx = getattr(_e0, "trigger_x", None)
+                            if _nx is not None:
+                                _cx = float(_wp_tr[0])
+                                _dx_next = float(_nx) - _cx
+                                _dx_mob = float(decision.target_x) - _cx
+                                if (_dx_next * _dx_mob < 0.0 and abs(_dx_mob) > 150.0):
+                                    _transit_engage_blocked = True
                 if (bool(state.get("fullmap_combat_yield")) and not has
                         and _yield_since is not None
                         and float(now) - float(_yield_since) >= _yield_max):
-                    log("[全图·五步] 战斗接管超过 %.0fs 仍无攻击目标，强制交还巡路"
+                    log("[全图·五步] 战斗接管超过 %.1fs 仍无攻击目标，强制交还巡路"
                         % _yield_max)
                     _z_release(state, "战斗接管超时强制松攻击键")
                     try:
@@ -2866,12 +3010,16 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                             pass
                     state["fullmap_combat_yield"] = True
                     _attack_cycle(state, why, snap, mbox, rbox)
+                    _eff_m = state.get("_eff_metrics")
+                    if isinstance(_eff_m, dict):
+                        _eff_m["attacks"] = int(_eff_m.get("attacks", 0)) + 1
                     _combat_takeover = True
                 # 只有真正需要战斗移动（engage/return/camp）且未处冷却时才取消巡路并走 _fullmap_combat_motion；
                 # decision.action == "patrol" 绝不可调用 cancel_async() 误杀后台巡路线程！
                 elif (decided and decision is not None
                       and decision.action in ("engage", "return", "camp")
                       and not _idle_no_target
+                      and not _transit_engage_blocked
                       and float(now) >= float(state.get("combat_motion_cooldown_until") or 0.0)):
                     _z_release(state, "战斗走位先松攻击键")
                     _fsm_pre = state.get("fullmap_fsm")
@@ -3044,11 +3192,22 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                     "fullmap_auto_err",
                     "全图巡路异常：%s\n%s" % (exc, _tb.format_exc().rstrip()))
         else:
+            # 战斗/拾取接管期间仍刷新实时 YOLO 怪点到画布通道（内部有 0.2s 限频）
+            _fsm_pub = state.get("fullmap_fsm")
+            if _fsm_pub is not None:
+                _publish_patrol_path(
+                    state, _fsm_pub,
+                    (getattr(mm, "locator", None) or {}).get("platform_id"))
             # 战斗接管期间在攻击间隙随机动鼠标（按住攻击键时函数内部会暂停）
             try:
                 _attack_mouse_tick(state, snap, mm, now)
             except Exception as exc:
                 _log_once_platform("atk_mouse_err", "[攻击鼠标] 异常：%s" % exc)
+        # 60s 轻量刷怪效率汇总 & 平台怪数 EMA 回写
+        try:
+            _fullmap_efficiency_tick(state, mm, now, _combat_takeover, _loot_takeover)
+        except Exception:
+            pass
         # 阶段停滞探针：放在所有 early-return 之后，任何分支（含战斗接管）停摆都能报，
         # 否则探针会被战斗让行分支整个跳过（实测 15:17:31~15:19:30 完全静默）。
         _loc_now = getattr(mm, "locator", None) or {}

@@ -180,7 +180,10 @@ class PlatformPatrolFSM:
                  roam_frac_range=(0.35, 0.65),
                  interrupt_observe_s=INTERRUPT_OBSERVE_S,
                  dwell_rng=None, target_rng=None,
-                 non_blocking: bool = False):
+                 non_blocking: bool = False,
+                 get_live_mobs=None,
+                 respawn_cd_s: float = 7.5,
+                 min_platform_width_px: float = 60.0):
         self.graph = graph
         self.motion = motion
         self.non_blocking = bool(non_blocking)
@@ -193,6 +196,23 @@ class PlatformPatrolFSM:
         self.node_failures: dict = {}
         self.dynamic_nodes: set = set()
         self._dynamic_retry_at = 0.0
+        # 宏观层动态收益比（刷怪冷却恢复 + 实时 YOLO 活怪数 + 历史空台衰减）
+        self.get_live_mobs = get_live_mobs
+        try:
+            self.respawn_cd_s = max(1.0, float(respawn_cd_s))
+        except (TypeError, ValueError):
+            self.respawn_cd_s = 7.5
+        try:
+            self.min_platform_width_px = max(0.0, float(min_platform_width_px))
+        except (TypeError, ValueError):
+            self.min_platform_width_px = 60.0
+        self.last_visit_at: dict = {}
+        self.mob_ema: dict = {}
+        self.obs_visits: dict = {}
+        self.obs_empty_streak: dict = {}
+        self._live_mobs: dict = {}       # pid -> (count, ts)
+        self.total_visit_count: int = 0
+        self.empty_visit_count: int = 0
         # 方案-1：跳抓需要查绳的 y 界（老拓扑缓存没有 rope_y_top/bot 字段时回退查 graph.ladders）。
         try:
             if getattr(motion, "graph", None) is None:
@@ -283,6 +303,94 @@ class PlatformPatrolFSM:
         self._pid_wait_logged = False   # 未知等待期只打一次阶段日志，快速重试轮次静默
         self.last_verify = {}
         self.log("[全图·阶段] %s · 黄点锁位/平台追踪启动" % PatrolPhase.OBSERVE.value)
+
+    def note_live_mobs(self, counts_by_pid, now=None) -> None:
+        """写入视野内 YOLO 映射到拓扑平台的实时活怪数（供宏观选台优先响应）。"""
+        if not isinstance(counts_by_pid, dict):
+            return
+        t = float(self._clock() if now is None else now)
+        for k, v in counts_by_pid.items():
+            try:
+                pid = int(k)
+                cnt = int(v)
+            except (TypeError, ValueError):
+                continue
+            if cnt > 0:
+                self._live_mobs[pid] = (cnt, t)
+            elif pid in self._live_mobs:
+                self._live_mobs.pop(pid, None)
+
+    def note_platform_mobs(self, pid: int, seen_count: int,
+                           visited_complete: bool = False, now=None) -> None:
+        """记录在平台 pid 实际观测到的怪物数，维护 EMA 与空台衰减统计。"""
+        try:
+            pid = int(pid)
+            cnt = max(0, int(seen_count))
+        except (TypeError, ValueError):
+            return
+        t = float(self._clock() if now is None else now)
+        prev = self.mob_ema.get(pid)
+        alpha = 0.35
+        self.mob_ema[pid] = float(cnt) if prev is None else (1.0 - alpha) * float(prev) + alpha * float(cnt)
+        if visited_complete:
+            self.last_visit_at[pid] = t
+            self.obs_visits[pid] = int(self.obs_visits.get(pid, 0)) + 1
+            self.total_visit_count += 1
+            if cnt <= 0:
+                self.obs_empty_streak[pid] = int(self.obs_empty_streak.get(pid, 0)) + 1
+                self.empty_visit_count += 1
+            else:
+                self.obs_empty_streak[pid] = 0
+
+    def _query_live_mobs(self, now: float, ttl_s: float = 1.8) -> dict:
+        """合并外部回调与内部记录的实时活怪数（超过 ttl_s 自动过期）。"""
+        out = {}
+        stale = []
+        for pid, (cnt, ts) in self._live_mobs.items():
+            if now - float(ts) <= ttl_s and cnt > 0:
+                out[int(pid)] = int(cnt)
+            else:
+                stale.append(pid)
+        for pid in stale:
+            self._live_mobs.pop(pid, None)
+        getter = self.get_live_mobs
+        if callable(getter):
+            try:
+                ext = getter() or {}
+                if isinstance(ext, dict):
+                    for k, v in ext.items():
+                        try:
+                            pk, pv = int(k), int(v)
+                        except (TypeError, ValueError):
+                            continue
+                        if pv > 0:
+                            out[pk] = max(out.get(pk, 0), pv)
+            except Exception:
+                pass
+        return out
+
+    def _cur_world_x(self):
+        obs = self.observation or {}
+        pos = obs.get("snapped_pos") or obs.get("world_pos")
+        if pos and len(pos) >= 1:
+            try:
+                v = float(pos[0])
+                if math.isfinite(v):
+                    return v
+            except (TypeError, ValueError):
+                pass
+        return None
+
+    def _find_path_pos(self, src_pid: int, dst_pid: int):
+        """位置感知寻路包装（对不接受 start_x 的测试桩图自动降级）。"""
+        cur_x = self._cur_world_x()
+        if cur_x is not None and hasattr(self.graph, "shortest_paths_from"):
+            try:
+                return self.graph.find_path(
+                    src_pid, dst_pid, edge_penalty_fn=self._penalty, start_x=cur_x)
+            except TypeError:
+                pass
+        return self.graph.find_path(src_pid, dst_pid, edge_penalty_fn=self._penalty)
 
     def _set_phase(self, phase: PatrolPhase, detail: str = "") -> None:
         # 同阶段同详情重复进入时不重复打日志（如等待归属期的逐帧翻转）
@@ -433,26 +541,105 @@ class PlatformPatrolFSM:
         return out
 
     def _best_target(self, pid, candidates):
-        """候选平台按 (边数, cost, pid) 排序，前 3 名加权随机选一个；全部无路返回 None。
+        """宏观选台：单源位置感知 Dijkstra + 动态收益比打分 + 优质候选加权随机。
 
-        #18：不再永远选最小 metric——前 3 名按 3/2/1 权重抽（越优越可能被选），
-        让每圈巡路顺序有自然变化，不是每次一模一样的固定路线。
-        随机源用独立的 _target_rng（可由构造参数 target_rng 注入做确定性测试）。
+        Score = (预期怪数 × 刷怪冷却恢复系数) / (移动耗时秒数 + 预估清怪耗时)
+        - 预期怪数：优先取视野内实时 YOLO 活怪数；其次融合静态刷怪点 spawn_count 与历史 EMA。
+        - 刷怪冷却：按单平台 last_visit_at 恢复（不因 visited 清零而回头刷刚清完的空台）。
+        - 前 3 名内剔除显著劣质候选（score < 55% 最优分），剩余按 3/2/1 权重随机，
+          兼顾最优效率与 #18 路线自然变化。
         """
-        ranked = []
-        for candidate in candidates:
-            path = self.graph.find_path(pid, candidate, edge_penalty_fn=self._penalty)
-            if not path:
+        cand_list = []
+        seen_c = set()
+        for c in candidates:
+            try:
+                ci = int(c)
+            except (TypeError, ValueError):
                 continue
-            cost = sum(float(getattr(e, "cost", 0.0)) for e in path)
-            metric = (len(path), round(cost * 100), int(candidate))
-            ranked.append((metric, int(candidate), path))
+            if ci != int(pid) and ci not in seen_c:
+                seen_c.add(ci)
+                cand_list.append(ci)
+        if not cand_list:
+            return None
+
+        now = float(self._clock())
+        cur_x = self._cur_world_x()
+        live_mobs = self._query_live_mobs(now)
+        has_life = bool(getattr(self.graph, "has_life_data", False))
+
+        sp_map = None
+        if hasattr(self.graph, "shortest_paths_from"):
+            try:
+                sp_map = self.graph.shortest_paths_from(
+                    int(pid), start_x=cur_x, edge_penalty_fn=self._penalty)
+            except Exception:
+                sp_map = None
+
+        ranked = []
+        for candidate in cand_list:
+            if sp_map is not None:
+                hit = sp_map.get(candidate)
+                if not hit or not hit[2]:
+                    continue
+                travel_s = float(hit[0])
+                path = list(hit[2])
+            else:
+                path = self.graph.find_path(pid, candidate, edge_penalty_fn=self._penalty)
+                if not path:
+                    continue
+                travel_s = 0.0
+                for e in path:
+                    travel_s += float(getattr(e, "cost", 0.0))
+                    try:
+                        pen = float(self._penalty(e) or 0.0)
+                    except Exception:
+                        pen = 0.0
+                    if math.isfinite(pen) and pen > 0.0:
+                        travel_s += pen
+
+            nd = self.graph.nodes.get(candidate)
+            live = int(live_mobs.get(candidate, 0))
+            spawn_cnt = int(getattr(nd, "spawn_count", 0) or 0) if nd is not None else 0
+            if candidate in self.mob_ema:
+                ema = float(self.mob_ema[candidate])
+                if has_life and spawn_cnt > 0:
+                    base_mobs = max(0.05, 0.6 * float(spawn_cnt) + 0.4 * ema)
+                else:
+                    base_mobs = max(0.05, ema)
+            elif has_life:
+                base_mobs = float(spawn_cnt) if spawn_cnt > 0 else 0.05
+            else:
+                base_mobs = 0.05 if int(self.obs_empty_streak.get(candidate, 0)) >= 3 else 1.0
+
+            last_t = self.last_visit_at.get(candidate)
+            if last_t is None:
+                cd_factor = 1.0
+            else:
+                cd_s = float(getattr(nd, "respawn_s", 0.0) or 0.0) if nd is not None else 0.0
+                if cd_s <= 0.0:
+                    cd_s = self.respawn_cd_s
+                if not has_life and int(self.obs_empty_streak.get(candidate, 0)) >= 3:
+                    cd_s = max(cd_s, 120.0)
+                elapsed = max(0.0, now - float(last_t))
+                cd_factor = min(1.0, max(0.05, elapsed / max(1.0, cd_s)))
+
+            expected = max(float(live), base_mobs * cd_factor)
+            clear_s = 1.2 + 0.55 * expected
+            score = expected / max(0.25, travel_s + clear_s)
+            metric = (-round(score, 6), round(travel_s * 100), candidate)
+            ranked.append((metric, candidate, path, score))
+
         if not ranked:
             return None
         ranked.sort(key=lambda item: item[0])
-        top = ranked[:3]
+        best_score = ranked[0][3]
+        top = [ranked[0]]
+        for item in ranked[1:3]:
+            if best_score > 0.0 and item[3] >= 0.55 * best_score:
+                top.append(item)
         if len(top) == 1:
-            return top[0]
+            m, cid, p, _s = top[0]
+            return (m, cid, p)
         weights = (3.0, 2.0, 1.0)[:len(top)]
         total = sum(weights)
         try:
@@ -463,8 +650,9 @@ class PlatformPatrolFSM:
         for item, w in zip(top, weights):
             acc += w
             if u <= acc:
-                return item
-        return top[-1]
+                return (item[0], item[1], item[2])
+        last = top[-1]
+        return (last[0], last[1], last[2])
 
     def _prune_dynamic_nodes(self) -> None:
         """动态平台黑名单到期重试：到期后重新加入目标池，下次失败会再被标记。"""
@@ -541,7 +729,9 @@ class PlatformPatrolFSM:
         self._pid_wait_since = None
         self._pid_wait_logged = False
         self._rope_escape_tries = 0
+        now = float(self._clock())
         self.visited.add(pid)
+        self.last_visit_at[pid] = now
         explicit = self.get_explicit_target()
         try:
             explicit = int(explicit) if explicit is not None else None
@@ -556,7 +746,7 @@ class PlatformPatrolFSM:
                 self.saved_path = []
                 self._set_phase(PatrolPhase.ARRIVED, "已到显式目标 P%d" % pid)
                 return
-            path = self.graph.find_path(pid, explicit, edge_penalty_fn=self._penalty)
+            path = self._find_path_pos(pid, explicit)
             if not path:
                 self._enter_recover("无路径 P%d→P%d" % (pid, explicit), count_edge=False)
                 return
@@ -564,6 +754,7 @@ class PlatformPatrolFSM:
             self.saved_path = list(path)
         else:
             allowed = self._target_pool()
+            live_mobs = self._query_live_mobs(now)
             pool = [int(p) for p in self.graph.nodes
                     if allowed is None or int(p) in allowed]
             # 动态/不可信平台暂时移出目标池（显式目标不受此限制）
@@ -573,6 +764,29 @@ class PlatformPatrolFSM:
             _blocked = self._blocked_pids()
             if _blocked:
                 pool = [p for p in pool if p not in _blocked]
+            # 自动过滤死胡同（零出边）/无怪/过窄平台（仅未设手动白名单时生效，路径仍可借道）
+            if allowed is None and pool:
+                if hasattr(self.graph, "get_outgoing_edges"):
+                    non_dead = [p for p in pool if self.graph.get_outgoing_edges(p)]
+                    if non_dead:
+                        pool = non_dead
+                if getattr(self.graph, "has_life_data", False):
+                    spawn_pool = [
+                        p for p in pool
+                        if int(getattr(self.graph.nodes[p], "spawn_count", 0) or 0) > 0
+                        or live_mobs.get(p, 0) > 0
+                    ]
+                    if spawn_pool:
+                        pool = spawn_pool
+                elif self.min_platform_width_px > 0.0:
+                    wide_pool = []
+                    for p in pool:
+                        nd = self.graph.nodes.get(p)
+                        w = (float(nd.x_max) - float(nd.x_min)) if nd is not None else 0.0
+                        if w >= self.min_platform_width_px or live_mobs.get(p, 0) > 0:
+                            wide_pool.append(p)
+                    if wide_pool:
+                        pool = wide_pool
             # 优先续走攻击中断前保存的原巡路路径（打完怪按原路径继续巡路）
             resumed_path = None
             _saved_t = self.saved_target_pid
@@ -591,8 +805,7 @@ class PlatformPatrolFSM:
                             break
                 # 2) 战斗中被打落到路径外 → 仍朝原目标就近重规划
                 if not resumed_path:
-                    resumed_path = self.graph.find_path(
-                        pid, int(_saved_t), edge_penalty_fn=self._penalty)
+                    resumed_path = self._find_path_pos(pid, int(_saved_t))
             if resumed_path:
                 self.target_pid = int(_saved_t)
                 path = list(resumed_path)
@@ -601,6 +814,14 @@ class PlatformPatrolFSM:
                 self.saved_target_pid = None
                 self.saved_path = []
                 candidates = [p for p in pool if p not in self.visited]
+                if live_mobs:
+                    cand_set = set(candidates)
+                    for p in pool:
+                        if (p != pid and p not in cand_set
+                                and live_mobs.get(p, 0) > 0
+                                and (now - float(self.last_visit_at.get(p, -1e9))) >= 2.5):
+                            candidates.append(p)
+                            cand_set.add(p)
                 if candidates:
                     self._whitelist_stay_logged = False
                 if not candidates:
@@ -1117,6 +1338,8 @@ class PlatformPatrolFSM:
             self._enter_recover("ARRIVED 平台与待验证目标不一致", count_edge=False)
             return
         self.visited.add(pid)
+        now = float(self._clock())
+        self.last_visit_at[pid] = now
         if pending and pending.get("key"):
             self.failures.pop(pending["key"], None)
             # 到达成功：该边的失败拉黑一并解除（A3 的提前拉黑不能阻碍已成功路径）
@@ -1129,6 +1352,10 @@ class PlatformPatrolFSM:
             (pending or {}).get("edge"))
         self.pending = None
         self.edge = None
+        is_transit = bool(
+            (self.saved_target_pid is not None and int(pid) != int(self.saved_target_pid))
+            or (self.target_pid is not None and int(pid) != int(self.target_pid))
+        )
         if self.saved_target_pid is not None and int(pid) == int(self.saved_target_pid):
             self.saved_target_pid = None
             self.saved_path = []
@@ -1157,8 +1384,11 @@ class PlatformPatrolFSM:
         self._arrived_dwell = _dwell
         self._roam_target_x = None
         if _dwell <= 0.0:
-            # 驻留=0 时低概率在当前平台顺路多走半段路（遇怪自动打断，走完零停顿换层）
-            if (self.roam_prob > 0.0
+            # 驻留=0：仅在到达最终目标台（非中途过路台）且当前台无实时怪时，才按概率顺路多走半段
+            live_here = self._query_live_mobs(now).get(int(pid), 0)
+            if (not is_transit
+                    and live_here <= 0
+                    and self.roam_prob > 0.0
                     and self.get_explicit_target() is None
                     and self._last_roam_pid != pid
                     and self._dwell_uniform(0.0, 1.0) < self.roam_prob):
@@ -1173,7 +1403,8 @@ class PlatformPatrolFSM:
                     return
             self._last_roam_pid = None
             # 驻留=0（fullmap_dwell_s 默认 (0,0)）：不走位到台中也不停留，直接选下一平台遍历
-            self._set_phase(PatrolPhase.OBSERVE, "驻留=0，直接遍历下一平台")
+            self._set_phase(PatrolPhase.OBSERVE,
+                            "途经 P%d，继续赶路" % pid if is_transit else "驻留=0，直接遍历下一平台")
             return
         self._last_roam_pid = None
         self._set_phase(PatrolPhase.POSITIONING, "P%d 中部驻留点" % pid)
@@ -1244,7 +1475,7 @@ class PlatformPatrolFSM:
         self._finish_position(int(pid), bool(ok))
 
     def _pick_roam_target_x(self, pid, node) -> Optional[float]:
-        """在当前平台安全区间内，朝空间更大的一侧选 35%~65% 处作为顺路多走目标。"""
+        """在当前平台安全区间内顺路多走半段；若有静态刷怪区 spawn_x_range 则优先覆盖刷怪带。"""
         if node is None:
             return None
         margin = effective_safe_margin(getattr(self.motion, "speed_pct", 100.0))
@@ -1260,8 +1491,19 @@ class PlatformPatrolFSM:
             base = min(max(float(pos[0]), lo), hi)
         except (TypeError, ValueError):
             return None
-        left_room = base - lo
-        right_room = hi - base
+        # 若平台带有静态刷怪范围（sakaliliqu/map life.mobs），优先朝刷怪范围有效区间移动
+        s_rng = getattr(node, "spawn_x_range", None)
+        eff_lo, eff_hi = lo, hi
+        if s_rng and len(s_rng) == 2:
+            try:
+                slo = max(lo, min(hi, float(s_rng[0])))
+                shi = max(lo, min(hi, float(s_rng[1])))
+                if shi - slo >= 40.0:
+                    eff_lo, eff_hi = slo, shi
+            except (TypeError, ValueError):
+                pass
+        left_room = max(0.0, base - eff_lo)
+        right_room = max(0.0, eff_hi - base)
         if abs(right_room - left_room) <= 20.0:
             side = 1.0 if self._dwell_uniform(0.0, 1.0) < 0.5 else -1.0
         else:
