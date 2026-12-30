@@ -99,7 +99,11 @@ def apply_all() -> int:
             "                \"lie_detect_wechat\", \"lie_detect_beep\"):",
         ),
         (
+            "    except (TypeError, ValueError):\n"
+            "        out[\"hud_mask_bottom_px\"] = int(DEFAULT_KEY_CONFIG[\"hud_mask_bottom_px\"])\n"
             "    return out",
+            "    except (TypeError, ValueError):\n"
+            "        out[\"hud_mask_bottom_px\"] = int(DEFAULT_KEY_CONFIG[\"hud_mask_bottom_px\"])\n"
             "    try:\n"
             "        out[\"lie_detect_interval_ms\"] = max(\n"
             "            100, min(5000, int(float(data.get(\"lie_detect_interval_ms\",\n"
