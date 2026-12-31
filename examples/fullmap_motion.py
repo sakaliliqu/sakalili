@@ -1410,7 +1410,8 @@ class MotionController:
         self.driver.key_up(self.jump_key)
         self._wait_rope_release(0.20)
 
-    def _climb_until_top(self, vert: str, max_sec: float = CLIMB_CLIMB_MAX_S) -> bool:
+    def _climb_until_top(self, vert: str, max_sec: float = CLIMB_CLIMB_MAX_S,
+                         target_bounds=None) -> bool:
         """已抓住的梯子上持续按住 vert，直到 y 停滞（到顶/到底）或超时。"""
         t0 = self._clock()
         last_y = None
@@ -1426,6 +1427,9 @@ class MotionController:
                 self.last_stuck_reason = "爬梯2.0s无Y进度"
                 self.log("⚠️ [爬梯卡死] 2.0s 无任何爬行方向 Y 进度")
                 return False
+            if self._reached_rope_target(target_bounds, up=(vert == KEY_UP)):
+                moved = True
+                break
             pos = self._pos()
             if pos is not None:
                 y = float(pos[1])
@@ -1678,7 +1682,8 @@ class MotionController:
                         reached = self._climb_to_y(vert, stop_y, timeout_sec)
                         self.driver.key_up(vert)
                         return reached
-                    climbed = self._climb_until_top(vert, timeout_sec)
+                    climbed = self._climb_until_top(
+                        vert, timeout_sec, target_bounds=target_bounds)
                     if not climbed:
                         self.driver.key_up(vert)
                         return False
@@ -1848,8 +1853,9 @@ class MotionController:
                               already_climbed: bool = False) -> bool:
         vert = KEY_UP if up else KEY_DOWN
         if not already_climbed:
-            climbed = (self._climb_until_top(vert, timeout_sec)
-                       if timeout_sec is not None else self._climb_until_top(vert))
+            climbed = (self._climb_until_top(vert, timeout_sec, target_bounds=target_bounds)
+                       if timeout_sec is not None
+                       else self._climb_until_top(vert, target_bounds=target_bounds))
             if not climbed:
                 # S4（29c）：没爬上去（卡死或没动）都算未吸附失败，不能把空气跳当成功。
                 self.driver.key_up(vert)
@@ -1927,10 +1933,12 @@ class MotionController:
             if not self.walk_to_x(_align_target, tolerance=max(ALIGN_TOL, 6.0), timeout_sec=3.0,
                                    platform_bounds=from_bounds,
                                    safe_margin=CLIMB_EDGE_MARGIN, speed_scale=1.0):
-                if self.last_walk_priority_interrupted:
+                if self._cancel_requested or self.last_walk_priority_interrupted:
                     return False
+                _fail_x = _best_x(self._pos())
+                _log_x = _fail_x if _fail_x is not None else cur_x
                 self.log("⚠️ [跳抓] 绳下对齐失败：x=%.1f 绳轴 %.1f（偏差 %.1fpx）"
-                         % (cur_x, rope_x, cur_x - rope_x))
+                         % (_log_x, rope_x, _log_x - rope_x))
             current = self._pos()
             cur_x = _best_x(current)
         if walk_to_rope and cur_x is not None and abs(cur_x - rope_x) > ROPE_ATTACH_X_TOL:
