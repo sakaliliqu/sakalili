@@ -1,0 +1,42 @@
+name: Apply Ladder Bottom DY Patch
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - refactor/split-monoliths
+    paths:
+      - ".github/workflows/apply-ladder-bottom-dy-patch.yml"
+      - "tools/apply_ladder_bottom_dy_patch.py"
+
+permissions:
+  contents: write
+
+jobs:
+  patch-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: refactor/split-monoliths
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Apply ladder bottom dy patch and verify
+        run: python tools/apply_ladder_bottom_dy_patch.py --verify
+
+      - name: Commit and push patched files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add examples/fullmap_graph.py
+          if ! git diff --cached --quiet; then
+            git commit -m "fix(graph): use asymmetric ladder bottom dy [-5, +35] so hanging ladders use JUMP_GRAB"
+            git push origin refactor/split-monoliths
+          else
+            echo "No changes to commit."
+          fi
