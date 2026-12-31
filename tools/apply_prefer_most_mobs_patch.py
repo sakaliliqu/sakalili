@@ -605,10 +605,11 @@ def _run_unit_tests() -> None:
 
         def find_path(self, src, dst, edge_penalty_fn=None, start_x=None):
             import heapq
-            pq = [(0.0, src, [])]
+            seq = 0
+            pq = [(0.0, seq, src, [])]
             seen = {}
             while pq:
-                d, u, p = heapq.heappop(pq)
+                d, _s, u, p = heapq.heappop(pq)
                 if u == dst:
                     return p
                 if u in seen and seen[u] <= d:
@@ -616,7 +617,8 @@ def _run_unit_tests() -> None:
                 seen[u] = d
                 for e in self.get_outgoing_edges(u):
                     pen = float(edge_penalty_fn(e) or 0.0) if edge_penalty_fn else 0.0
-                    heapq.heappush(pq, (d + e.cost + pen, e.to_id, p + [e]))
+                    seq += 1
+                    heapq.heappush(pq, (d + e.cost + pen, seq, e.to_id, p + [e]))
             return []
 
     class _Motion:
