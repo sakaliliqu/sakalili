@@ -26,7 +26,7 @@ import numpy as np
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QCheckBox, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 # 缓冲初始尺寸与画布坐标原点（canvas (0,0) 对应缓冲中心）
 _BUF_INIT = 1600
@@ -113,7 +113,8 @@ class FullmapCanvasPanel(QWidget):
         lay.addWidget(self.mobs_check)
         self.view_label = QLabel("画布尚未开始累积（进入全图巡路后自动构建）")
         self.view_label.setAlignment(Qt.AlignCenter)
-        self.view_label.setMinimumSize(_VIEW_W + 12, _VIEW_H + 12)
+        self.view_label.setMinimumSize(320, 220)
+        self.view_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.view_label.setStyleSheet(
             "QLabel{background:#101010;color:#666;}")
         lay.addWidget(self.view_label, 1)
@@ -121,6 +122,10 @@ class FullmapCanvasPanel(QWidget):
         self.info_label.setStyleSheet(
             "QLabel{color:#8ab4f8;font-family:Consolas;}")
         lay.addWidget(self.info_label)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._redraw()
 
     # ------------------------------------------------------------------ #
     def reset(self) -> None:
@@ -411,12 +416,14 @@ class FullmapCanvasPanel(QWidget):
         bw, bh = x1 - x0, y1 - y0
         # 等比适配（#46）：硬拉满会把长条图纵向放大数倍（树变竖条纹、
         # 平台竖堆成塔）。统一用同一个 scale，居中显示，四周留深色边。
-        scale = min(_VIEW_W / float(max(1, bw)), _VIEW_H / float(max(1, bh)))
+        vw = max(64, int(self.view_label.width()))
+        vh = max(64, int(self.view_label.height()))
+        scale = min(vw / float(max(1, bw)), vh / float(max(1, bh)))
         dw = max(1, int(round(bw * scale)))
         dh = max(1, int(round(bh * scale)))
-        off_x = (_VIEW_W - dw) // 2
-        off_y = (_VIEW_H - dh) // 2
-        view = QImage(_VIEW_W, _VIEW_H, QImage.Format_RGB888)
+        off_x = (vw - dw) // 2
+        off_y = (vh - dh) // 2
+        view = QImage(vw, vh, QImage.Format_RGB888)
         view.fill(QColor(18, 18, 18))
         p = QPainter(view)
         p.setRenderHint(QPainter.SmoothPixmapTransform)

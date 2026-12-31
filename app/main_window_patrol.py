@@ -12,7 +12,7 @@ import os
 import time
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QStandardItem
+from PySide6.QtGui import QBrush, QColor, QStandardItem
 from PySide6.QtWidgets import QGroupBox, QVBoxLayout
 
 from . import minimap_reference
@@ -356,11 +356,16 @@ class FullmapPatrolMixin:
             node = graph.nodes[pid]
             if has_life:
                 sc = int(getattr(node, "spawn_count", 0) or 0)
-                sp_tag = (" [怪×%d]" % sc) if sc > 0 else " [无怪]"
+                sp_tag = (" [有怪×%d]" % sc) if sc > 0 else " [无怪]"
             else:
-                sp_tag = ""
+                sc = -1
+                sp_tag = " [未知]"
             item = QStandardItem("P%d%s   x%d~%d   y%d" % (
                 pid, sp_tag, int(node.x_min), int(node.x_max), int(node.y)))
+            if sc > 0:
+                item.setForeground(QBrush(QColor("#3fb950")))
+            elif sc == 0:
+                item.setForeground(QBrush(QColor("#8b949e")))
             item.setData("platform:%d" % pid, Qt.UserRole)
             item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if pid in saved_p else Qt.Unchecked)
@@ -662,11 +667,16 @@ class FullmapPatrolMixin:
             node = graph.nodes[pid]
             if has_life:
                 sc = int(getattr(node, "spawn_count", 0) or 0)
-                sp_tag = (" [怪×%d]" % sc) if sc > 0 else " [无怪]"
+                sp_tag = (" [有怪×%d]" % sc) if sc > 0 else " [无怪]"
             else:
-                sp_tag = ""
+                sc = -1
+                sp_tag = " [未知]"
             item = QStandardItem("P%d%s   x%d~%d   y%d" % (
                 pid, sp_tag, int(node.x_min), int(node.x_max), int(node.y)))
+            if sc > 0:
+                item.setForeground(QBrush(QColor("#3fb950")))
+            elif sc == 0:
+                item.setForeground(QBrush(QColor("#8b949e")))
             item.setData("platform:%d" % pid, Qt.UserRole)
             item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if pid in saved_p else Qt.Unchecked)
