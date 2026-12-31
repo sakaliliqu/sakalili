@@ -1410,6 +1410,21 @@ class MotionController:
         self.driver.key_up(self.jump_key)
         self._wait_rope_release(0.20)
 
+    def _climbed_to_target_surface(self, body_y: float) -> bool:
+        """严格到顶判定：脚底真正平齐或略高于目标平台面（<= to_node.y + 6px）才松 Up。"""
+        edge = self._active_edge
+        graph = getattr(self, "graph", None)
+        if edge is None or graph is None:
+            return False
+        try:
+            to_node = (getattr(graph, "nodes", None) or {}).get(int(edge.to_id))
+            if to_node is None:
+                return False
+            feet_y = float(body_y) + 45.0
+            return feet_y <= float(to_node.y) + 6.0
+        except (TypeError, ValueError, AttributeError):
+            return False
+
     def _climb_until_top(self, vert: str, max_sec: float = CLIMB_CLIMB_MAX_S,
                          target_bounds=None) -> bool:
         """已抓住的梯子上持续按住 vert，直到 y 停滞（到顶/到底）或超时。"""
@@ -1427,12 +1442,12 @@ class MotionController:
                 self.last_stuck_reason = "爬梯2.0s无Y进度"
                 self.log("⚠️ [爬梯卡死] 2.0s 无任何爬行方向 Y 进度")
                 return False
-            if self._reached_rope_target(target_bounds, up=(vert == KEY_UP)):
-                moved = True
-                break
             pos = self._pos()
             if pos is not None:
                 y = float(pos[1])
+                if vert == KEY_UP and self._climbed_to_target_surface(y):
+                    moved = True
+                    break
                 progress = (((last_y - y) if vert == KEY_UP else (y - last_y))
                             if last_y is not None else 0.0)
                 if last_y is not None and progress >= 2.0:
