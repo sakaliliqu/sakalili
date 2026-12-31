@@ -2584,8 +2584,16 @@ class MotionController:
             return self.walk_off_drop(
                 KEY_LEFT if act == "WALK_LEFT_DROP" else KEY_RIGHT,
                 edge.trigger_x, edge.landing_x, edge.target_y)
-        if act in ("CLIMB_UP", "CLIMB_DOWN"):
-            return self.climb_ladder(edge.trigger_x, up=(act == "CLIMB_UP"),
+        if act == "CLIMB_UP":
+            if edge.trigger_x is None:
+                return False
+            rope_x = float(edge.trigger_x)
+            if from_bounds and not (float(from_bounds[0]) <= rope_x <= float(from_bounds[1])):
+                return self.jump_grab(edge, from_bounds, to_bounds)
+            return self.static_rope_grab(edge, from_bounds, to_bounds,
+                                         walk_to_rope=True)
+        if act == "CLIMB_DOWN":
+            return self.climb_ladder(edge.trigger_x, up=False,
                                      bounds=from_bounds,
                                      target_bounds=to_bounds)
         if act == "JUMP_GRAB":
