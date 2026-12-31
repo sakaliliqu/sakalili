@@ -260,7 +260,7 @@ def _apply_external_key_config():
             CONFIG["realme_still_stop_s"] = max(0.0, min(86400.0, float(data.get("realme_still_stop_s"))))
         except (TypeError, ValueError):
             pass
-    for _b4f in ("fullmap_combat_enabled", "attack_mouse_enabled",
+    for _b4f in ("fullmap_combat_enabled", "fullmap_prefer_most_mobs", "attack_mouse_enabled",
                  "normal_enable", "jc_alert_enabled", "jc_result_esc_enabled"):
         if _b4f in data:
             _b4v = data.get(_b4f)

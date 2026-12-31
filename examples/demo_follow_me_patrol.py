@@ -2309,6 +2309,21 @@ def _fullmap_edge_toggles(mm):
     )
 
 
+def _fullmap_prefer_most_mobs(mm) -> bool:
+    """读取宿主「视野怪多优先」热开关（默认关闭，切换无需重启脚本）。"""
+    try:
+        settings = getattr(mm, "settings", None) or {}
+    except Exception:
+        settings = {}
+    if not isinstance(settings, dict):
+        settings = {}
+    val = settings.get("fullmap_prefer_most_mobs",
+                       CONFIG.get("fullmap_prefer_most_mobs", False))
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
+
+
 def _publish_patrol_path(state, fsm, cur_pid) -> None:
     """把当前规划路径与实时 YOLO 世界怪点原子写给宿主画布面板（委派给 fullmap_p9 模块）。"""
     try:
@@ -2512,6 +2527,12 @@ def _fullmap_autopilot_step(state, mm, now):
     #   绳/梯 → 从拓扑剔除（不抓不爬）
     _blk_pids, _blk_lids = _fullmap_selected_blacklist(mm)
     state["fullmap_platform_blocked"] = sorted(_blk_pids)
+    _prefer_most_mobs = _fullmap_prefer_most_mobs(mm)
+    if state.get("fullmap_prefer_most_mobs") != _prefer_most_mobs:
+        state["fullmap_prefer_most_mobs"] = _prefer_most_mobs
+        log("[全图·巡路] 视野怪多优先：%s" % (
+            "已开启（脚下先清 → 视野怪最多优先 → 全空退回全图）"
+            if _prefer_most_mobs else "已关闭（恢复默认全图巡路打分）"))
     wp = loc.get("world_pos")
     mid = str(loc.get("map_id") or "").strip()
     if not mid:
@@ -2611,7 +2632,8 @@ def _fullmap_autopilot_step(state, mm, now):
                 (state.get("combat_live_mobs_by_pid") or {})
                 if (time.monotonic() - float(state.get("combat_live_mobs_at") or 0.0) <= 1.8)
                 else {}
-            ))
+            ),
+            get_prefer_most_mobs=lambda: bool(state.get("fullmap_prefer_most_mobs", False)))
         state["fullmap_fsm"] = fsm
         state["fullmap_visited"] = fsm.visited
         state["fullmap_edge_fail"] = fsm.failures

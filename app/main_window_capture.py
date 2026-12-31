@@ -711,6 +711,10 @@ class MainWindowCaptureMixin:
                 bool(self.fullmap_combat_check.isChecked())
                 if hasattr(self, "fullmap_combat_check")
                 else bool(self.key_config.get("fullmap_combat_enabled", True))),
+            "fullmap_prefer_most_mobs": (
+                bool(self.fullmap_prefer_most_mobs_check.isChecked())
+                if hasattr(self, "fullmap_prefer_most_mobs_check")
+                else bool(self.key_config.get("fullmap_prefer_most_mobs", False))),
             "fullmap_platform_whitelist": self._platform_whitelist_map(),
             "fullmap_ladder_whitelist": self._ladder_whitelist_map(),
             "fullmap_platform_blacklist": self._blacklist_map(),
@@ -1012,6 +1016,11 @@ class MainWindowCaptureMixin:
                     _chk.blockSignals(True)
                     _chk.setChecked(bool(data.get(_cfg_key, True)))
                     _chk.blockSignals(False)
+            _pmm_chk = getattr(self, "fullmap_prefer_most_mobs_check", None)
+            if _pmm_chk is not None:
+                _pmm_chk.blockSignals(True)
+                _pmm_chk.setChecked(bool(data.get("fullmap_prefer_most_mobs", False)))
+                _pmm_chk.blockSignals(False)
             self.potion_enabled_check.setChecked(
                 bool(data.get("potion_enabled", False)))
             _vm_idx = self.vital_mode_combo.findData(

@@ -135,6 +135,7 @@ DEFAULT_KEY_CONFIG = {
     "fullmap_enable_jump_grab": True,              # 全图巡路动作开关：允许跳抓绳/梯
     "fullmap_enable_rope_jump": True,              # 全图巡路动作开关：允许绳上左右跳
     "fullmap_enable_long_drop": True,              # 全图巡路动作开关：允许长落/大跳落
+    "fullmap_prefer_most_mobs": False,             # 全图巡路：视野怪多优先（默认关闭，支持界面热开关）
     "fullmap_scroll_capture": False,              # 画布视图：采集卷轴拼接素材（落盘截图）
     "fullmap_data_dir": r"E:\w11\XUEXI\mxdjson\data",  # 地图数据目录（兼容 data 或 data/maps）
     "fullmap_combat_enabled": True,               # 全图巡路边走边打开关
@@ -349,6 +350,7 @@ def _coerce(data) -> dict:
         "fullmap_map_json": "",
         "fullmap_data_dir": str(DEFAULT_KEY_CONFIG["fullmap_data_dir"]),
         "fullmap_combat_enabled": bool(DEFAULT_KEY_CONFIG["fullmap_combat_enabled"]),
+        "fullmap_prefer_most_mobs": bool(DEFAULT_KEY_CONFIG["fullmap_prefer_most_mobs"]),
         "realme_zoom_enabled": bool(DEFAULT_KEY_CONFIG["realme_zoom_enabled"]),
         "realme_still_stop_s": float(DEFAULT_KEY_CONFIG["realme_still_stop_s"]),
         "attack_mouse_enabled": bool(DEFAULT_KEY_CONFIG["attack_mouse_enabled"]),
@@ -896,7 +898,7 @@ def _coerce(data) -> dict:
     for _ef in ("allow_local_fallback",
                 "hud_mask_enabled", "realme_zoom_enabled",
                 "fullmap_enable_jump_grab", "fullmap_enable_rope_jump",
-                "fullmap_enable_long_drop", "fullmap_scroll_capture",
+                "fullmap_enable_long_drop", "fullmap_prefer_most_mobs", "fullmap_scroll_capture",
                 "fullmap_combat_enabled", "attack_mouse_enabled",
                 "normal_enable", "jc_alert_enabled", "jc_result_esc_enabled",
                 "away_alert_enabled", "jz_alert_enabled", "jc_rec_enabled",

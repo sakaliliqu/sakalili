@@ -872,6 +872,17 @@ class MainWindowUIMixin:
         self.fullmap_combat_check.toggled.connect(self._save_key_config_now)
         canvas_form.addRow("巡路战斗", self.fullmap_combat_check)
 
+        self.fullmap_prefer_most_mobs_check = QCheckBox("视野怪多优先（脚下先清，实时生效）")
+        self.fullmap_prefer_most_mobs_check.setChecked(
+            bool(self.key_config.get("fullmap_prefer_most_mobs", False)))
+        self.fullmap_prefer_most_mobs_check.setToolTip(
+            "默认关闭（沿用原全图巡路打分）；勾选后立即生效，无需重启脚本：\n"
+            "1. 脚下优先：当前平台在 YOLO 视野内有活怪时先清完再离开；\n"
+            "2. 怪多优先：直奔 YOLO 视野内活怪最多的可达平台（并列取最近）；\n"
+            "3. 防抖护栏：赶路锁定惯性防半路折返，跳过失败/拉黑平台，视野全空自动退回全图巡路。")
+        self.fullmap_prefer_most_mobs_check.toggled.connect(self._save_key_config_now)
+        canvas_form.addRow("巡路选台", self.fullmap_prefer_most_mobs_check)
+
         self._init_map_selection()
         # 延后到事件循环：拓扑构建可能耗时，不阻塞界面搭建
         QTimer.singleShot(0, self._refresh_platform_filter)

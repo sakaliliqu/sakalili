@@ -600,6 +600,10 @@ class MainWindowMinimapMixin:
                 bool(self.fullmap_long_drop_check.isChecked())
                 if hasattr(self, "fullmap_long_drop_check")
                 else bool(self.key_config.get("fullmap_enable_long_drop", True))),
+            "fullmap_prefer_most_mobs": (
+                bool(self.fullmap_prefer_most_mobs_check.isChecked())
+                if hasattr(self, "fullmap_prefer_most_mobs_check")
+                else bool(self.key_config.get("fullmap_prefer_most_mobs", False))),
         }
 
     def _publish_minimap(self, frame=None) -> None:

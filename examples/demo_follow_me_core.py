@@ -446,6 +446,8 @@ CONFIG = {
     # 关闭时 P8 战斗大脑完全不参与决策，状态机每帧连续推进；
     # 需要边巡路边打怪时再改 True（代码保留，行为不变）。
     "fullmap_combat_enabled": True,
+    # 全图巡路 · 视野怪多优先开关（默认 False；支持主界面勾选实时热切换）
+    "fullmap_prefer_most_mobs": False,
     # 全图巡路 · 单点跳抓专项测试：True 时只做「当前平台找绳 → 走到起跳点 →
     # 跳抓 → 记录成败」，跳过巡逻拓扑/战斗/爬梯/瞬移；结果追加到
     # outputs/fullmap_jump_test.csv。跑通后再关闭测试其他环节。

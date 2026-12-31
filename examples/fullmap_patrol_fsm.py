@@ -183,7 +183,9 @@ class PlatformPatrolFSM:
                  non_blocking: bool = False,
                  get_live_mobs=None,
                  respawn_cd_s: float = 7.5,
-                 min_platform_width_px: float = 60.0):
+                 min_platform_width_px: float = 60.0,
+                 get_prefer_most_mobs=None,
+                 local_mob_wait_max_s: float = 2.5):
         self.graph = graph
         self.motion = motion
         self.non_blocking = bool(non_blocking)
@@ -198,6 +200,20 @@ class PlatformPatrolFSM:
         self._dynamic_retry_at = 0.0
         # 宏观层动态收益比（刷怪冷却恢复 + 实时 YOLO 活怪数 + 历史空台衰减）
         self.get_live_mobs = get_live_mobs
+        self.get_prefer_most_mobs = get_prefer_most_mobs or (lambda: False)
+        try:
+            self.local_mob_wait_max_s = max(0.3, float(local_mob_wait_max_s))
+        except (TypeError, ValueError):
+            self.local_mob_wait_max_s = 2.5
+        # 视野怪多优先模式运行态（脚下先清超时/放行、锁定惯性、失败跳过冷却）
+        self._local_mob_wait_since = None
+        self._local_mob_wait_pid = None
+        self._local_mob_hold_until = 0.0
+        self._local_mob_bypass_pid = None
+        self._local_mob_bypass_until = 0.0
+        self._saved_target_from_live = False
+        self._saved_target_mobs = 0
+        self._mob_target_cooldown_until: dict = {}
         try:
             self.respawn_cd_s = max(1.0, float(respawn_cd_s))
         except (TypeError, ValueError):
@@ -662,6 +678,80 @@ class PlatformPatrolFSM:
         last = top[-1]
         return (last[0], last[1], last[2])
 
+    def _prefer_most_mobs_enabled(self) -> bool:
+        """读取「视野怪多优先」热开关；默认 False 保持原全图巡路打分。"""
+        getter = getattr(self, "get_prefer_most_mobs", None)
+        if callable(getter):
+            try:
+                return bool(getter())
+            except Exception:
+                return False
+        return False
+
+    def _best_target_most_mobs(self, pid, candidates, live_mobs: dict, now: float):
+        """视野怪多优先选台：按 YOLO 实时活怪数降序直选，并列取路径耗时最短。
+
+        失败跳过护栏：自动跳过处于失败冷却或最短路径含拉黑/高罚边的平台。
+        返回 (metric, candidate_pid, path, live_count) 或 None。
+        """
+        if not live_mobs:
+            return None
+        cand_list = []
+        seen_c = set()
+        for c in candidates:
+            try:
+                ci = int(c)
+            except (TypeError, ValueError):
+                continue
+            if ci == int(pid) or ci in seen_c:
+                continue
+            seen_c.add(ci)
+            if int(live_mobs.get(ci, 0)) <= 0:
+                continue
+            cd_until = float(self._mob_target_cooldown_until.get(ci, 0.0) or 0.0)
+            if now < cd_until:
+                continue
+            if cd_until > 0.0:
+                self._mob_target_cooldown_until.pop(ci, None)
+            cand_list.append(ci)
+        if not cand_list:
+            return None
+
+        cur_x = self._cur_world_x()
+        sp_map = None
+        if hasattr(self.graph, "shortest_paths_from"):
+            try:
+                sp_map = self.graph.shortest_paths_from(
+                    int(pid), start_x=cur_x, edge_penalty_fn=self._penalty)
+            except Exception:
+                sp_map = None
+
+        ranked = []
+        for candidate in cand_list:
+            if sp_map is not None:
+                hit = sp_map.get(candidate)
+                if not hit or not hit[2]:
+                    continue
+                travel_s = float(hit[0])
+                path = list(hit[2])
+            else:
+                path = self.graph.find_path(pid, candidate, edge_penalty_fn=self._penalty)
+                if not path:
+                    continue
+                travel_s = 0.0
+                for e in path:
+                    travel_s += float(getattr(e, "cost", 0.0))
+            # 失败跳过护栏：路径经过高罚/拉黑边或动态平台时不强冲
+            if any(int(e.to_id) in self.dynamic_nodes or self._penalty(e) >= 100.0 for e in path):
+                continue
+            live = int(live_mobs.get(candidate, 0))
+            metric = (-live, round(travel_s * 100), candidate)
+            ranked.append((metric, candidate, path, live))
+        if not ranked:
+            return None
+        ranked.sort(key=lambda item: item[0])
+        return ranked[0]
+
     def _prune_dynamic_nodes(self) -> None:
         """动态平台黑名单到期重试：到期后重新加入目标池，下次失败会再被标记。"""
         if self.dynamic_nodes and self._clock() >= self._dynamic_retry_at:
@@ -796,10 +886,45 @@ class PlatformPatrolFSM:
                             wide_pool.append(p)
                     if wide_pool:
                         pool = wide_pool
+            prefer_most = self._prefer_most_mobs_enabled()
+            if prefer_most:
+                # ① 脚下有怪先清（只看 YOLO 视野内当前平台活怪；跳过拉黑/动态平台）
+                local_mobs = (int(live_mobs.get(pid, 0))
+                              if (pid not in _blocked and pid not in self.dynamic_nodes)
+                              else 0)
+                if local_mobs > 0:
+                    _bypass_ok = (self._local_mob_bypass_pid == pid
+                                  and now < float(self._local_mob_bypass_until or 0.0))
+                    if not _bypass_ok:
+                        if (self._local_mob_wait_since is None
+                                or self._local_mob_wait_pid != pid):
+                            self._local_mob_wait_since = now
+                            self._local_mob_wait_pid = pid
+                        waited = now - float(self._local_mob_wait_since)
+                        if waited < self.local_mob_wait_max_s:
+                            self.stall_origin = None
+                            self._local_mob_hold_until = now + 0.15
+                            self._set_phase(
+                                PatrolPhase.OBSERVE,
+                                "视野怪多优先：P%d 脚下有怪，先清怪再移动" % pid)
+                            return
+                        self._local_mob_bypass_pid = pid
+                        self._local_mob_bypass_until = now + 3.5
+                        self._local_mob_wait_since = None
+                        self.log("· [全图·巡路] 视野怪多优先：P%d 脚下怪等待 %.1fs 未清完，临时放行巡路" % (pid, waited))
+                else:
+                    self._local_mob_wait_since = None
+                    self._local_mob_wait_pid = None
+            else:
+                self._local_mob_wait_since = None
+                self._local_mob_wait_pid = None
+                self._local_mob_hold_until = 0.0
             # 优先续走攻击中断前保存的原巡路路径（打完怪按原路径继续巡路）
             resumed_path = None
             _saved_t = self.saved_target_pid
-            if (_saved_t is not None and int(_saved_t) != pid
+            _saved_cd = (prefer_most and _saved_t is not None
+                         and now < float(self._mob_target_cooldown_until.get(int(_saved_t), 0.0) or 0.0))
+            if (_saved_t is not None and int(_saved_t) != pid and not _saved_cd
                     and int(_saved_t) in pool and int(_saved_t) not in self.visited):
                 # 1) 仍在原路径某个节点上 → 校验剩余边未拉黑/未超罚/无动态平台后再切出续走
                 for _idx, _e in enumerate(self.saved_path or ()):
@@ -814,14 +939,51 @@ class PlatformPatrolFSM:
                             break
                 # 2) 战斗中被打落到路径外 → 仍朝原目标就近重规划
                 if not resumed_path:
-                    resumed_path = self._find_path_pos(pid, int(_saved_t))
+                    _replan = self._find_path_pos(pid, int(_saved_t))
+                    if _replan and (not prefer_most or all(
+                            int(e.to_id) not in self.dynamic_nodes
+                            and self._penalty(e) < 100.0 for e in _replan)):
+                        resumed_path = _replan
+            if resumed_path and prefer_most and live_mobs:
+                # 锁定惯性护栏：
+                # - 原目标是全图兜底(0怪)而视野新出现活怪 → 立刻改去怪最多的活怪台；
+                # - 原目标是活怪锁定 → 保持惯性不因小幅波动/滑出视野折返，仅当其他可达台
+                #   活怪数明显反超（>= 原锁定怪数 + 2）才换台。
+                _live_chk = self._best_target_most_mobs(pid, pool, live_mobs, now)
+                if not self._saved_target_from_live:
+                    if _live_chk is not None and int(_live_chk[1]) != int(_saved_t):
+                        resumed_path = None
+                else:
+                    _cur_saved_live = int(live_mobs.get(int(_saved_t), 0))
+                    if _cur_saved_live > 0:
+                        self._saved_target_mobs = _cur_saved_live
+                    _ref_mobs = max(int(self._saved_target_mobs), _cur_saved_live)
+                    if (_live_chk is not None and int(_live_chk[1]) != int(_saved_t)
+                            and int(_live_chk[3]) >= _ref_mobs + 2):
+                        resumed_path = None
+            # ② 视野内怪最多优先（忽略 visited，只受目标池/拉黑/失败冷却约束）
+            _live_pick = (self._best_target_most_mobs(pid, pool, live_mobs, now)
+                          if (not resumed_path and prefer_most and live_mobs) else None)
             if resumed_path:
                 self.target_pid = int(_saved_t)
                 path = list(resumed_path)
                 self.saved_path = list(path)
+            elif _live_pick is not None:
+                _lmetric, _lcid, _lpath, _lcnt = _live_pick
+                self._whitelist_stay_logged = False
+                self.target_pid = int(_lcid)
+                path = list(_lpath)
+                self.visited.discard(int(self.target_pid))
+                self.saved_target_pid = int(self.target_pid)
+                self.saved_path = list(path)
+                self._saved_target_from_live = True
+                self._saved_target_mobs = int(_lcnt)
+                self.log("· [全图·巡路] 视野怪多优先：直奔 P%d（实时活怪×%d）" % (int(_lcid), int(_lcnt)))
             else:
                 self.saved_target_pid = None
                 self.saved_path = []
+                self._saved_target_from_live = False
+                self._saved_target_mobs = 0
                 candidates = [p for p in pool if p not in self.visited]
                 if live_mobs:
                     cand_set = set(candidates)
@@ -1116,6 +1278,18 @@ class PlatformPatrolFSM:
                 if _fm.EDGE_BLOCK_S > 0 and int(self.failures[key]) >= 2:
                     self.edge_block_until[key] = self._clock() + _fm.EDGE_BLOCK_S
                     reason += " · 边拉黑%.0fs" % float(_fm.EDGE_BLOCK_S)
+                    # 失败跳过护栏：同边连续失败 ≥2 次时将该目标台放入 30s 怪多优先冷却并解除死磕锁定
+                    try:
+                        _fto = int(pending.get("to", -1))
+                    except (TypeError, ValueError):
+                        _fto = -1
+                    if _fto >= 0:
+                        self._mob_target_cooldown_until[_fto] = self._clock() + 30.0
+                        if self.saved_target_pid is not None and int(self.saved_target_pid) == _fto:
+                            self.saved_target_pid = None
+                            self.saved_path = []
+                            self._saved_target_from_live = False
+                            self._saved_target_mobs = 0
             # 节点级失败计数：同一平台累计失败达阈值 → 标记动态/不可信，
             # 暂时移出巡路目标池（移动平台拓扑里是静态节点，反复重试只会空转）。
             try:
@@ -1364,6 +1538,7 @@ class PlatformPatrolFSM:
         # 的平台下次再累计失败会重新标记）。
         self.node_failures.pop(pid, None)
         self.dynamic_nodes.discard(pid)
+        self._mob_target_cooldown_until.pop(pid, None)
         self._arrive_dir = self._direction_from_edge(
             (pending or {}).get("edge"))
         self.pending = None
@@ -1375,6 +1550,8 @@ class PlatformPatrolFSM:
         if self.saved_target_pid is not None and int(pid) == int(self.saved_target_pid):
             self.saved_target_pid = None
             self.saved_path = []
+            self._saved_target_from_live = False
+            self._saved_target_mobs = 0
         elif self.saved_path:
             # 若下一条边起点正好是当前 pid，保留剩余路径
             _next_idx = next((i for i, e in enumerate(self.saved_path)
@@ -1558,6 +1735,8 @@ class PlatformPatrolFSM:
           抓绳已见 rope_seen（或执行器已 ok）的 VERIFY 不计动作失败（不再 6 次移出平台）。
         """
         self._combat_since = self._clock()
+        self._local_mob_wait_since = None
+        self._local_mob_hold_until = 0.0
         if self.is_executing_async():
             self.cancel_async()
         if self.pending is not None:
@@ -1597,6 +1776,8 @@ class PlatformPatrolFSM:
         except Exception:
             pass
         self._resume_verify_after_combat()
+        self._local_mob_wait_since = None
+        self._local_mob_hold_until = 0.0
         now = self._clock()
         _wait = self._interrupt_observe_sampled()
         if _wait <= 1e-6:
@@ -1654,10 +1835,18 @@ class PlatformPatrolFSM:
             # 勾选（不选边）；前瞻若退回全图候选会朝一个不会走的边偏，驻留点被带偏。
             if allowed is not None and len(pool) <= 1:
                 return None
-            candidates = [p for p in pool if p not in self.visited]
-            if not candidates:
-                candidates = [p for p in pool if p != pid]
-            pick = self._best_target(pid, candidates) if candidates else None
+            pick = None
+            if self._prefer_most_mobs_enabled():
+                _now_p = float(self._clock())
+                _lm_p = self._query_live_mobs(_now_p)
+                _lp = self._best_target_most_mobs(pid, pool, _lm_p, _now_p)
+                if _lp is not None:
+                    pick = (_lp[0], _lp[1], _lp[2])
+            if pick is None:
+                candidates = [p for p in pool if p not in self.visited]
+                if not candidates:
+                    candidates = [p for p in pool if p != pid]
+                pick = self._best_target(pid, candidates) if candidates else None
             if pick is None and allowed is not None:
                 candidates = [int(p) for p in self.graph.nodes
                               if int(p) != pid and int(p) not in self.visited
@@ -1876,6 +2065,11 @@ class PlatformPatrolFSM:
                     return self.phase
                 # 2026-12-21：无可达未访问平台退避中，等到期再重选（防每拍空转）
                 if now < float(getattr(self, "_no_reachable_until", 0.0) or 0.0):
+                    return self.phase
+                # 视野怪多优先：脚下有怪先清的短等待窗，清空停滞基准防 3.5s 误判
+                if (self._prefer_most_mobs_enabled()
+                        and now < float(getattr(self, "_local_mob_hold_until", 0.0) or 0.0)):
+                    self.stall_origin = None
                     return self.phase
                 # 29b：攻击优先中断冷却中；中断条件仍在则继续等（最多 INTERRUPT_WAIT_MAX_S）
                 if now < self._interrupt_hold_until:
