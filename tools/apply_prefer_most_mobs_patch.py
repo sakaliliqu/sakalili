@@ -409,192 +409,29 @@ PATCHES: list[tuple[Path, list[tuple[str, str]]]] = [
                 '                    if (_live_chk is not None and int(_live_chk[1]) != int(_saved_t)\n'
                 '                            and int(_live_chk[3]) >= _ref_mobs + 2):\n'
                 '                        resumed_path = None\n'
+                '            # ② 视野内怪最多优先（忽略 visited，只受目标池/拉黑/失败冷却约束）\n'
+                '            _live_pick = (self._best_target_most_mobs(pid, pool, live_mobs, now)\n'
+                '                          if (not resumed_path and prefer_most and live_mobs) else None)\n'
                 '            if resumed_path:\n'
                 '                self.target_pid = int(_saved_t)\n'
                 '                path = list(resumed_path)\n'
                 '                self.saved_path = list(path)\n'
+                '            elif _live_pick is not None:\n'
+                '                _lmetric, _lcid, _lpath, _lcnt = _live_pick\n'
+                '                self._whitelist_stay_logged = False\n'
+                '                self.target_pid = int(_lcid)\n'
+                '                path = list(_lpath)\n'
+                '                self.visited.discard(int(self.target_pid))\n'
+                '                self.saved_target_pid = int(self.target_pid)\n'
+                '                self.saved_path = list(path)\n'
+                '                self._saved_target_from_live = True\n'
+                '                self._saved_target_mobs = int(_lcnt)\n'
+                '                self.log("· [全图·巡路] 视野怪多优先：直奔 P%d（实时活怪×%d）" % (int(_lcid), int(_lcnt)))\n'
                 '            else:\n'
                 '                self.saved_target_pid = None\n'
                 '                self.saved_path = []\n'
                 '                self._saved_target_from_live = False\n'
-                '                self._saved_target_mobs = 0\n'
-                '                # ② 视野内怪最多优先（忽略 visited，只受目标池/拉黑/失败冷却约束）\n'
-                '                _live_pick = (self._best_target_most_mobs(pid, pool, live_mobs, now)\n'
-                '                              if (prefer_most and live_mobs) else None)\n'
-                '                if _live_pick is not None:\n'
-                '                    _lmetric, _lcid, _lpath, _lcnt = _live_pick\n'
-                '                    self._whitelist_stay_logged = False\n'
-                '                    self.target_pid = int(_lcid)\n'
-                '                    path = list(_lpath)\n'
-                '                    self.visited.discard(int(self.target_pid))\n'
-                '                    self.saved_target_pid = int(self.target_pid)\n'
-                '                    self.saved_path = list(path)\n'
-                '                    self._saved_target_from_live = True\n'
-                '                    self._saved_target_mobs = int(_lcnt)\n'
-                '                    self.log("· [全图·巡路] 视野怪多优先：直奔 P%d（实时活怪×%d）" % (int(_lcid), int(_lcnt)))\n'
-                '                else:\n',
-            ),
-            (
-                '                candidates = [p for p in pool if p not in self.visited]\n'
-                '                if live_mobs:\n'
-                '                    cand_set = set(candidates)\n'
-                '                    for p in pool:\n'
-                '                        if (p != pid and p not in cand_set\n'
-                '                                and live_mobs.get(p, 0) > 0\n'
-                '                                and (now - float(self.last_visit_at.get(p, -1e9))) >= 2.5):\n'
-                '                            candidates.append(p)\n'
-                '                            cand_set.add(p)\n'
-                '                if candidates:\n'
-                '                    self._whitelist_stay_logged = False\n'
-                '                if not candidates:\n'
-                '                    if ((len(pool) == 1 and pid in pool)\n'
-                '                            or (allowed is not None and not pool)):\n'
-                '                        # 仅剩当前这一台（勾选单台或全图仅此一台刷怪）且当前就在该台上：原地驻留 3s 后复检\n'
-                '                        self.dwell_until = self._clock() + 3.0\n'
-                '                        if not self._whitelist_stay_logged:\n'
-                '                            self._whitelist_stay_logged = True\n'
-                '                            _stay_msg = (\n'
-                '                                "勾选平台仅 %d 个，原地驻留 3s" % len(pool)\n'
-                '                                if allowed is not None\n'
-                '                                else "刷怪目标平台仅当前 P%d，原地驻留 3s" % pid\n'
-                '                            )\n'
-                '                            self._set_phase(PatrolPhase.DWELLING, _stay_msg)\n'
-                '                        else:\n'
-                '                            self.phase = PatrolPhase.DWELLING\n'
-                '                            self.phase_at = self._clock()\n'
-                '                        return\n'
-                '                    self.visited.clear()\n'
-                '                    self.visited.add(pid)\n'
-                '                    candidates = [p for p in pool if p != pid]\n'
-                '                    self.log("[全图·巡路] %s遍历完成，重新开始"\n'
-                '                             % ("勾选平台" if allowed is not None else "全图"))\n'
-                '                pick = self._best_target(pid, candidates)\n'
-                '                if pick is None and len(self.visited) > 1:\n'
-                '                    # 剩余未访问平台均不可达（例如地图里存在孤立/无入边平台）：\n'
-                '                    # 说明本圈所有可达平台已遍历完毕，立刻清空 visited 开启新一圈巡路，\n'
-                '                    # 避免 candidates 非空导致永远进不了重置分支而卡死在 OBSERVE。\n'
-                '                    unreach = ",".join("P%d" % p for p in sorted(candidates)[:6])\n'
-                '                    self.visited.clear()\n'
-                '                    self.visited.add(pid)\n'
-                '                    candidates = [p for p in pool if p != pid]\n'
-                '                    self.log("[全图·巡路] 剩余未访问平台不可达（%s），开启新一圈遍历"\n'
-                '                             % (unreach or "-"))\n'
-                '                    pick = self._best_target(pid, candidates) if candidates else None\n'
-                '                if pick is None and allowed is not None:\n'
-                '                    # 勾选平台全部不可达（被墙/断连）：告警一次，临时退回全图巡路\n'
-                '                    signature = tuple(sorted(allowed))\n'
-                '                    if self._whitelist_warned != signature:\n'
-                '                        self._whitelist_warned = signature\n'
-                '                        self.log("⚠️ [全图·巡路] 勾选平台均不可达（%s），临时退回全图巡路"\n'
-                '                                 % ",".join("P%d" % p for p in signature))\n'
-                '                    candidates = [int(p) for p in self.graph.nodes\n'
-                '                                  if int(p) != pid and int(p) not in self.visited\n'
-                '                                  and int(p) not in self.dynamic_nodes\n'
-                '                                  and int(p) not in _blocked]\n'
-                '                    pick = self._best_target(pid, candidates) if candidates else None\n'
-                '                    if pick is None:\n'
-                '                        candidates = [int(p) for p in self.graph.nodes\n'
-                '                                      if int(p) != pid\n'
-                '                                      and int(p) not in self.dynamic_nodes\n'
-                '                                      and int(p) not in _blocked]\n'
-                '                        pick = self._best_target(pid, candidates) if candidates else None\n'
-                '                if pick is None:\n'
-                '                    # 2026-12-21：不再直接进 RECOVER 三级空转。无可达目标时原地退避\n'
-                '                    # NO_REACHABLE_BACKOFF_S 秒再重选并重置恢复等级（退避期内 OBSERVE\n'
-                '                    # 不再进 PLAN）；同时清掉停滞基准，避免退避等待被误判「位移停滞」。\n'
-                '                    self.recovery_level = 0\n'
-                '                    self.recovery_edge = None\n'
-                '                    self._level3_zero_drops = 0\n'
-                '                    self.stall_origin = None\n'
-                '                    _backoff = max(0.5, float(NO_REACHABLE_BACKOFF_S))\n'
-                '                    self._no_reachable_until = self._clock() + _backoff\n'
-                '                    self._set_phase(PatrolPhase.OBSERVE,\n'
-                '                                    "无可达未访问平台，%.1fs 后重选" % _backoff)\n'
-                '                    return\n'
-                '                _metric, self.target_pid, path = pick\n'
-                '                self.visited.discard(int(self.target_pid))\n'
-                '                self.saved_target_pid = int(self.target_pid)\n'
-                '                self.saved_path = list(path)\n',
-                '                    candidates = [p for p in pool if p not in self.visited]\n'
-                '                    if live_mobs:\n'
-                '                        cand_set = set(candidates)\n'
-                '                        for p in pool:\n'
-                '                            if (p != pid and p not in cand_set\n'
-                '                                    and live_mobs.get(p, 0) > 0\n'
-                '                                    and (now - float(self.last_visit_at.get(p, -1e9))) >= 2.5):\n'
-                '                                candidates.append(p)\n'
-                '                                cand_set.add(p)\n'
-                '                    if candidates:\n'
-                '                        self._whitelist_stay_logged = False\n'
-                '                    if not candidates:\n'
-                '                        if ((len(pool) == 1 and pid in pool)\n'
-                '                                or (allowed is not None and not pool)):\n'
-                '                            # 仅剩当前这一台（勾选单台或全图仅此一台刷怪）且当前就在该台上：原地驻留 3s 后复检\n'
-                '                            self.dwell_until = self._clock() + 3.0\n'
-                '                            if not self._whitelist_stay_logged:\n'
-                '                                self._whitelist_stay_logged = True\n'
-                '                                _stay_msg = (\n'
-                '                                    "勾选平台仅 %d 个，原地驻留 3s" % len(pool)\n'
-                '                                    if allowed is not None\n'
-                '                                    else "刷怪目标平台仅当前 P%d，原地驻留 3s" % pid\n'
-                '                                )\n'
-                '                                self._set_phase(PatrolPhase.DWELLING, _stay_msg)\n'
-                '                            else:\n'
-                '                                self.phase = PatrolPhase.DWELLING\n'
-                '                                self.phase_at = self._clock()\n'
-                '                            return\n'
-                '                        self.visited.clear()\n'
-                '                        self.visited.add(pid)\n'
-                '                        candidates = [p for p in pool if p != pid]\n'
-                '                        self.log("[全图·巡路] %s遍历完成，重新开始"\n'
-                '                                 % ("勾选平台" if allowed is not None else "全图"))\n'
-                '                    pick = self._best_target(pid, candidates)\n'
-                '                    if pick is None and len(self.visited) > 1:\n'
-                '                        # 剩余未访问平台均不可达（例如地图里存在孤立/无入边平台）：\n'
-                '                        # 说明本圈所有可达平台已遍历完毕，立刻清空 visited 开启新一圈巡路，\n'
-                '                        # 避免 candidates 非空导致永远进不了重置分支而卡死在 OBSERVE。\n'
-                '                        unreach = ",".join("P%d" % p for p in sorted(candidates)[:6])\n'
-                '                        self.visited.clear()\n'
-                '                        self.visited.add(pid)\n'
-                '                        candidates = [p for p in pool if p != pid]\n'
-                '                        self.log("[全图·巡路] 剩余未访问平台不可达（%s），开启新一圈遍历"\n'
-                '                                 % (unreach or "-"))\n'
-                '                        pick = self._best_target(pid, candidates) if candidates else None\n'
-                '                    if pick is None and allowed is not None:\n'
-                '                        # 勾选平台全部不可达（被墙/断连）：告警一次，临时退回全图巡路\n'
-                '                        signature = tuple(sorted(allowed))\n'
-                '                        if self._whitelist_warned != signature:\n'
-                '                            self._whitelist_warned = signature\n'
-                '                            self.log("⚠️ [全图·巡路] 勾选平台均不可达（%s），临时退回全图巡路"\n'
-                '                                     % ",".join("P%d" % p for p in signature))\n'
-                '                        candidates = [int(p) for p in self.graph.nodes\n'
-                '                                      if int(p) != pid and int(p) not in self.visited\n'
-                '                                      and int(p) not in self.dynamic_nodes\n'
-                '                                      and int(p) not in _blocked]\n'
-                '                        pick = self._best_target(pid, candidates) if candidates else None\n'
-                '                        if pick is None:\n'
-                '                            candidates = [int(p) for p in self.graph.nodes\n'
-                '                                          if int(p) != pid\n'
-                '                                          and int(p) not in self.dynamic_nodes\n'
-                '                                          and int(p) not in _blocked]\n'
-                '                            pick = self._best_target(pid, candidates) if candidates else None\n'
-                '                    if pick is None:\n'
-                '                        # 2026-12-21：不再直接进 RECOVER 三级空转。无可达目标时原地退避\n'
-                '                        # NO_REACHABLE_BACKOFF_S 秒再重选并重置恢复等级（退避期内 OBSERVE\n'
-                '                        # 不再进 PLAN）；同时清掉停滞基准，避免退避等待被误判「位移停滞」。\n'
-                '                        self.recovery_level = 0\n'
-                '                        self.recovery_edge = None\n'
-                '                        self._level3_zero_drops = 0\n'
-                '                        self.stall_origin = None\n'
-                '                        _backoff = max(0.5, float(NO_REACHABLE_BACKOFF_S))\n'
-                '                        self._no_reachable_until = self._clock() + _backoff\n'
-                '                        self._set_phase(PatrolPhase.OBSERVE,\n'
-                '                                        "无可达未访问平台，%.1fs 后重选" % _backoff)\n'
-                '                        return\n'
-                '                    _metric, self.target_pid, path = pick\n'
-                '                    self.visited.discard(int(self.target_pid))\n'
-                '                    self.saved_target_pid = int(self.target_pid)\n'
-                '                    self.saved_path = list(path)\n',
+                '                self._saved_target_mobs = 0\n',
             ),
             (
                 '                if _fm.EDGE_BLOCK_S > 0 and int(self.failures[key]) >= 2:\n'
@@ -677,7 +514,8 @@ PATCHES: list[tuple[Path, list[tuple[str, str]]]] = [
                 '                if now < float(getattr(self, "_no_reachable_until", 0.0) or 0.0):\n'
                 '                    return self.phase\n'
                 '                # 视野怪多优先：脚下有怪先清的短等待窗，清空停滞基准防 3.5s 误判\n'
-                '                if now < float(getattr(self, "_local_mob_hold_until", 0.0) or 0.0):\n'
+                '                if (self._prefer_most_mobs_enabled()\n'
+                '                        and now < float(getattr(self, "_local_mob_hold_until", 0.0) or 0.0)):\n'
                 '                    self.stall_origin = None\n'
                 '                    return self.phase\n',
             ),
@@ -687,7 +525,9 @@ PATCHES: list[tuple[Path, list[tuple[str, str]]]] = [
 
 
 def _patch_file(path: Path, replacements: list[tuple[str, str]]) -> bool:
-    text = path.read_text(encoding="utf-8")
+    raw = path.read_text(encoding="utf-8")
+    use_crlf = "\r\n" in raw
+    text = raw.replace("\r\n", "\n")
     changed = False
     for old, new in replacements:
         if old not in text:
@@ -697,7 +537,8 @@ def _patch_file(path: Path, replacements: list[tuple[str, str]]) -> bool:
         text = text.replace(old, new, 1)
         changed = True
     if changed:
-        path.write_text(text, encoding="utf-8")
+        out = text.replace("\n", "\r\n") if use_crlf else text
+        path.write_text(out, encoding="utf-8")
     return changed
 
 
@@ -713,7 +554,7 @@ def apply_patch() -> bool:
 def _run_unit_tests() -> None:
     sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(ROOT / "examples"))
-    import fullmap_motion  # noqa: F401 - canonical import order before fullmap_patrol_fsm
+    import fullmap_motion  # noqa: F401
     import fullmap_patrol_fsm as fpf
     from app import key_config as kc
 
@@ -839,7 +680,17 @@ def _run_unit_tests() -> None:
     fsm._plan()
     assert fsm.target_pid == 3, f"Expected cooldown skip of P2 -> P3, got P{fsm.target_pid}"
 
-    # 5. Hot toggle OFF falls back cleanly to original scoring
+    # 5. Empty YOLO view falls back to fullmap scoring; new live mobs preempt fallback target
+    fsm.saved_target_pid = None
+    fsm.saved_path = []
+    mobs_box[0] = {}
+    fsm._plan()
+    assert fsm.phase == fpf.PatrolPhase.PLAN and fsm._saved_target_from_live is False
+    mobs_box[0] = {4: 2}
+    fsm._plan()
+    assert fsm.target_pid == 4 and fsm._saved_target_from_live is True
+
+    # 6. Hot toggle OFF falls back cleanly to original scoring
     prefer_box[0] = False
     fsm.saved_target_pid = None
     fsm.saved_path = []
@@ -851,7 +702,7 @@ def _run_unit_tests() -> None:
 
 def verify() -> None:
     for path, reps in PATCHES:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
         for _, new in reps:
             if new not in text:
                 raise AssertionError(f"Expected snippet missing in {path}: {new[:120]!r}")

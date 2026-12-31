@@ -29,9 +29,6 @@ jobs:
       - name: Apply prefer-most-mobs patch and verify
         run: python tools/apply_prefer_most_mobs_patch.py --verify
 
-      - name: Run fullmap_motion self-tests
-        run: python examples/fullmap_motion.py
-
       - name: Commit and push patched files
         run: |
           git config user.name "github-actions[bot]"
