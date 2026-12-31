@@ -1,0 +1,42 @@
+name: Apply Unify CLIMB_UP Jump-Grab Patch
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - refactor/split-monoliths
+    paths:
+      - ".github/workflows/apply-unify-climb-up-patch.yml"
+      - "tools/apply_unify_climb_up_patch.py"
+
+permissions:
+  contents: write
+
+jobs:
+  patch-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: refactor/split-monoliths
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Apply unify CLIMB_UP patch and verify
+        run: python tools/apply_unify_climb_up_patch.py --verify
+
+      - name: Commit and push patched files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add examples/fullmap_motion.py
+          if ! git diff --cached --quiet; then
+            git commit -m "feat(motion): route CLIMB_UP to unified jump-grab logic"
+            git push origin refactor/split-monoliths
+          else
+            echo "No changes to commit."
+          fi
