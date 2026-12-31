@@ -75,7 +75,9 @@ TAKEOFF_FAR = 35           # 起跳门控：距 raw foothold 边缘内侧远端
 SAFE_MARGIN = 10           # 下跳重叠区两端安全边距
 MOVE_SPEED_PX_S = 125.0    # 标准移速，用于 A* 启发归一化
 # ---- 梯绳绑定容差（文档 04 §4.3）----
-LADDER_BOTTOM_DY = 35      # 底端与平台表面高差必须落在 [-35, +35]
+LADDER_BOTTOM_DY_MIN = -5  # 底端允许高于平台表面最多 5px（超过 5px 视为悬空，改走 JUMP_GRAB）
+LADDER_BOTTOM_DY_MAX = 35  # 底端允许低于/插入平台表面最多 35px
+LADDER_BOTTOM_DY = 35      # 兼容保留：旧对称常量别名
 LADDER_TOP_DY_MIN = -20    # 顶端与平台表面高差下限（允许高出平台 20px）
 LADDER_TOP_DY_MAX = 40     # 顶端与平台表面高差上限（允许低于平台 40px）
 # ---- 跳跃运动学（文档 04 §4.2）----
@@ -1315,7 +1317,7 @@ class PlatformGraphBuilder:
                 sy = nd.surface_y_at(x)
                 d_bot = bot - sy
                 d_top = top - sy
-                if abs(d_bot) <= LADDER_BOTTOM_DY:
+                if LADDER_BOTTOM_DY_MIN <= d_bot <= LADDER_BOTTOM_DY_MAX:
                     if best_bot_dy is None or abs(d_bot) < best_bot_dy:
                         best_bot_dy = abs(d_bot)
                         node.bottom_platform_id = nd.id
@@ -2049,7 +2051,8 @@ def _file_signature(path):
 # 5（2026-12-20）：合并节点 y 取 raw_lines 竖直中点；104030001 两条连续斜坡合并
 # 6（2026-12-30）：实机耗时秒数标定边权 + sakaliliqu/map 双格式(foothold/ladderRope/portal/life.mobs/forbidFallDown) + 位置感知 Dijkstra
 # 7（2026-12-30）：Boss mobTime 中位数截断 + 严格字符串布尔解析(_as_bool) + 9位/5位 map_id 缓存一致性修复
-TOPOLOGY_RULES_VERSION = 7
+# 8（2026-12-31）：梯绳底端绑定改非对称阈值 [-5, +35]，悬空超过 5px 不再直连 CLIMB_UP，改由 JUMP_GRAB 建边
+TOPOLOGY_RULES_VERSION = 8
 
 
 def topology_source_signature(map_path, calibration_path=None, wz_signature=None,
