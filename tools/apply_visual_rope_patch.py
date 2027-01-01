@@ -184,14 +184,16 @@ FSM_PATCHES = [
     (
         "fsm_looks_on_rope_visual",
         '''        obs = self.observation or {}
-        pos = obs.get("snapped_pos") or obs.get("world_pos")''',
+        pos = obs.get("snapped_pos") or obs.get("world_pos")
+        if not pos or len(pos) < 2:''',
         '''        obs = self.observation or {}
         _vis = obs.get("visual_on_rope")
         if _vis is False:
             return False
         if _vis is True:
             return True
-        pos = obs.get("snapped_pos") or obs.get("world_pos")''',
+        pos = obs.get("snapped_pos") or obs.get("world_pos")
+        if not pos or len(pos) < 2:''',
     ),
 ]
 
