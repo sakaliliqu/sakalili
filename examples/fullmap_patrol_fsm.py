@@ -437,6 +437,11 @@ class PlatformPatrolFSM:
         口径用 ROPE_SNAP_X_TOL 兜底，snapped_pos / world_pos 任一命中即算在绳上。
         """
         obs = self.observation or {}
+        _vis = obs.get("visual_on_rope")
+        if _vis is False:
+            return False
+        if _vis is True:
+            return True
         pos = obs.get("snapped_pos") or obs.get("world_pos")
         if not pos or len(pos) < 2:
             return False

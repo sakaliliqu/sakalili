@@ -2016,12 +2016,51 @@ def _fullmap_selected_blacklist(mm):
     return pids, lids
 
 
-def _fullmap_on_rope_now(state, mm) -> bool:
-    """2026-12-21：当前是否挂在绳上（宿主 locator.on_rope 或 FSM 宽松判定任一成立）。
+def _fullmap_visual_on_rope(state, mm, *, max_age_s: float = 0.35,
+                            rope_x_tol: float = 48.0):
+    """视觉优先爬绳判定（基于 realme_facing_model）：
 
-    用户口径：在绳子上不需要攻击——要么爬到上面、要么「方向键+跳」脱困，
-    交给 FSM 的绳上分流（_plan：方向+跳 → _rope_climb_out 爬顶）处理。
+    - 新鲜（<=max_age_s）且为 left/right → 明确不在绳上（False），消除绳口假挂绳；
+    - 新鲜且为 middle → 结合宽松绳轴几何（±rope_x_tol）确认在绳上（True），防平地误判；
+    - 过期或缺失（漏检/遮挡）→ 返回 None，由调用方退回小地图几何兜底。
     """
+    if not isinstance(state, dict):
+        return None
+    facing = state.get("realme_facing_model")
+    ts = state.get("realme_facing_model_at")
+    if not facing or ts is None:
+        return None
+    try:
+        age = time.monotonic() - float(ts)
+    except (TypeError, ValueError):
+        return None
+    if age > float(max_age_s):
+        return None
+    f = str(facing).strip().lower()
+    if f in ("left", "right"):
+        return False
+    if f != "middle":
+        return None
+    loc = getattr(mm, "locator", None) or {}
+    if loc.get("on_rope"):
+        return True
+    wp = loc.get("world_pos") or loc.get("snapped_pos")
+    fsm = state.get("fullmap_fsm")
+    ladders = getattr(getattr(fsm, "graph", None), "ladders", None) if fsm is not None else None
+    if wp and len(wp) >= 1 and ladders:
+        try:
+            wx = float(wp[0])
+            return any(abs(wx - float(ld.x)) <= float(rope_x_tol) for ld in ladders)
+        except (TypeError, ValueError, AttributeError):
+            return True
+    return True
+
+
+def _fullmap_on_rope_now(state, mm) -> bool:
+    """当前是否挂在绳上：视觉优先（realme_facing_model），漏检时退回几何兜底。"""
+    _vis = _fullmap_visual_on_rope(state, mm)
+    if _vis is not None:
+        return bool(_vis)
     try:
         loc = getattr(mm, "locator", None) or {}
         if loc.get("on_rope"):
@@ -2102,8 +2141,20 @@ def _fullmap_get_motion(mm, state=None):
 
         def _is_climbing():
             snap = _minimap_snapshot()
+            _st = getattr(_FULLMAP_MOTION, "_host_state", None)
+            if _st is not None:
+                _vis = _fullmap_visual_on_rope(_st, snap)
+                if _vis is not None:
+                    return bool(_vis)
             ls = getattr(snap, "locator", None) or {}
             return bool(ls.get("on_rope"))
+
+        def _visual_climbing():
+            snap = _minimap_snapshot()
+            _st = getattr(_FULLMAP_MOTION, "_host_state", None)
+            if _st is None:
+                return None
+            return _fullmap_visual_on_rope(_st, snap)
 
         def _platform_id():
             snap = _minimap_snapshot()
@@ -2244,6 +2295,10 @@ def _fullmap_get_motion(mm, state=None):
             get_fine_x=_fine_x, get_fine_vx=_fine_vx,
             get_world_scale=_fine_scale, walk_sampler=_walk_sample)
     if state is not None:
+        _FULLMAP_MOTION._host_state = state
+        if getattr(_FULLMAP_MOTION, "get_visual_climbing", None) is None:
+            _FULLMAP_MOTION.get_visual_climbing = (
+                lambda: _fullmap_visual_on_rope(state, _minimap_snapshot()))
         # 跳抓/跳参专项测试期间禁用「攻击优先中断」，否则走位/跳抓会被主视口怪打断。
         _jump_only = (bool(CONFIG.get("fullmap_jump_test", False))
                       or bool(CONFIG.get("fullmap_jump_param_test", False)))
@@ -2646,7 +2701,8 @@ def _fullmap_autopilot_step(state, mm, now):
         "snapped_pos": loc.get("snapped_pos"),
         "filt_x": loc.get("filt_x"),
         "vx": loc.get("vx"),
-        "on_rope": bool(loc.get("on_rope")),
+        "on_rope": _fullmap_on_rope_now(state, mm),
+        "visual_on_rope": _fullmap_visual_on_rope(state, mm),
         "map_id": mid,
     }
     try:

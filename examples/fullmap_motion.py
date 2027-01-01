@@ -262,6 +262,7 @@ class MotionController:
         self._clock = clock
         self._cancel_event = threading.Event()
         self.get_is_climbing = get_is_climbing
+        self.get_visual_climbing: Optional[Callable[[], Optional[bool]]] = None
         self.humanize_hold = humanize_hold
         self.get_platform_id = get_platform_id
         # 宿主 locator 的 snapped_pos（平台面 y−45）：29a 用来判「黄点是否真贴在被归属台上」
@@ -1740,6 +1741,7 @@ class MotionController:
         lock_since = None
         lock_y = None
         lock_xmin = lock_xmax = None
+        vis_mid_hits = 0
         ref_y = (float(reference[1])
                  if (reference is not None and len(reference) >= 2) else None)
         land_last_y = None
@@ -1763,6 +1765,19 @@ class MotionController:
                 # raw x 波动 ≤12px」门槛：横飞擦窗 674→690→693（波动 19）会打断重计，
                 # 29c 假阳性不复发（离线模拟：40001 假阳性 NO、真吸附 0.54s ✓、40002 真吸附 0.85s ✓）。
                 x = float(pos[0])
+                # 视觉快速吸附通道：连续 2 次轮询确认 realme=middle 且在宽松绳轴内，直接确认吸附
+                if self.get_visual_climbing is not None:
+                    try:
+                        _vc = self.get_visual_climbing()
+                    except Exception:
+                        _vc = None
+                    if _vc is True and abs(x - ladder_x) <= ROPE_ATTACH_X_TOL + 24.0:
+                        vis_mid_hits += 1
+                        if vis_mid_hits >= 2:
+                            self._mark_evidence("rope_seen")
+                            return True
+                    else:
+                        vis_mid_hits = 0
                 if abs(x - ladder_x) <= ROPE_ATTACH_X_TOL + 12.0:
                     y = float(pos[1])
                     if lock_since is None:
