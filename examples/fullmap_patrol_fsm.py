@@ -1250,7 +1250,7 @@ class PlatformPatrolFSM:
             return
         # 2026-12-17 #37：动作已见落点（landing_seen）但 pid 归属仍停在源台（归属刷新
         # 滞后，P15→P13 实测 pid=15/13）→ 延窗等归属刷新，别立刻判失败触发安全位拉回。
-        if (evidence.get("landing_seen")
+        if ((evidence.get("landing_seen") or evidence.get("rope_seen"))
                 and self.current_pid is not None
                 and int(self.current_pid) == int(edge.from_id)
                 and elapsed < self.verify_window + VERIFY_LANDING_EXTEND_S):
