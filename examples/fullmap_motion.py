@@ -2182,7 +2182,8 @@ class MotionController:
                 t = self.grab_time_for(d_cmd)
         return tx, t
 
-    def jump_grab(self, edge, from_bounds=None, to_bounds=None) -> bool:
+    def jump_grab(self, edge, from_bounds=None, to_bounds=None,
+                  from_y: Optional[float] = None) -> bool:
         """方案-1：分段加速反解 t* + 空中闭环按 Up，并以 is_climbing 确认。"""
         if edge.trigger_x is None:
             return False
@@ -2201,17 +2202,24 @@ class MotionController:
             _cur = (_fx, _cur[1] if _cur is not None else 0.0)
         if _cur is not None:
             _y0 = getattr(edge, "takeoff_y", None)
+            if _y0 is None and from_y is not None:
+                try:
+                    _y0 = float(from_y)
+                except (TypeError, ValueError):
+                    _y0 = None
             if _y0 is None and from_bounds is not None:
                 try:
                     _y0 = float(from_bounds[3])
                 except (TypeError, ValueError, IndexError):
                     _y0 = None
+            _rb = self._rope_bounds(edge)
+            _ry_top = _rb[0] if _rb is not None else getattr(edge, "rope_y_top", None)
+            _ry_bot = _rb[1] if _rb is not None else getattr(edge, "rope_y_bot", None)
             _sol = None
             if _y0 is not None:
                 _sol = self._solve_takeoff_live(
                     _cur[0], _y0, rope_x,
-                    getattr(edge, "rope_y_top", None),
-                    getattr(edge, "rope_y_bot", None),
+                    _ry_top, _ry_bot,
                     bounds=from_bounds)
             if _sol is not None:
                 tx, _grab_t = _sol
@@ -2219,11 +2227,11 @@ class MotionController:
                          "t*=%.3fs）"
                          % (tx, float(_cur[0]), rope_x, _grab_t))
             elif (_y0 is not None
-                  and getattr(edge, "rope_y_top", None) is not None
-                  and getattr(edge, "rope_y_bot", None) is not None
+                  and _ry_top is not None
+                  and _ry_bot is not None
                   and abs(float(_cur[0]) - rope_x) < JUMP_GRAB_DX_PREF_MIN + 1.0
                   and _y0 - (JUMP_VY0 * JUMP_VY0) / (2.0 * JUMP_G)
-                  <= float(edge.rope_y_bot) + ROPE_Y_TOL):
+                  <= float(_ry_bot) + ROPE_Y_TOL):
                 # A（贴绳原地跳）：不走位，直接在当前站位「朝绳方向 + 上 + 跳」
                 # 一起按；起跳距离 = 触发时的实际距离（0~40px），不再被拉到绳轴。
                 self.log("· [跳抓] 距绳 %.0fpx 过近（抛物线窗 <%.0fpx），"
@@ -2236,7 +2244,9 @@ class MotionController:
         if tx is None:
             tx = getattr(edge, "takeoff_x", None)
         if tx is None:
-            return False
+            self.log("· [跳抓] 无有效抛物线起跳点，退回绳下原地抓（限 2 跳）")
+            return self.static_rope_grab(edge, from_bounds, to_bounds,
+                                         walk_to_rope=True, max_jumps=2)
         self._last_takeoff_x = tx
         direction = KEY_RIGHT if rope_x >= tx else KEY_LEFT
         grab_t = _grab_t if _grab_t is not None else abs(rope_x - tx) / JUMP_VX
@@ -2642,20 +2652,12 @@ class MotionController:
             return self.walk_off_drop(
                 KEY_LEFT if act == "WALK_LEFT_DROP" else KEY_RIGHT,
                 edge.trigger_x, edge.landing_x, edge.target_y)
-        if act == "CLIMB_UP":
-            if edge.trigger_x is None:
-                return False
-            rope_x = float(edge.trigger_x)
-            if from_bounds and not (float(from_bounds[0]) <= rope_x <= float(from_bounds[1])):
-                return self.jump_grab(edge, from_bounds, to_bounds)
-            return self.static_rope_grab(edge, from_bounds, to_bounds,
-                                         walk_to_rope=True)
+        if act in ("CLIMB_UP", "JUMP_GRAB"):
+            return self.jump_grab(edge, from_bounds, to_bounds, from_y=from_y)
         if act == "CLIMB_DOWN":
             return self.climb_ladder(edge.trigger_x, up=False,
                                      bounds=from_bounds,
                                      target_bounds=to_bounds)
-        if act == "JUMP_GRAB":
-            return self.jump_grab(edge, from_bounds, to_bounds)
         if act in ("JUMP_ROPE_LEFT", "JUMP_ROPE_RIGHT"):
             return self.rope_side_jump(edge, from_bounds, to_bounds)
         if act == "PORTAL":
