@@ -32,6 +32,7 @@ KEY_JUMP = "alt"
 
 WALK_TOL = 18            # 走位到位容差（px）
 WALK_TIMEOUT = 3.5       # 走位超时（s）
+WALK_STUCK_JUMP_S = 1.3  # P0-3：主动按方向键推墙/台阶棱时提前触发首次跳跃脱困（s）
 WALK_SPEED_EST = 120.0   # 走位速度估计（px/s），超时按距离自适应用
 WALK_POS_LOST_STOP_S = 0.4  # 走位中位置读数连续丢失超过该时长：立即松键退出（不盲按方向键）
 EDGE_BLOCK_S = 25.0      # A3：同边连续失败≥2次后短拉黑 25s，引导 Dijkstra 自动换路
@@ -909,12 +910,16 @@ class MotionController:
                 self._key_down(want, react=(want != _duty_last_dir))
                 _duty_last_dir = None
                 press_dir = want
-            # 05 §6.1：X/Y 位移跨度均小于 12px，持续 3.5s 才判位移停滞。
+            # P0-3：主动按住方向键推墙/台阶棱时，1.3s 位移 <12px 即先触发首次跳跃脱困；
+            # 脱困后仍无位移则 1.5s 复判失败，避免白白顶墙 3.5s。
+            _stuck_thr = (WALK_STUCK_JUMP_S
+                          if (not escaped and press_dir is not None)
+                          else (1.5 if escaped else 3.5))
             if still_origin is None:
                 still_origin = (x, pos[1], self._clock())
             elif abs(x - still_origin[0]) >= 12.0 or abs(pos[1] - still_origin[1]) >= 12.0:
                 still_origin = (x, pos[1], self._clock())
-            elif self._clock() - still_origin[2] >= 3.5:
+            elif self._clock() - still_origin[2] >= _stuck_thr:
                 # 卡死脱困：站在垂直侧墙 / 台阶棱上时方向键推不动，只有跳跃能
                 # 脱离（实测 40000 P15 右端 x≈399 的竖直 foothold 会把角色顶住，
                 # 左右都走不动）。先保持方向短跳一次并延长窗口，仍无进展才失败，
@@ -1735,6 +1740,10 @@ class MotionController:
         lock_since = None
         lock_y = None
         lock_xmin = lock_xmax = None
+        ref_y = (float(reference[1])
+                 if (reference is not None and len(reference) >= 2) else None)
+        land_last_y = None
+        land_still_since = None
         while self._clock() - t0 < timeout_sec:
             if self._cancel_requested:
                 return False
@@ -1775,6 +1784,24 @@ class MotionController:
                     lock_since = None
                     lock_y = None
                     lock_xmin = lock_xmax = None
+                # P0-1：起跳 ≥0.35s 后若未进入锁绳且 Y 已回落到起跳基准附近并停稳 0.10s，
+                # 说明本次已落地未吸附，提前退出避免按住 Up 干等超时。
+                if up and lock_since is None and ref_y is not None and (now - t0) >= 0.35:
+                    _cur_y = float(pos[1])
+                    if _cur_y >= ref_y - 12.0:
+                        if land_last_y is None or abs(_cur_y - land_last_y) >= 2.0:
+                            land_last_y = _cur_y
+                            land_still_since = now
+                        elif now - land_still_since >= 0.10:
+                            self.log("· [抓绳] 落地提前退出：t=%.2fs x=%.1f y=%.1f"
+                                     % (now - t0, x, _cur_y))
+                            return False
+                    else:
+                        land_last_y = None
+                        land_still_since = None
+                else:
+                    land_last_y = None
+                    land_still_since = None
             # #14：去掉每 0.12s 定时重发 key_down(up) 的 8Hz 节拍——Up 一直按住即可；
             # 只保留一次补发（串口单帧丢键兜底：实测 40000 P17→P11 曾连续未抓中）。
             if up and not repress_done and self._clock() - t0 >= 0.25:
@@ -1920,7 +1947,8 @@ class MotionController:
         return True
 
     def static_rope_grab(self, edge, from_bounds=None, to_bounds=None,
-                         walk_to_rope: bool = True) -> bool:
+                         walk_to_rope: bool = True,
+                         max_jumps: int = 3) -> bool:
         """绳下原地跳抓；walk_to_rope=False（A 贴绳原地跳）不走向绳轴，直接当前站位起跳。"""
         rope_x = float(edge.trigger_x)
         if from_bounds and not from_bounds[0] <= rope_x <= from_bounds[1]:
@@ -1972,7 +2000,7 @@ class MotionController:
                 if use_dir is not None:
                     self.driver.key_up(use_dir)
                 reference = self._pos()
-                if not self._wait_rope_attach(rope_x, reference, timeout_sec=1.6):
+                if not self._wait_rope_attach(rope_x, reference, timeout_sec=1.05):
                     return False
                 return self._finish_attached_rope(to_bounds)
             finally:
@@ -1992,7 +2020,8 @@ class MotionController:
         # 不再受 >3px 限制，依次向首选方向 (+Δ) 与反方向 (-Δ) 扫绳重抓。
         # 注意第 2 跳沿 first_dir 推进了 +Δ，若第 3 跳直接起跳仅推 -Δ 会退回原位 x0；
         # 因此第 3 跳起跳前先在地面沿 second_dir 轻移 ~55ms 抵消第 2 跳偏移，再起跳覆盖 x0 - Δ。
-        if dir_key is None:
+        max_jumps = max(1, int(max_jumps))
+        if dir_key is None and max_jumps >= 2:
             self._wait_rope_fall_landing(timeout_sec=0.45)
             cur_after = _best_x(self._pos())
             first_dir = (KEY_RIGHT if (cur_after is not None and rope_x >= cur_after)
@@ -2002,16 +2031,17 @@ class MotionController:
                 return True
             if self._cancel_requested or self.last_walk_priority_interrupted:
                 return False
-            self._wait_rope_fall_landing(timeout_sec=0.45)
-            try:
-                self.driver.swap_direction(second_dir)
-                self._sleep_hold(0.055)
-            finally:
-                self.driver.key_up(second_dir)
-            if self._cancel_requested or self.last_walk_priority_interrupted:
-                return False
-            if _do_grab_jump(second_dir):
-                return True
+            if max_jumps >= 3:
+                self._wait_rope_fall_landing(timeout_sec=0.45)
+                try:
+                    self.driver.swap_direction(second_dir)
+                    self._sleep_hold(0.055)
+                finally:
+                    self.driver.key_up(second_dir)
+                if self._cancel_requested or self.last_walk_priority_interrupted:
+                    return False
+                if _do_grab_jump(second_dir):
+                    return True
         if not self._cancel_requested and not self.last_walk_priority_interrupted:
             _cx_fail = _best_x(self._pos())
             self.log("⚠️ [跳抓失败] P%s->P%s 当前x=%s 绳x=%.0f 差=%s（已尝试垂直+左右扫绳）" % (
@@ -2328,8 +2358,13 @@ class MotionController:
         # #14：固定 0.20s 改轮询落地（位置稳定 ≥0.10s 才继续），避免还在空中就发下一跳连蹦
         self._wait_rope_fall_landing(timeout_sec=0.6)
         if self.run_jump_grab_fallback_enabled:
-            self.log("· [跳抓] 未抓中，落地后尝试绳下原地抓（单次兜底）")
-            return self.static_rope_grab(edge, from_bounds, to_bounds)
+            _land_pos = self._pos()
+            if _land_pos is not None and abs(float(_land_pos[0]) - rope_x) > 120.0:
+                self.log("· [跳抓] 落地后距绳轴过远（%.0fpx > 120px），跳过原地抓兜底"
+                         % abs(float(_land_pos[0]) - rope_x))
+                return False
+            self.log("· [跳抓] 未抓中，落地后尝试绳下原地抓（限 2 跳兜底）")
+            return self.static_rope_grab(edge, from_bounds, to_bounds, max_jumps=2)
         return False
 
     def rope_side_jump(self, edge, from_bounds=None, to_bounds=None) -> bool:
