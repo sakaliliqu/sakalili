@@ -34,6 +34,8 @@ def fit_click_region_in(bounds: tuple[int, int, int, int], x: int, y: int,
     左上角的局部坐标（客户区局部坐标）。
     """
     bx, by, bw, bh = (int(v) for v in bounds)
+    bw = max(1, bw)
+    bh = max(1, bh)
     w0, h0 = max(1, int(size[0])), max(1, int(size[1]))
     w, h = max(1, min(w0, bw)), max(1, min(h0, bh))
     left = min(max(int(x), bx), bx + bw - w)
@@ -55,7 +57,7 @@ def fit_click_region(x: int, y: int, size: tuple[int, int] = REGION_CLICK_SIZE,
     vx, vy, vw, vh = virtual_screen_rect()
     mx, my, mw, mh = monitor_rect_at(x, y)
     x0, y0 = max(mx, vx), max(my, vy)
-    x1, y1 = min(mx + mw, vx + vw), min(my + mh, vy + vh)
+    x1, y1 = max(x0 + 1, min(mx + mw, vx + vw)), max(y0 + 1, min(my + mh, vy + vh))
     w = max(1, min(w0, x1 - x0))
     h = max(1, min(h0, y1 - y0))
     left = min(max(int(x), x0), x1 - w)
@@ -118,9 +120,9 @@ class RegionSelector(QDialog):
         if self._start_phys is None or self._start_local is None or self._cur_local is None:
             return None
         x1, y1 = self._start_phys
-        x2, y2 = self._clamp_screen(*cursor_pos())
-        left, right = sorted((x1, x2))
-        top, bottom = sorted((y1, y2))
+        x2, y2 = cursor_pos()
+        left, right = sorted((int(x1), int(x2)))
+        top, bottom = sorted((int(y1), int(y2)))
         vx, vy, vw, vh = virtual_screen_rect()
         left = max(left, vx)
         top = max(top, vy)
@@ -237,8 +239,11 @@ class RegionSelector(QDialog):
         painter.fillRect(full, QColor(8, 12, 20, 140))
 
         if self._dragging():
-            sel = self._drag_local_rect()
             phys = self._drag_phys_rect()
+            if self._bounds is not None and phys is not None:
+                sel = self._phys_to_local((phys.x(), phys.y(), phys.width(), phys.height()))
+            else:
+                sel = self._drag_local_rect()
             if sel is not None and sel.width() > 1 and sel.height() > 1:
                 label = f"{phys.width()} × {phys.height()}" if phys else ""
                 self._draw_box(painter, sel, label, dashed=False)
@@ -301,12 +306,15 @@ def select_region(parent: QWidget | None = None,
     相对 bounds 左上角的局部坐标；bounds=None 时是原来的全屏框选。
     """
     dlg = RegionSelector(parent, bounds=bounds)
-    # 让遮罩真正拿到焦点，Esc 才能生效
-    dlg.setWindowState(Qt.WindowActive)
-    dlg.show()
-    dlg.raise_()
-    dlg.activateWindow()
-    dlg.setFocus()
-    if dlg.exec() == QDialog.Accepted:
-        return dlg.region_phys
-    return None
+    try:
+        # 让遮罩真正拿到焦点，Esc 才能生效
+        dlg.setWindowState(Qt.WindowActive)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        dlg.setFocus()
+        if dlg.exec() == QDialog.Accepted:
+            return dlg.region_phys
+        return None
+    finally:
+        dlg.deleteLater()

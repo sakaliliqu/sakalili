@@ -101,15 +101,22 @@ def _out(text: str) -> None:
         pass
 
 
-def _watch_parent(parent_pid: int, core: InputCore, monitor) -> None:
+def _watch_parent(parent_pid: int, core: InputCore, monitor,
+                  screen_api=None) -> None:
     """父进程一消失就自我清理并退出，避免脚本变成孤儿继续操作键鼠。"""
+    ctypes.set_last_error(0)
     handle = _kernel32.OpenProcess(SYNCHRONIZE, False, parent_pid)
     if not handle:
-        return
-    try:
-        _kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)
-    finally:
-        _kernel32.CloseHandle(handle)
+        err = ctypes.get_last_error()
+        # ERROR_INVALID_PARAMETER (87) 表示父 PID 已不存在，不能静默放弃看门狗，
+        # 必须立刻走自我清理并退出；其余权限错误才保守返回。
+        if err != 87:
+            return
+    else:
+        try:
+            _kernel32.WaitForSingleObject(handle, 0xFFFFFFFF)
+        finally:
+            _kernel32.CloseHandle(handle)
     try:
         core.release_all()
     except (Exception, PhysicalOutputLost):
@@ -118,6 +125,11 @@ def _watch_parent(parent_pid: int, core: InputCore, monitor) -> None:
         try:
             core.mouse_up(button)
         except (Exception, PhysicalOutputLost):
+            pass
+    if screen_api is not None:
+        try:
+            screen_api.close()
+        except Exception:
             pass
     try:
         core.close()
@@ -161,6 +173,22 @@ class _ScreenAPI:
         self._lkvm_cache_key = None
         self._lkvm_cache = None
         self._cam = None
+        self._cam_index: int | None = None
+
+    def close(self) -> None:
+        with self._lock:
+            cap, self._cap, self._cap_key = self._cap, None, None
+            lkvm, self._lkvm, self._lkvm_name = self._lkvm, None, ""
+            self._lkvm_seq = 0
+            self._lkvm_cache_key = None
+            self._lkvm_cache = None
+            cam, self._cam, self._cam_index = self._cam, None, None
+        for obj in (cap, lkvm, cam):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
 
     def config(self) -> dict:
         with self._lock:
@@ -173,11 +201,19 @@ class _ScreenAPI:
     def _window(self) -> WindowCapturer:
         cfg = self.config()
         key = (int(cfg.get("hwnd") or 0), str(cfg.get("title") or ""))
+        old_cap = None
         with self._lock:
             if self._cap is None or key != self._cap_key:
+                old_cap = self._cap
                 self._cap = WindowCapturer(hwnd=key[0], title=key[1] or None)
                 self._cap_key = key
-            return self._cap
+            cap = self._cap
+        if old_cap is not None:
+            try:
+                old_cap.close()
+            except Exception:
+                pass
+        return cap
 
     def info(self) -> dict:
         cfg = self.config()
@@ -282,12 +318,20 @@ class _ScreenAPI:
 
     def _camera_frame(self, cfg: dict):
         import numpy as np
+        index = int(cfg.get("camera_index", 0) or 0)
+        old_cam = None
         with self._lock:
-            if self._cam is None:
+            if self._cam is None or self._cam_index != index:
                 from .camera_capture import CameraCapturer
-                index = int(cfg.get("camera_index", 0) or 0)
+                old_cam = self._cam
                 self._cam = CameraCapturer(index=index)
+                self._cam_index = index
             cam = self._cam
+        if old_cam is not None:
+            try:
+                old_cam.close()
+            except Exception:
+                pass
         rgb = cam.grab()
         return np.ascontiguousarray(rgb[:, :, ::-1])
 
@@ -315,7 +359,7 @@ class _ScreenAPI:
             with self._lock:
                 if (self._lkvm_cache_key == cache_key
                         and self._lkvm_cache is not None):
-                    return self._lkvm_cache
+                    return self._lkvm_cache.copy()
         fh, fw = frame.shape[:2]
         if x < 0 or y < 0 or x + w > fw or y + h > fh:
             raise RuntimeError(
@@ -336,7 +380,7 @@ class _ScreenAPI:
         if cache_key is not None:
             with self._lock:
                 self._lkvm_cache_key = cache_key
-                self._lkvm_cache = crop
+                self._lkvm_cache = crop.copy()
         return crop
 
 
@@ -388,7 +432,7 @@ def build_namespace(api: ScriptInputAPI, path: str) -> dict:
 
 
 def _watch_stdin_commands(on_stop, on_pause_toggle, on_set_pause,
-                          stream=None) -> None:
+                          stream=None, stop_on_eof: bool = False) -> None:
     """H1/H7: 监听父进程通过 stdin 管道发来的控制指令（STOP / PAUSE / RESUME / TOGGLE_PAUSE）。"""
     src = sys.stdin if stream is None else stream
     if src is None:
@@ -407,6 +451,8 @@ def _watch_stdin_commands(on_stop, on_pause_toggle, on_set_pause,
                 on_set_pause(True)
             elif cmd == "RESUME":
                 on_set_pause(False)
+        if stop_on_eof:
+            on_stop()
     except Exception:
         pass
 
@@ -510,9 +556,10 @@ def main(argv: list[str]) -> int:
                 except Exception:
                     pass
 
-    threading.Thread(
+    async_release_thread = threading.Thread(
         target=_async_release_worker, daemon=True, name="host-async-release",
-    ).start()
+    )
+    async_release_thread.start()
 
     def _on_panic_stop() -> None:
         if stop_event.is_set():
@@ -563,8 +610,10 @@ def main(argv: list[str]) -> int:
         import signal as _sig
 
         def _on_term_signal(_signum, _frame):
+            if _in_finally[0]:
+                return
             _on_panic_stop()
-            if not _in_finally[0] and not _term_raised[0]:
+            if not _term_raised[0]:
                 _term_raised[0] = True
                 raise SystemExit(0)
 
@@ -578,26 +627,29 @@ def main(argv: list[str]) -> int:
     except Exception:
         pass
 
+    api = ScriptInputAPI(core, monitor, _out,
+                         stop_event=stop_event, pause_event=pause_event)
+
     # H1/H7: 监听父进程 stdin 控制管道（点 GUI「停止」按钮时立即生效，不依赖 pynput）
     threading.Thread(
         target=_watch_stdin_commands,
         args=(_on_panic_stop, _on_pause_toggle, _set_pause),
+        kwargs={"stop_on_eof": bool(parent_pid)},
         daemon=True, name="stdin-control",
     ).start()
 
     if parent_pid:
         threading.Thread(
-            target=_watch_parent, args=(parent_pid, core, monitor),
+            target=_watch_parent, args=(parent_pid, core, monitor, api.screen),
             daemon=True, name="parent-watchdog",
         ).start()
 
-    api = ScriptInputAPI(core, monitor, _out,
-                         stop_event=stop_event, pause_event=pause_event)
     namespace = build_namespace(api, path)
 
     code = 0
     try:
-        source = open(path, "r", encoding="utf-8", errors="replace").read()
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            source = fh.read()
         exec(compile(source, path, "exec"), namespace)
     except SystemExit as exc:
         code = int(exc.code or 0) if isinstance(exc.code, int) else 1
@@ -615,11 +667,19 @@ def main(argv: list[str]) -> int:
         _in_finally[0] = True
         release_stop.set()
         release_wake.set()
+        try:
+            async_release_thread.join(timeout=1.0)
+        except Exception:
+            pass
         while async_logs:
             try:
                 _out(async_logs.popleft())
             except Exception:
                 break
+        try:
+            api.screen.close()
+        except Exception:
+            pass
         try:
             core.release_all()
         except (Exception, PhysicalOutputLost):

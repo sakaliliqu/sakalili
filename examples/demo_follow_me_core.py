@@ -833,7 +833,7 @@ CONFIG = {
     # 平台挂机/平台巡逻：黄菱形离开平台中心容错圈；双层挂机：黄菱形 X 离开安全区。
     # 连续离开超过 away_alert_after_s 秒 → 企业微信提醒一次；回到区域内自动重新计时。
     "away_alert_enabled": True,
-    "away_alert_after_s": 30.0,                # 连续离开多久触发（秒，默认 1 分钟）
+    "away_alert_after_s": 300.0,               # 连续离开多久触发（秒，默认 5 分钟，与 key_config 对齐）
     "away_alert_reset_s": 3.0,                 # 连续回到区域内多久才清零计时（防边界抖动反复重置）
     "away_alert_text": "离开挂机区域很久了！",
 
@@ -1105,8 +1105,19 @@ _MM_SNAPSHOT_TTL_S = 0.025      # 同一控制循环内复用 25ms：走位 10ms
 # 爬绳/切层需要高帧率（跳跃滞空只有约 0.5s），走位/站桩可以降频省 CPU。
 # 宿主源码运行时 app_dir() = outputs/（与 minimap_state.json 同目录），
 # 脚本在 outputs/examples，所以需求文件写到上一级 outputs/。
-_MINIMAP_DEMAND_PATH = os.path.normpath(os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "runtime_demand.json"))
+def _resolve_runtime_dir() -> str:
+    um_p = globals().get("um_state_path")
+    if um_p:
+        try:
+            return os.path.dirname(os.path.abspath(str(um_p)))
+        except Exception:
+            pass
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+
+_MINIMAP_DEMAND_PATH = os.path.join(_resolve_runtime_dir(), "runtime_demand.json")
 
 
 _ATK_DIAG_INTERVAL_S = 2.0

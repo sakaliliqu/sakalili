@@ -3,6 +3,40 @@
 
 
 
+def _dl_clear_transient(state) -> None:
+    """回 IDLE / 中断时清理瞬态切层标记，防止跨轮残留。"""
+    for _k, _v in (
+        ("dl_climb_latched", False),
+        ("dl_on_rope", False),
+        ("dl_drop_no_rope", False),
+        ("dl_active_rope", None),
+        ("dl_tp_target", None),
+        ("dl_drop_target", None),
+        ("dl_drop_shift_until", None),
+        ("dl_drop_shift_dir", None),
+        ("dl_climb_saw_mid", False),
+        ("dl_align_mid_clear", 0),
+        ("dl_align_mid_seq", None),
+        ("dl_mid_off_since", None),
+        ("dl_top_reach_since", None),
+    ):
+        state[_k] = _v
+
+
+def _dl_prepare_rope_grab(state, rope_x, top_y, bot_y) -> None:
+    """同一根绳子保留失败退避计数；换了另一根绳子再清零。"""
+    rkey = (
+        (round(float(rope_x), 1), round(float(top_y), 1), round(float(bot_y), 1))
+        if (rope_x is not None and top_y is not None and bot_y is not None)
+        else None
+    )
+    if rkey is None or state.get("dl_grab_rope_key") != rkey:
+        state["dl_grab_rope_key"] = rkey
+        state["dl_grab_cycle"] = 0
+        state["dl_grab_backoff_count"] = 0
+        state["dl_grab_backoff_until"] = 0.0
+
+
 def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> None:
     """双层/多层挂机主循环。
 
@@ -26,6 +60,7 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
     if mm is None or mm.me is None:
         _dl_release_dirs(state)
         _release_inputs(state, "双层挂机：小地图丢失")
+        _dl_clear_transient(state)
         state["dl_phase"] = "IDLE"
         _sleep_cancellable(state, CONFIG["platform_missing_wait"])
         return
@@ -38,15 +73,25 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
     if not ropes and not tps and not drops:
         # 既没有绳子也没有瞬移点：没有任何换层手段，退回平台巡逻
         _dl_release_dirs(state)
+        _dl_clear_transient(state)
         state["dl_phase"] = "IDLE"
         _platform_patrol_tick(state, snap, mm, settings)
         return
 
     # 安全区检查已在主循环全局门控里做了，这里不需要重复
     me = mm.me
-    me_cx, me_cy = float(me["cx"]), float(me["cy"])
+    try:
+        me_cx, me_cy = float(me["cx"]), float(me["cy"])
+        me_h = float(me.get("h") or 6.0)
+    except (KeyError, TypeError, ValueError):
+        _dl_release_dirs(state)
+        _release_inputs(state, "双层挂机：小地图角色坐标无效")
+        return
+    if not (math.isfinite(me_cx) and math.isfinite(me_cy) and math.isfinite(me_h)):
+        _dl_release_dirs(state)
+        _release_inputs(state, "双层挂机：小地图角色坐标非有限值")
+        return
     now = time.monotonic()
-    me_h = float(me.get("h") or 6.0)
 
     # 每帧刷新 realme 先验锚点：爬绳/切层期间这条路径原本不调用先验，
     # 锚点会停留在最后一次攻击判定时的位置；爬完回到平台时锚点早已过时，
@@ -188,7 +233,12 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
 
     # IDLE 寻怪；切层阶段若攻击范围内出现新怪，会被 _dl_interrupt_for_fight 打断回 IDLE，
     # 避免“旁边刷怪了还在走向瞬移点/绳子”的机器人行为。
-    idle_wait_s = float(CONFIG.get("dual_layer_idle_wait_s", 5.0))
+    if mode == "multi_layer":
+        idle_wait_s = float(CONFIG.get(
+            "multi_layer_switch_wait_s",
+            CONFIG.get("dual_layer_idle_wait_s", 5.0)))
+    else:
+        idle_wait_s = float(CONFIG.get("dual_layer_idle_wait_s", 5.0))
     phase = state.get("dl_phase") or "IDLE"
     # 爬绳与到顶对齐期间，realme 可能因爬绳姿态持续低检出；未检出计时不能
     # 跨阶段累积，否则一回到 IDLE 就会立即触发强制换层、再次打断下绳。
@@ -196,6 +246,7 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
         state["dl_rm_missing_since"] = None
     patrol_delta, patrol_meta = None, {}
     rm_missing_switch = False
+    _phys_hanging = False
     if phase == "IDLE":
         patrol_delta, patrol_meta = _patrol_target(snap, state, mm, settings)
         # 寻怪矩形内没目标时，再看一眼同层更远的怪：有就继续追，
@@ -258,8 +309,8 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
         # 注意：无怪计时不能在这里无条件清零。改成“边框相交”后，寻怪矩形里
         # 总有怪（很多是够不着/在另一层/被边界挡住），每帧都清零会让 5 秒
         # 切层计时永远攒不满 → 不换层。现在只在“真的在打/真的能走过去”时清零。
-        # 如果角色在绳子上 → 有怪也先爬绳子
-        if _rope_region_now == "climbing":
+        # 如果角色真的挂在绳子上 → 有怪也先爬绳子（与 _phys_hanging 口径对齐，避免贴绳 4-6px 跳过平台战斗）
+        if _phys_hanging:
             pass  # 不 return，继续往下走绳子解析代码
         else:
             # 角色已在平台上：远则走过去，近则原地打
@@ -359,22 +410,27 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                 # 不能算“在追”，否则会一直清零无怪计时 → 原地冻结、永不换层。
                 _actable = (_dx_abs >= _enter_px or _probe_hit)
                 # 追击无进展：3s 内 me_cx 变化 <1px → 目标实际不可达
+                # 原地打怪（_probe_hit 或 z_held）时不推进追击卡住计时，避免站桩打怪被误拉黑
                 _chase_stall = False
                 if _actable:
-                    _last_cx = state.get("dl_chase_cx")
-                    if (_last_cx is None
-                            or abs(me_cx - float(_last_cx)) >= 1.0):
+                    if _probe_hit or state.get("z_held"):
                         state["dl_chase_cx"] = me_cx
                         state["dl_chase_at"] = now
-                    elif now - float(state.get("dl_chase_at") or now) >= 3.0:
-                        _chase_stall = True
-                        _skip_box = (patrol_meta.get("box")
-                                     or (state.get("patrol_lock") or {}).get("box"))
-                        if _skip_box is not None:
-                            _patrol_skip_add(state, _skip_box, 3.0)
-                        _patrol_clear_lock(state, "双层挂机：追击 3s 无位移")
-                        log("[双层挂机] 追击 3s 角色没有移动（dx≈0 或受阻），"
-                            "拉黑该目标 3s，准备换层")
+                    else:
+                        _last_cx = state.get("dl_chase_cx")
+                        if (_last_cx is None
+                                or abs(me_cx - float(_last_cx)) >= 1.0):
+                            state["dl_chase_cx"] = me_cx
+                            state["dl_chase_at"] = now
+                        elif now - float(state.get("dl_chase_at") or now) >= 3.0:
+                            _chase_stall = True
+                            _skip_box = (patrol_meta.get("box")
+                                         or (state.get("patrol_lock") or {}).get("box"))
+                            if _skip_box is not None:
+                                _patrol_skip_add(state, _skip_box, 3.0)
+                            _patrol_clear_lock(state, "双层挂机：追击 3s 无位移")
+                            log("[双层挂机] 追击 3s 角色没有移动（dx≈0 或受阻），"
+                                "拉黑该目标 3s，准备换层")
                 if _chase_stall or not _actable:
                     # 目标不可行动：不清零无怪计时、也不 return，
                     # 交给后面的“无怪计时 → 切层”逻辑，避免原地冻结。
@@ -411,7 +467,8 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
 
     # === 无怪：进入双层挂机状态机 ===
     _release_dir(state, "双层挂机接管方向键")
-    _z_release(state, "双层挂机：无怪")
+    if phase != "ALIGN":
+        _z_release(state, "双层挂机：无怪")
 
     # 当前绳子端点属性（切层阶段用；没有绳子时为 None）
     if _rope_info is not None:
@@ -567,9 +624,8 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
             state["dl_climb_last_seq"] = None
             state["dl_grab_rose_confirm"] = 0
             state["dl_grab_rose_last_seq"] = None
-            state["dl_grab_cycle"] = 0
-            state["dl_grab_backoff_count"] = 0
-            state["dl_grab_backoff_until"] = 0.0
+            _dl_prepare_rope_grab(state, rope_x, top_y, bot_y)
+            state["dl_top_reach_since"] = None
             state["dl_switch_from_y"] = me_cy
             state["dl_outside_sweet_since"] = None   # 甜点外计时：进入时还没走
             state["dl_sweet_zone"] = None            # 甜区滞回状态：进入时按实测误差重新归区
@@ -1013,8 +1069,7 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                            else "left")
                 return
             _dl_release_dirs(state)
-            state["dl_drop_shift_until"] = None
-            state["dl_drop_shift_dir"] = None
+            _dl_clear_transient(state)
             state["dl_prepare_down_at"] = None
             state["dl_prepare_jumps"] = 0
             state["dl_no_monster_since"] = None
@@ -1092,6 +1147,8 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
             state["dl_drop_nowhere_n"] = 0   # 本次下跳已成功，离绳重试计数归零
             state["dl_transition_dir"] = "down"   # 本次是上层→下层
             state.pop("dl_align_samples", None)    # 新一次切层，别复用上一轮稳定样本
+            state["dl_align_mid_clear"] = 0
+            state["dl_align_mid_seq"] = None
             state["dl_phase"] = "ALIGN"
             state["dl_phase_enter_at"] = now
         return
@@ -1162,11 +1219,12 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
         _tp_nudge_zone = float(CONFIG.get("dual_layer_tp_nudge_zone_px", 20.0))
         if abs(dx) <= _tp_nudge_zone:
             # 点按也可能被地形挡住：同样要接卡住检测，否则会一直循环到 25s 超时
-            if _dl_move_stuck(state, "MOVE_TO_TP", me_cx, now):
+            if _dl_move_stuck(state, "MOVE_TO_TP", me_cx, now,
+                              window_s=3.0, min_px=0.4):
                 key_tp = (round(tx, 1), round(ty, 1))
                 block_s = _rand_s(CONFIG.get("dual_layer_tp_block_s", 20.0), 20.0)
                 state.setdefault("dl_tp_blocked", {})[key_tp] = now + block_s
-                log(f"[双层挂机] 接近瞬移点 1.2s 没位移（可能被挡），"
+                log(f"[双层挂机] 接近瞬移点 3.0s 没位移（可能被挡），"
                     f"拉黑 {block_s:.0f}s 后换入口")
                 _dl_release_dirs(state)
                 state["dl_tp_target"] = None
@@ -1214,8 +1272,10 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                 # 非拟人化：保持旧固定节奏（间隔 120ms，按住 60ms），但阈值已放宽
                 try:
                     kb.down(key)
-                    sleep(0.06)
-                    kb.up(key)
+                    try:
+                        sleep(0.06)
+                    finally:
+                        kb.up(key)
                 except Exception:
                     try:
                         kb.up(key)
@@ -1283,13 +1343,15 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
             log(f"[双层挂机] 瞬移成功，已到上层（上升 {y_gain:.1f}px，"
                 f"层判定={layer or '未知'}）")
             _dl_release_dirs(state)
-            state["dl_tp_target"] = None
+            # 保留 dl_tp_target 供 ALIGN 超时/假切层时准确拉黑该瞬移点（ALIGN 退出路径统一清零）
             state["dl_active_rope"] = None
             state["dl_drop_no_rope"] = False
             state["dl_tp_settle_until"] = None
             state["dl_tp_nudge_until"] = None
             state["dl_transition_dir"] = "up"     # 本次是下层→上层（瞬移）
             state.pop("dl_align_samples", None)    # 新一次切层，别复用上一轮稳定样本
+            state["dl_align_mid_clear"] = 0
+            state["dl_align_mid_seq"] = None
             state["dl_phase"] = "ALIGN"
             state["dl_phase_enter_at"] = now
             return
@@ -1311,17 +1373,24 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                 tp, tries=tries, pressed=False,
                 retry_at=time.monotonic() + retry_pause)
             return
-        # 失败：先退 5~15px 再拉黑（拟人化：不原地机械连按）
+        # 失败：先朝当前层安全区中心退 5~15px 再拉黑（拟人化：不原地机械连按，不走出安全区）
         if CONFIG.get("human_enabled", False):
             try:
-                _back = "right" if me_cx >= float(tp.get("x") or 0) else "left"
+                _back = None
+                if safe_zones:
+                    _bzmin, _bzmax = _safe_zone_x_range(safe_zones, me_cy)
+                    if _bzmin is not None and _bzmax is not None:
+                        _bzcx = 0.5 * (float(_bzmin) + float(_bzmax))
+                        _back = "left" if _bzcx <= me_cx else "right"
+                if _back not in ("left", "right"):
+                    _back = "right" if me_cx >= float(tp.get("x") or 0) else "left"
                 _back_s = random.uniform(
                     *CONFIG.get("dual_layer_tp_retreat_px", (5.0, 15.0)))
                 _spd = _clamp(float(state.get("speed_est")
                                     or CONFIG["speed_px_per_sec"]), 5.0, 120.0)
                 _dl_dir_down(state, _back)
                 _dl_dir_up(state, "left" if _back == "right" else "right")
-                sleep(min(0.6, _back_s / _spd))
+                _sleep_cancellable(state, min(0.6, _back_s / _spd))
             except Exception:
                 pass
             finally:
@@ -1381,9 +1450,8 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
             state["dl_climb_last_seq"] = None
             state["dl_grab_rose_confirm"] = 0
             state["dl_grab_rose_last_seq"] = None
-            state["dl_grab_cycle"] = 0
-            state["dl_grab_backoff_count"] = 0
-            state["dl_grab_backoff_until"] = 0.0
+            _dl_prepare_rope_grab(state, rope_x, top_y, bot_y)
+            state["dl_top_reach_since"] = None
             state["dl_switch_from_y"] = me_cy
             state["dl_outside_sweet_since"] = None    # 甜点外计时：进入时还没走，不计时
             state["dl_sweet_zone"] = None             # 甜区滞回状态：进入时重新归区
@@ -1546,13 +1614,15 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                     f"按 {_escape_dir}+跳跃 脱离后重选入口")
                 _dl_release_dirs(state)
                 state["dl_on_rope"] = False
-                _dl_dir_down(state, _escape_dir)
-                _dl_jump(state, grab=True)
-                _dl_dir_up(state, _escape_dir)
-                _dl_release_dirs(state)
+                try:
+                    _dl_dir_down(state, _escape_dir)
+                    _dl_jump(state, grab=True)
+                finally:
+                    _dl_dir_up(state, _escape_dir)
+                    _dl_release_dirs(state)
                 state["dl_jump_cooldown_until"] = now + 0.8
+                _dl_clear_transient(state)
                 state["dl_phase"] = "IDLE"
-                state["dl_active_rope"] = None
                 state["dl_no_monster_since"] = None
                 state["dl_rm_missing_since"] = None
                 state["dl_grab_fail_since"] = None
@@ -1688,11 +1758,12 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
             state["dl_grab_dir"] = None
             state["dl_grab_rose_confirm"] = 0
             state["dl_grab_rose_last_seq"] = None
-            state["dl_grab_cycle"] = 0
+            # 注意：不在此处清零 dl_grab_cycle（抓住后立刻掉绳需累计至退避/拉黑，仅在爬到顶确认时清零）
             # 刚锁绳时重置爬绳停滞计时：否则会把“还没抓住时在绳底等待”的时间
             # 算进来，出现“明明刚抓住，2s 后就被判停滞并改向下跳”。
             state["dl_rope_still_since"] = now
             state["dl_rope_still_y"] = me_cy
+            state["dl_top_reach_since"] = None
         elif state.get("dl_climb_latched"):
             if _outer_rope:
                 # 外层模型仍报“中间”（爬绳姿态）：小地图 Y 抖动不算脱离
@@ -1729,15 +1800,16 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                             log("[双层挂机] 抓绳多次失败（退避仍无效），"
                                 "拉黑当前绳子回 IDLE 换入口")
                             _dl_release_dirs(state)
+                            _dl_clear_transient(state)
                             state["dl_phase"] = "IDLE"
-                            state["dl_active_rope"] = None
                             state["dl_no_monster_since"] = None
                             state["dl_jump_cooldown_until"] = 0.0
                             state["dl_grab_fail_since"] = None
                             state["dl_grab_start_y"] = None
+                            state["dl_grab_cycle"] = 0
                             state["dl_grab_backoff_count"] = 0
                             state["dl_grab_backoff_until"] = 0.0
-                            state["dl_climb_latched"] = False
+                            state["dl_grab_rope_key"] = None
                             state["dl_climb_off_since"] = None
                             return
                         state["dl_grab_backoff_until"] = now + backoff_s
@@ -1956,13 +2028,15 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                 # 时才补一个朝绳的方向短 tap（与跳键按住时长重叠）。
                 _tap_dir = grab_dir
                 _tap_added = False
-                if _tap_dir is None and not _near:
-                    _tap_dir = "left" if _eff_err >= 0 else "right"
-                    _dl_dir_down(state, _tap_dir)
-                    _tap_added = True
-                _dl_jump(state, grab=True)
-                if _tap_added:
-                    _dl_dir_up(state, _tap_dir)
+                try:
+                    if _tap_dir is None and not _near:
+                        _tap_dir = "left" if _eff_err >= 0 else "right"
+                        _dl_dir_down(state, _tap_dir)
+                        _tap_added = True
+                    _dl_jump(state, grab=True)
+                finally:
+                    if _tap_added:
+                        _dl_dir_up(state, _tap_dir)
                 cool = _rand_s(CONFIG["dual_layer_jump_cooldown_s"])
                 # 冷却不少于 grab_settle：保证起跳后有足够时间观察是否真的抓住绳子
                 state["dl_jump_cooldown_until"] = now + max(cool, grab_settle)
@@ -2010,6 +2084,7 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                     + ("，拉黑该绳回 IDLE" if _do_block else
                        ("，横移退避后重试" if _do_backoff else "，回 IDLE")))
                 _dl_release_dirs(state)
+                _dl_clear_transient(state)
                 state["dl_phase"] = "IDLE"
                 state["dl_no_monster_since"] = None
                 state["dl_jump_cooldown_until"] = 0.0
@@ -2017,13 +2092,10 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                 state["dl_x_align_seq"] = None
                 state["dl_grab_fail_since"] = None
                 state["dl_grab_start_y"] = None
-                state["dl_climb_latched"] = False
                 state["dl_climb_off_since"] = None
                 state["dl_grab_rose_confirm"] = 0
                 state["dl_grab_rose_last_seq"] = None
                 state["dl_switch_from_y"] = None
-                state["dl_drop_no_rope"] = False
-                state["dl_active_rope"] = None
                 state["dl_jump_from_y"] = None
                 if _do_block:
                     if (rope_x is not None and top_y is not None
@@ -2035,8 +2107,10 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                             CONFIG.get("dual_layer_tp_block_s", 12.0), 12.0)
                         state.setdefault("dl_rope_blocked", {})[_rkey_s] = (
                             now + _block_s)
+                    state["dl_grab_cycle"] = 0
                     state["dl_grab_backoff_count"] = 0
                     state["dl_grab_backoff_until"] = 0.0
+                    state["dl_grab_rope_key"] = None
                 elif _do_backoff:
                     state["dl_grab_backoff_until"] = now + backoff_s
                 else:
@@ -2055,7 +2129,7 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                 log(f"[双层挂机] 爬绳中 X 突变（{float(_seen_x):.1f}→{me_cx:.1f}"
                     f"，阈值 {_xj_px:.1f}px），判定被撞下绳，松开上键")
                 _dl_release_dirs(state)
-                state["dl_climb_latched"] = False
+                _dl_clear_transient(state)
                 state["dl_climb_seen_x"] = None
                 state["dl_climb_confirm"] = 0
                 state["dl_climb_last_seq"] = None
@@ -2137,6 +2211,7 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                 state["dl_grab_cycle"] = 0
                 state["dl_grab_backoff_count"] = 0
                 state["dl_grab_backoff_until"] = 0.0
+                state["dl_grab_rope_key"] = None
                 state["dl_grab_fail_since"] = None
                 state["dl_grab_start_y"] = None
                 state["dl_drop_no_rope"] = True
@@ -2161,12 +2236,12 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                         state.setdefault("dl_rope_blocked", {})[_rkey] = now + _block_s
                         log(f"[双层挂机] 拉黑绳子 X={rope_x:.1f} "
                             f"{_block_s:.0f}s，换其他入口")
+                    _dl_clear_transient(state)
                     state["dl_phase"] = "IDLE"
                     state["dl_landed_at"] = None
                     state["dl_no_monster_since"] = None
                     state["dl_switch_from_y"] = None
                     state["dl_transition_dir"] = None
-                    state["dl_drop_no_rope"] = False
                     state["ml_pause_until"] = now + 1.0
                 else:
                     state["dl_drop_from_layer"] = layer
@@ -2186,10 +2261,10 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
             state["dl_stuck_first_y"] = me_cy
             state["dl_stuck_first_at"] = now
 
-        # 往上爬：到顶只看外层姿态 —— 本次爬绳确实见过"中间"（爬绳姿态），
+        # 往上爬：到顶优先看外层姿态 —— 本次爬绳确实见过"中间"（爬绳姿态），
         # 随后"中间"消失（变为其他姿态）并持续 0.25s，即判到顶。
-        # 不再用小地图几何（me_bottom/me_cy vs top_y）：黄菱形中心停在 top_y 时，
-        # 下边缘永远高于 top_y，会永远判不到顶，3s 停滞后又下跳形成死循环。
+        # 若本次全程未识别到“中间”姿态（例如模型未标该类），兜底使用小地图
+        # 绳顶几何（me_cy <= top_y + 1.5 持续 0.4s），避免永远无法脱离爬绳。
         _mid_ttl = float(CONFIG.get("realme_facing_ttl_s", 1.5))
         _mid_now = (
             state.get("realme_facing_model") == "middle"
@@ -2210,12 +2285,28 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                 state["dl_mid_off_since"] = now
         else:
             state["dl_mid_off_since"] = None
-        if (state.get("dl_climb_latched") and state.get("dl_climb_saw_mid")
-                and state.get("dl_mid_off_since") is not None
-                and now - float(state["dl_mid_off_since"]) >= 0.25):
-            log(f"[双层挂机] 往上爬：外层姿态从中间切成其他"
-                f"（已离开中间 {now - float(state['dl_mid_off_since']):.2f}s），"
-                f"判定到顶（me_cy={me_cy:.1f}），对齐等待稳定")
+        _reached_top_by_pose = bool(
+            state.get("dl_climb_latched") and state.get("dl_climb_saw_mid")
+            and state.get("dl_mid_off_since") is not None
+            and now - float(state["dl_mid_off_since"]) >= 0.25)
+        _reached_top_by_map = False
+        if (state.get("dl_climb_latched") and not state.get("dl_climb_saw_mid")
+                and top_y is not None and me_cy <= float(top_y) + 1.5):
+            if state.get("dl_top_reach_since") is None:
+                state["dl_top_reach_since"] = now
+            elif now - float(state["dl_top_reach_since"]) >= 0.4:
+                _reached_top_by_map = True
+        else:
+            state["dl_top_reach_since"] = None
+        if _reached_top_by_pose or _reached_top_by_map:
+            if _reached_top_by_pose:
+                log(f"[双层挂机] 往上爬：外层姿态从中间切成其他"
+                    f"（已离开中间 {now - float(state['dl_mid_off_since']):.2f}s），"
+                    f"判定到顶（me_cy={me_cy:.1f}），对齐等待稳定")
+            else:
+                log(f"[双层挂机] 往上爬：未检测到中间姿态，小地图抵达绳顶"
+                    f"（me_cy={me_cy:.1f} <= top_y={float(top_y):.1f}+1.5 持续 0.4s），"
+                    f"兜底判定到顶，对齐等待稳定")
             _dl_release_dirs(state)
             state["dl_y_stable_count"] = 0
             state["dl_last_rm_y"] = None
@@ -2223,6 +2314,7 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
             state["dl_climb_latched"] = False
             state["dl_climb_off_since"] = None
             state["dl_mid_off_since"] = None
+            state["dl_top_reach_since"] = None
             state["dl_climb_confirm"] = 0
             state["dl_climb_last_seq"] = None
             state["dl_grab_rose_confirm"] = 0
@@ -2230,8 +2322,11 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
             state["dl_grab_cycle"] = 0
             state["dl_grab_backoff_count"] = 0
             state["dl_grab_backoff_until"] = 0.0
+            state["dl_grab_rope_key"] = None
             state["dl_transition_dir"] = "up"     # 本次是下层→上层（爬绳）
             state.pop("dl_align_samples", None)    # 新一次切层，别复用上一轮稳定样本
+            state["dl_align_mid_clear"] = 0
+            state["dl_align_mid_seq"] = None
             state["dl_phase"] = "ALIGN"
             state["dl_phase_enter_at"] = now
         return
@@ -2250,23 +2345,29 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
             if _failed_connector:
                 log(f"[双层挂机] ALIGN 未完成，{_failed_connector}")
             _dl_release_dirs(state)
+            _z_release(state, "双层挂机：ALIGN 超时")
+            _dl_clear_transient(state)
             state["dl_y_stable_count"] = 0
             state["dl_last_rm_y"] = None
             state["dl_align_samples"] = []
             state["dl_switch_from_y"] = None
             state["dl_transition_dir"] = None
-            state["dl_active_rope"] = None
-            state["dl_tp_target"] = None
-            state["dl_drop_target"] = None
             state["dl_drop_used"] = None
             state["dl_no_monster_since"] = None
             state["dl_phase"] = "IDLE"
             state["dl_phase_enter_at"] = now
             return
 
-        # 切层后的稳定等待不再干等：先按住攻击键，Y 稳定后立刻接着打
+        # 切层后的稳定等待：只有攻击范围内确实有怪才按住攻击键，避免无怪空打
         if not state.get("jc_suppress"):
-            _attack_key_hold(state)
+            try:
+                _align_has = bool(_attack_probe(snap, state, mm, False)[0])
+            except Exception:
+                _align_has = False
+            if _align_has:
+                _attack_key_hold(state)
+            else:
+                _z_release(state, "双层挂机：ALIGN 无怪")
 
         # 仅新的小地图识别帧进入稳定窗口；同一快照重复轮询不计帧。
         # 稳定性按整个时间窗的 Y 极差判断，避免持续同向漂移被误判为稳定。
@@ -2313,6 +2414,8 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
             state["dl_align_mid_clear"] = int(
                 state.get("dl_align_mid_clear") or 0) + 1
         if (not stable
+                and state.get("dl_climb_saw_mid")
+                and state.get("dl_transition_dir") == "up"
                 and layer == "upper"
                 and state.get("dl_switch_from_y") is not None
                 and int(state.get("dl_align_mid_clear") or 0) >= 2):
@@ -2320,7 +2423,7 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
             log("[双层挂机] 外层姿态已离开中间且层判定=upper，"
                 "跳过 Y 稳定等待")
 
-        if stable or top_y is None:
+        if stable:
             state["dl_climb_saw_mid"] = False   # 本轮爬绳结束，标记不复用
             # 记录切层后在绳子哪一侧（用边缘判定整个菱形位置）；
             # 没有绳子（纯瞬移点/原地跳下）时不做绳子几何判断。
@@ -2342,21 +2445,28 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
             min_switch_px = float(CONFIG.get("dual_layer_min_switch_px", 6.0))
             _layer_pair_known = False
             if mode == "multi_layer" and ml_levels:
-                # 多层：优先看“层号是否变化”。同一层内掉 6px（小台阶/边缘）
-                # 不再误判为切层成功；层号不可比时才退回 Y 位移阈值。
+                # 多层：优先看“当前实时层号是否变化”（避免 0.5s 滞回导致刚切层完误判失败）。
+                # 同一层内掉 6px（小台阶/边缘）不再误判为切层成功；层号不可比时才退回 Y 位移阈值。
                 target_layer = None
                 min_switch_px = float(CONFIG.get("multi_layer_min_switch_px", 6.0))
                 _from_lvl = (_ml_level_of(float(from_y), ml_levels)
                              if from_y is not None else None)
+                _cur_lvl = _ml_level_of(me_cy, ml_levels)
+                if _cur_lvl is None:
+                    _cur_lvl = ml_level
                 layer_confirmed = False
-                if _from_lvl is not None and ml_level is not None:
+                if _from_lvl is not None and _cur_lvl is not None:
                     _layer_pair_known = True
                     if tdir == "up":
-                        layer_confirmed = int(ml_level) < int(_from_lvl)
+                        layer_confirmed = int(_cur_lvl) < int(_from_lvl)
                     elif tdir == "down":
-                        layer_confirmed = int(ml_level) > int(_from_lvl)
+                        layer_confirmed = int(_cur_lvl) > int(_from_lvl)
                     else:
-                        layer_confirmed = int(ml_level) != int(_from_lvl)
+                        layer_confirmed = int(_cur_lvl) != int(_from_lvl)
+                    if layer_confirmed:
+                        state["ml_level"] = _cur_lvl
+                        state["ml_level_pending"] = None
+                        state["ml_level_since"] = None
             else:
                 target_layer = ("upper" if tdir == "up"
                                 else ("lower" if tdir == "down" else None))
@@ -2393,6 +2503,8 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                 if _failed_connector:
                     log(f"[双层挂机] 假切层，{_failed_connector}，避免立即重选同一入口")
                 _dl_release_dirs(state)
+                _z_release(state, "双层挂机：切层失败")
+                _dl_clear_transient(state)
                 state["dl_phase"] = "IDLE"
                 state["dl_phase_enter_at"] = now
                 state["dl_y_stable_count"] = 0
@@ -2401,9 +2513,6 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                 state["dl_no_monster_since"] = None
                 state["dl_switch_from_y"] = None
                 state["dl_transition_dir"] = None
-                state["dl_active_rope"] = None
-                state["dl_tp_target"] = None
-                state["dl_drop_target"] = None
                 state["dl_rope_still_since"] = None
                 state["dl_rope_still_y"] = None
                 state["dl_drop_chain"] = 0
@@ -2435,6 +2544,7 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                 dxp = dpx - me_cx
                 drop_arrive = float(CONFIG.get("dual_layer_drop_arrive_px", 6.0))
                 _dl_release_dirs(state)
+                _z_release(state, "双层挂机：继续下跳")
                 state["dl_drop_used"] = (dpx, dpy)
                 state["dl_drop_chain"] = chain_n + 1
                 state["dl_drop_target"] = (
@@ -2491,13 +2601,10 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                     _exit_dir = "right" if _exit_x >= me_cx else "left"
                 elif safe_zones:
                     try:
-                        _zone = min(
-                            safe_zones,
-                            key=lambda z: abs(float(z.get("x", 0.0))
-                                              + float(z.get("w", 0.0)) / 2.0 - me_cx))
-                        _zone_cx = (float(_zone.get("x", 0.0))
-                                    + float(_zone.get("w", 0.0)) / 2.0)
-                        _exit_dir = "right" if _zone_cx >= me_cx else "left"
+                        _ezmin, _ezmax = _safe_zone_x_range(safe_zones, me_cy)
+                        if _ezmin is not None and _ezmax is not None:
+                            _zone_cx = 0.5 * (float(_ezmin) + float(_ezmax))
+                            _exit_dir = "right" if _zone_cx >= me_cx else "left"
                     except (AttributeError, TypeError, ValueError):
                         _exit_dir = None
                 if _exit_dir not in ("left", "right"):
@@ -2508,11 +2615,14 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
                 log(f"[双层挂机] 到顶后仍挂在绳上，按 {_exit_dir}+跳跃 短跳下绳，"
                     "稳定后再回 IDLE")
                 _dl_release_dirs(state)
+                _z_release(state, "双层挂机：到顶下绳")
                 state["dl_on_rope"] = False
-                _dl_dir_down(state, _exit_dir)
-                _dl_jump(state, grab=True)
-                _dl_dir_up(state, _exit_dir)
-                _dl_release_dirs(state)
+                try:
+                    _dl_dir_down(state, _exit_dir)
+                    _dl_jump(state, grab=True)
+                finally:
+                    _dl_dir_up(state, _exit_dir)
+                    _dl_release_dirs(state)
                 state["dl_align_samples"] = []
                 state["dl_y_stable_count"] = 0
                 state["dl_phase_enter_at"] = now
@@ -2539,6 +2649,8 @@ def _dual_layer_tick(state, snap, mm, settings, mode: str = "dual_layer") -> Non
             state["dl_drop_shift_dir"] = None
             state["dl_tp_settle_until"] = None
             state["dl_tp_nudge_until"] = None
+            state["dl_align_mid_clear"] = 0
+            state["dl_align_mid_seq"] = None
             return
 
         if top_y is None or bot_y is None:

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
 import time
 from typing import Callable, Optional
 
@@ -55,18 +56,23 @@ class P9Coordinator:
     # ------------------------------------------------------------------ #
     def sync_generation(self, map_id: str = "", locator_gen: Optional[int] = None) -> int:
         """同步地图 id 与宿主 locator generation；宿主提供代次时以宿主为唯一权威源，避免本地多自增导致拒收新帧。"""
-        mid = str(map_id or "").strip()
+        mid = "" if map_id is None else str(map_id).strip()
+        if mid.isdigit():
+            mid = str(int(mid))
         map_changed = bool(mid and self._last_map_id and mid != self._last_map_id)
         if map_changed:
             self._active_loot_id = None
+            self.loot._attempts.clear()
+        applied_host_gen = False
         if locator_gen is not None:
             try:
                 g = int(locator_gen)
                 if g > self.gen.value:
                     self.gen.value = g
+                applied_host_gen = True
             except (TypeError, ValueError):
-                pass
-        elif map_changed:
+                applied_host_gen = False
+        if map_changed and not applied_host_gen:
             self.gen.bump(f"换图 {self._last_map_id}->{mid}")
         if map_changed:
             self._log(f"[P9·代次] 切图 {self._last_map_id} → {mid}，generation={self.gen.value}")
@@ -85,6 +91,8 @@ class P9Coordinator:
                       now: Optional[float] = None) -> list[dict]:
         """从 YOLO 检测列表提取掉落物条目，转换成 LootPlanner 所需格式（统一 monotonic 时钟）。"""
         ts = time.monotonic() if now is None else float(now)
+        if isinstance(prefixes, str):
+            prefixes = (prefixes,)
         prefs = tuple(str(p).strip().lower() for p in (prefixes or ()) if str(p).strip())
         if not prefs:
             return []
@@ -105,7 +113,9 @@ class P9Coordinator:
             sv = getattr(det, "screen_valid", None)
             if sv is None and isinstance(det, dict):
                 sv = det.get("screen_valid")
-            if sc is not None and sv is not False and len(sc) >= 2:
+            if sv is False:
+                continue
+            if isinstance(sc, (tuple, list)) and len(sc) >= 2:
                 cx, cy = sc[0], sc[1]
             else:
                 cx = getattr(det, "cx", None)
@@ -120,8 +130,12 @@ class P9Coordinator:
                 x = float(cx)
             except (TypeError, ValueError):
                 continue
+            if not math.isfinite(x):
+                continue
             try:
                 y = float(cy) if cy is not None else None
+                if y is not None and not math.isfinite(y):
+                    y = None
             except (TypeError, ValueError):
                 y = None
             # 以类别 + 量化坐标生成稳定 key，便于 confirm() 判定目标是否消失
@@ -149,13 +163,22 @@ class P9Coordinator:
         loot_target = None
         loot_plan = {"action": "idle", "walk_to": None, "press": None}
 
-        if self._active_loot_id is not None:
+        px_f: Optional[float] = None
+        if player_x is not None:
+            try:
+                val = float(player_x)
+                if math.isfinite(val):
+                    px_f = val
+            except (TypeError, ValueError):
+                px_f = None
+
+        if loot_enabled and self._active_loot_id is not None:
             if self.loot.confirm(self._active_loot_id, drops):
                 self._active_loot_id = None
 
-        if loot_enabled and drops and player_x is not None:
+        if loot_enabled and drops and px_f is not None:
             loot_target = self.loot.next_target(
-                drops, (float(player_x), 0.0), now=t,
+                drops, (px_f, 0.0), now=t,
                 fresh_monster_distance=fresh_monster_distance,
             )
 
@@ -172,8 +195,8 @@ class P9Coordinator:
         if cur_state != prev_state:
             self._log(f"[P9·状态] {prev_state.value} → {cur_state.value}")
 
-        if cur_state == BotState.LOOTING and loot_target is not None and player_x is not None:
-            loot_plan = self.loot.plan(loot_target, (float(player_x), 0.0))
+        if cur_state == BotState.LOOTING and loot_target is not None and px_f is not None:
+            loot_plan = self.loot.plan(loot_target, (px_f, 0.0))
             self._active_loot_id = str(loot_target["id"])
         elif cur_state != BotState.LOOTING:
             self._active_loot_id = None
@@ -243,6 +266,15 @@ def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str,
             pids.append(int(cur_pid))
         except (TypeError, ValueError):
             pass
+    elif path_edges:
+        raw_from = getattr(path_edges[0], "from_id", None)
+        if raw_from is None:
+            raw_from = getattr(path_edges[0], "from_pid", None)
+        if raw_from is not None:
+            try:
+                pids.append(int(raw_from))
+            except (TypeError, ValueError):
+                pass
     for edge in path_edges:
         try:
             raw_to = getattr(edge, "to_id", None)
@@ -275,11 +307,13 @@ def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str,
         except (TypeError, ValueError, IndexError):
             continue
     sig = (tuple(pids), target_pid, action, tuple(mobs_sig_items))
-    if (sig == state.get("_patrol_path_sig")
-            and now - float(state.get("_patrol_path_at") or 0.0) < 0.5):
-        return
-    if now - float(state.get("_patrol_path_at") or 0.0) < 0.20:
-        return
+    last_at = state.get("_patrol_path_at")
+    if last_at is not None:
+        elapsed = now - float(last_at)
+        if sig == state.get("_patrol_path_sig") and elapsed < 0.5:
+            return
+        if elapsed < 0.20:
+            return
     prev_pids = (state.get("_patrol_path_sig") or (None,))[0]
     state["_patrol_path_sig"] = sig
     state["_patrol_path_at"] = now
@@ -305,10 +339,21 @@ def publish_patrol_path(state: dict, fsm, cur_pid, out_dir: str,
         shm_ok = False
     if shm_ok and os.environ.get("YSD_JSON_BACKUP", "").strip().lower() not in ("1", "true", "yes", "on"):
         return
+    tmp = f"{out_path}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
-        tmp = out_path + ".tmp"
+        os.makedirs(out_dir, exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh)
-        os.replace(tmp, out_path)
-    except OSError:
-        pass
+            json.dump(payload, fh, allow_nan=False)
+        for _attempt in range(3):
+            try:
+                os.replace(tmp, out_path)
+                break
+            except PermissionError:
+                if _attempt == 2:
+                    raise
+                time.sleep(0.01)
+    except (OSError, ValueError):
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass

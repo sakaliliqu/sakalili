@@ -129,10 +129,12 @@ class DisplayWidget(QWidget):
         # ---- 双层挂机：安全区（两个矩形，图像像素）----
         self._safe_zones: list[QRectF] = []      # 最多两个
         self._safe_zone_mode: bool = False       # 进入画安全区模式时 True
+        self._safe_zone_dragging: bool = False
         self._safe_zone_preview: QRectF | None = None
         # P8 电子围栏与当前小地图边界都是图像像素；只约束战斗，不是物理安全区。
         self._combat_fence_rect: QRectF | None = None
         self._combat_fence_bounds: QRectF | None = None
+        self.setMouseTracking(True)
         self.setCursor(Qt.ArrowCursor)
 
     # `_sub_rect` 是「当前拖框目标」的别名：识别区域或小地图区域，按 _draw_target 路由
@@ -182,14 +184,24 @@ class DisplayWidget(QWidget):
             self._image_buf = None
             self.update()
             return
+        if getattr(frame, "ndim", 0) != 3 or frame.shape[2] != 3:
+            return
         h, w = frame.shape[:2]
-        data = np.ascontiguousarray(frame)
-        # 保留 numpy 缓冲引用，QImage 直接引用它会话内存，省掉每帧一次整帧 copy。
-        # 各抓取源每帧都产生新数组、不会原地改写，因此引用是安全的。
+        if h <= 0 or w <= 0:
+            return
+        data = np.ascontiguousarray(frame, dtype=np.uint8)
+        # 先构造新 QImage 再切换 _image 与 _image_buf，避免旧 QImage 指向已被 GC 释放的缓冲。
         # bgr=True 时用 BGR888 直接显示，省掉一次 BGR→RGB 转换（LKVM 纯预览路径）。
-        self._image_buf = data
         fmt = QImage.Format_BGR888 if bgr else QImage.Format_RGB888
-        self._image = QImage(data.data, w, h, 3 * w, fmt)
+        img = QImage(data.data, w, h, 3 * w, fmt)
+        self._image = img
+        self._image_buf = data
+        if self._recog_rect is not None:
+            self._recog_rect = self._clamp_rect(self._recog_rect)
+        for name, rect in list(self._zones.items()):
+            self._zones[name] = self._clamp_rect(rect)
+        if self._combat_fence_rect is not None:
+            self._combat_fence_rect = self._clamp_draw_rect(self._combat_fence_rect)
         self._clamp_overlay()       # 帧尺寸变化后把叠加层夹回画面内
         self._apply_zoom_size()     # 1:1/缩放：控件尺寸跟着图像尺寸走（外层滚动区）
         self.update()
@@ -262,6 +274,8 @@ class DisplayWidget(QWidget):
         self._combat_fence_bounds = None
         self._drag_mode = None
         self._drag_preview = None
+        self._safe_zone_dragging = False
+        self._safe_zone_preview = None
         self.update()
 
     # ------------------------- 双层挂机：绳子 ------------------------- #
@@ -349,6 +363,7 @@ class DisplayWidget(QWidget):
     def set_safe_zone_mode(self, enabled: bool) -> None:
         """进入/退出画安全区模式。开启后左键拖框画安全区（最多两个）。"""
         self._safe_zone_mode = bool(enabled)
+        self._safe_zone_dragging = False
         self._safe_zone_preview = None
         if enabled:
             self.setCursor(Qt.CrossCursor)
@@ -670,7 +685,9 @@ class DisplayWidget(QWidget):
     def _paint_recognition_region(self, painter: QPainter, target: QRectF) -> None:
         """采集卡识别区域：青色虚线框 + 尺寸标签，方便确认范围。"""
         r = self._recog_rect
-        if r is None or target.isEmpty():
+        if self._draw_target == "recognition" and self._drag_preview is not None:
+            r = self._drag_preview
+        if r is None or r.isEmpty() or target.isEmpty():
             return
         iw, _ = self._image_size()
         if iw <= 0:
@@ -844,9 +861,16 @@ class DisplayWidget(QWidget):
         return p
 
     def _clamp_rect(self, r: QRectF) -> QRectF:
-        iw, ih = self._image_size()
-        if iw <= 0 or ih <= 0 or r.isNull():
+        if r.isNull():
             return QRectF()
+        iw, ih = self._image_size()
+        if iw <= 0 or ih <= 0:
+            nr = r.normalized()
+            x1 = max(0.0, nr.left())
+            y1 = max(0.0, nr.top())
+            x2 = max(x1, nr.right())
+            y2 = max(y1, nr.bottom())
+            return QRectF(x1, y1, x2 - x1, y2 - y1)
         x1 = min(max(min(r.left(), r.right()), 0.0), float(iw))
         x2 = min(max(max(r.left(), r.right()), 0.0), float(iw))
         y1 = min(max(min(r.top(), r.bottom()), 0.0), float(ih))
@@ -964,19 +988,21 @@ class DisplayWidget(QWidget):
         mode = "new"
         if self._sub_rect is not None and not self._sub_rect.isEmpty():
             inner = self._image_to_widget(self._sub_rect)
-            if inner.adjusted(-6, -6, 6, 6).contains(pos):
-                tol = 8.0
-                near_edge = (abs(pos.x() - inner.left()) <= tol or abs(pos.x() - inner.right()) <= tol
-                             or abs(pos.y() - inner.top()) <= tol or abs(pos.y() - inner.bottom()) <= tol)
-                if near_edge:
+            tol_x = min(8.0, inner.width() / 4.0)
+            tol_y = min(8.0, inner.height() / 4.0)
+            if inner.adjusted(-tol_x, -tol_y, tol_x, tol_y).contains(pos):
+                dl = abs(pos.x() - inner.left())
+                dr = abs(pos.x() - inner.right())
+                dt = abs(pos.y() - inner.top())
+                db = abs(pos.y() - inner.bottom())
+                near_l = dl <= tol_x and dl <= dr
+                near_r = dr <= tol_x and dr < dl
+                near_t = dt <= tol_y and dt <= db
+                near_b = db <= tol_y and db < dt
+                if near_l or near_r or near_t or near_b:
                     # 只移动被抓住的那条（几条）边，其余边保持不动
                     mode = "resize"
-                    self._resize_edges = (
-                        abs(pos.x() - inner.left()) <= tol,
-                        abs(pos.x() - inner.right()) <= tol,
-                        abs(pos.y() - inner.top()) <= tol,
-                        abs(pos.y() - inner.bottom()) <= tol,
-                    )
+                    self._resize_edges = (near_l, near_r, near_t, near_b)
                     self._drag_rect = QRectF(self._sub_rect)
                 else:
                     mode = "move"
@@ -1060,9 +1086,6 @@ class DisplayWidget(QWidget):
         if self._drag_mode is not None and self._image is not None:
             p = self._widget_to_image(event.position())
             self._drag_preview = self._preview_for(self._drag_mode, p)
-            if self._draw_target == "recognition":
-                # 识别区域拖拽时实时画出矩形（小地图区域不动）
-                self._recog_rect = self._drag_preview
             self.update()
             return
         self._update_hover_cursor(event.position())
@@ -1144,12 +1167,16 @@ class DisplayWidget(QWidget):
             self.setCursor(Qt.CrossCursor)
             return
         inner = self._image_to_widget(self._sub_rect)
-        tol = 8.0
-        if (abs(pos.x() - inner.left()) <= tol or abs(pos.x() - inner.right()) <= tol
-                or abs(pos.y() - inner.top()) <= tol or abs(pos.y() - inner.bottom()) <= tol):
-            self.setCursor(Qt.SizeFDiagCursor)
-        elif inner.contains(pos):
-            self.setCursor(Qt.SizeAllCursor)
+        tol_x = min(8.0, inner.width() / 4.0)
+        tol_y = min(8.0, inner.height() / 4.0)
+        if inner.adjusted(-tol_x, -tol_y, tol_x, tol_y).contains(pos):
+            if (abs(pos.x() - inner.left()) <= tol_x or abs(pos.x() - inner.right()) <= tol_x
+                    or abs(pos.y() - inner.top()) <= tol_y or abs(pos.y() - inner.bottom()) <= tol_y):
+                self.setCursor(Qt.SizeFDiagCursor)
+            elif inner.contains(pos):
+                self.setCursor(Qt.SizeAllCursor)
+            else:
+                self.setCursor(Qt.CrossCursor)
         else:
             self.setCursor(Qt.CrossCursor)
 
@@ -1250,107 +1277,110 @@ class DisplayWidget(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.fillRect(self.rect(), QColor(11, 15, 22))
+        try:
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.fillRect(self.rect(), QColor(11, 15, 22))
 
-        if self._image is None:
-            painter.setPen(QColor(110, 128, 150))
-            painter.setFont(QFont("Microsoft YaHei", 11))
-            painter.drawText(
-                self.rect(),
-                Qt.AlignCenter,
-                "点击「选择屏幕区域」开始\n"
-                "支持屏幕抓取与窗口抓取",
-            )
-            painter.end()
-            return
+            if self._image is None:
+                painter.setPen(QColor(110, 128, 150))
+                painter.setFont(QFont("Microsoft YaHei", 11))
+                painter.drawText(
+                    self.rect(),
+                    Qt.AlignCenter,
+                    "点击「选择屏幕区域」开始\n"
+                    "支持屏幕抓取与窗口抓取",
+                )
+                return
 
-        target = self._image_rect()
-        # zoom == 1 时目标尺寸与原图一致，没有缩放，平滑缩放器无意义且白吃 CPU。
-        # zoom != 1 时开平滑，否则锯齿/发虚；实测只多约 1ms/帧。
-        scale = target.width() / max(1, self._image.width())
-        smooth = abs(scale - 1.0) > 0.001
-        if smooth:
-            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        painter.drawImage(target, self._image)
-        if smooth:
-            painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
+            target = self._image_rect()
+            vis = target.intersected(QRectF(self.rect()))
+            if vis.isEmpty():
+                vis = target
+            # zoom == 1 时目标尺寸与原图一致，没有缩放，平滑缩放器无意义且白吃 CPU。
+            # zoom != 1 时开平滑，否则锯齿/发虚；实测只多约 1ms/帧。
+            scale = target.width() / max(1, self._image.width())
+            smooth = abs(scale - 1.0) > 0.001
+            if smooth:
+                painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            painter.drawImage(target, self._image)
+            if smooth:
+                painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
 
-        # 采集卡识别区域：画在画面之上、检测框之下
-        self._paint_recognition_region(painter, target)
-        # 巡图叠加层画在帧之上、检测框/子区域之下（不参与识别）
-        self._paint_overlay(painter, target)
-        # shapes 轨迹也画在检测框/攻击范围/UM 光标下面，避免挡住关键信息
-        self._paint_trajectory(painter, target)
+            # 采集卡识别区域：画在画面之上、检测框之下
+            self._paint_recognition_region(painter, target)
+            # 巡图叠加层画在帧之上、检测框/子区域之下（不参与识别）
+            self._paint_overlay(painter, target)
+            # shapes 轨迹也画在检测框/攻击范围/UM 光标下面，避免挡住关键信息
+            self._paint_trajectory(painter, target)
 
-        # —— 成员变量缓存，避免每帧 new QFont / QFontMetrics ——
-        if self._detect_font is None:
-            self._detect_font = QFont("Segoe UI", 9)
-            self._detect_font.setBold(True)
-            self._detect_font_metrics = None   # painter.fontMetrics() 是按 painter 当前 font 算的
-        if self._badge_font is None:
-            self._badge_font = QFont("Microsoft YaHei", 9, QFont.Bold)
+            # —— 成员变量缓存，避免每帧 new QFont / QFontMetrics ——
+            if self._detect_font is None:
+                self._detect_font = QFont("Segoe UI", 9)
+                self._detect_font.setBold(True)
+                self._detect_font_metrics = None   # painter.fontMetrics() 是按 painter 当前 font 算的
+            if self._badge_font is None:
+                self._badge_font = QFont("Microsoft YaHei", 9, QFont.Bold)
 
-        painter.setFont(self._detect_font)
-        metrics = painter.fontMetrics()
-        # 检测框只描边不填充：显式复位画刷，防止上层（轨迹等）遗留实心刷
-        painter.setBrush(Qt.NoBrush)
-
-        for det in self._detections:
-            if det.get("hidden"):
-                continue
-            color = QColor(det["color"]) if det.get("color") else class_color(det["cls_id"])
-            x1, y1, x2, y2 = det["xyxy"]
-            rect = QRectF(
-                target.x() + x1 * scale, target.y() + y1 * scale,
-                max(2.0, (x2 - x1) * scale), max(2.0, (y2 - y1) * scale),
-            )
-            painter.setPen(QPen(color, 2))
-            if det.get("ellipse"):
-                painter.drawEllipse(rect)
-            else:
-                painter.drawRect(rect)
-
-            label = det.get("display_label") or f"{det['name']} {det['conf']:.2f}"
-            tw = metrics.horizontalAdvance(label) + 14
-            th = metrics.height() + 6
-            top = rect.top() - th - 2
-            if top < target.top():
-                top = rect.top() + 2
-            label_rect = QRectF(rect.left(), top, tw, th)
-            bg = QColor(color)
-            bg.setAlpha(225)
-            painter.fillRect(label_rect, bg)
-            painter.setPen(QColor(10, 12, 16))
-            painter.drawText(label_rect.adjusted(5, 0, -5, 0), Qt.AlignVCenter | Qt.AlignLeft, label)
-
-        self._paint_patrol_rects(painter, target)
-        self._paint_attack_rects(painter, target)
-        self._paint_sub_region(painter, target)
-        self._paint_combat_fence(painter, target)
-        self._paint_platform(painter, target)
-        self._paint_minimap_me(painter, target)
-        self._paint_pointer_trail(painter, target)
-        self._paint_um_cursor(painter, target)
-        self._paint_legend(painter, target)
-        # 双层挂机：安全区（画在检测框之上、绳子之下）
-        self._paint_safe_zones(painter, target)
-        # 双层挂机：绳子（最上层，黄色粗实线）+ 瞬移点（紫色）
-        self._paint_rope(painter, target)
-        self._paint_teleport_points(painter, target)
-        self._paint_drop_points(painter, target)
-
-        if self._badge:
-            painter.setFont(self._badge_font)
+            painter.setFont(self._detect_font)
             metrics = painter.fontMetrics()
-            w = metrics.horizontalAdvance(self._badge) + 18
-            h = metrics.height() + 8
-            box = QRectF(target.right() - w - 8, target.top() + 8, w, h)
-            painter.fillRect(box, QColor(232, 168, 62, 235))
-            painter.setPen(QColor(25, 20, 8))
-            painter.drawText(box, Qt.AlignCenter, self._badge)
+            # 检测框只描边不填充：显式复位画刷，防止上层（轨迹等）遗留实心刷
+            painter.setBrush(Qt.NoBrush)
 
-        painter.end()
+            for det in self._detections:
+                if det.get("hidden"):
+                    continue
+                color = QColor(det["color"]) if det.get("color") else class_color(det["cls_id"])
+                x1, y1, x2, y2 = det["xyxy"]
+                rect = QRectF(
+                    target.x() + x1 * scale, target.y() + y1 * scale,
+                    max(2.0, (x2 - x1) * scale), max(2.0, (y2 - y1) * scale),
+                )
+                painter.setPen(QPen(color, 2))
+                if det.get("ellipse"):
+                    painter.drawEllipse(rect)
+                else:
+                    painter.drawRect(rect)
+
+                label = det.get("display_label") or f"{det['name']} {det['conf']:.2f}"
+                tw = metrics.horizontalAdvance(label) + 14
+                th = metrics.height() + 6
+                top = rect.top() - th - 2
+                if top < target.top():
+                    top = rect.top() + 2
+                label_rect = QRectF(rect.left(), top, tw, th)
+                bg = QColor(color)
+                bg.setAlpha(225)
+                painter.fillRect(label_rect, bg)
+                painter.setPen(QColor(10, 12, 16))
+                painter.drawText(label_rect.adjusted(5, 0, -5, 0), Qt.AlignVCenter | Qt.AlignLeft, label)
+
+            self._paint_patrol_rects(painter, target)
+            self._paint_attack_rects(painter, target)
+            self._paint_sub_region(painter, target)
+            self._paint_combat_fence(painter, target)
+            self._paint_platform(painter, target)
+            self._paint_minimap_me(painter, target)
+            self._paint_pointer_trail(painter, target)
+            self._paint_um_cursor(painter, target)
+            self._paint_legend(painter, vis)
+            # 双层挂机：安全区（画在检测框之上、绳子之下）
+            self._paint_safe_zones(painter, target)
+            # 双层挂机：绳子（最上层，黄色粗实线）+ 瞬移点（紫色）
+            self._paint_rope(painter, target)
+            self._paint_teleport_points(painter, target)
+            self._paint_drop_points(painter, target)
+
+            if self._badge:
+                painter.setFont(self._badge_font)
+                metrics = painter.fontMetrics()
+                w = metrics.horizontalAdvance(self._badge) + 18
+                h = metrics.height() + 8
+                box = QRectF(vis.right() - w - 8, vis.top() + 8, w, h)
+                painter.fillRect(box, QColor(232, 168, 62, 235))
+                painter.setPen(QColor(25, 20, 8))
+                painter.drawText(box, Qt.AlignCenter, self._badge)
+        finally:
+            painter.end()
 
     def _paint_sub_region(self, painter: QPainter, target: QRectF) -> None:
         iw, _ = self._image_size()
@@ -1480,7 +1510,7 @@ class DisplayWidget(QWidget):
         width = max(
             metrics.horizontalAdvance(f"{name}  ×{count}") for name, _, count in self._legend
         ) + 46
-        height = row_h * len(self._legend) + 14
+        height = row_h * (len(self._legend) + 1) + 10
         panel = QRectF(target.left() + 10, target.bottom() - height - 10, width, height)
         painter.fillRect(panel, QColor(8, 12, 18, 210))
         painter.setPen(QPen(QColor(70, 90, 115), 1))

@@ -61,7 +61,7 @@ REASON_CANVAS_ONLY = "canvas_only"  # 无元数据，只输出画布坐标（方
 
 def _decode_canvas(raw) -> np.ndarray | None:
     """把 base64 PNG 或现成数组统一成 BGR/灰度 ndarray。"""
-    if raw is None:
+    if raw is None or np is None:
         return None
     if isinstance(raw, np.ndarray):
         img = raw
@@ -85,8 +85,11 @@ def _to_gray(img) -> np.ndarray | None:
         return None
     if getattr(img, "size", 0) == 0:
         return None
-    if img.ndim == 2:
+    ndim = getattr(img, "ndim", 0)
+    if ndim == 2:
         return img
+    if ndim != 3 or img.shape[2] not in (3, 4):
+        return None
     if img.shape[2] == 4:
         img = img[:, :, :3]
     return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -115,7 +118,7 @@ def _dynamic_marker_mask(bgr: np.ndarray, valid=None) -> np.ndarray:
 
 def _terrain_parts(img, color_order: str = "BGR"):
     """返回 (清理动态标记后的灰度图, 不透明地形掩膜, 动态标记掩膜)。"""
-    if img is None or cv2 is None or getattr(img, "size", 0) == 0:
+    if img is None or cv2 is None or np is None or getattr(img, "size", 0) == 0:
         return None, None, None
     arr = np.asarray(img)
     alpha = None
@@ -165,11 +168,23 @@ class MinimapMeta:
     def __init__(self, width: float, height: float,
                  center_x: float = 0.0, center_y: float = 0.0,
                  magnification: float = 4.0, canvas=None) -> None:
-        self.width = float(width)
-        self.height = float(height)
-        self.center_x = float(center_x)
-        self.center_y = float(center_y)
-        self.magnification = float(magnification) if magnification else 4.0
+        w = float(width)
+        h = float(height)
+        if not (math.isfinite(w) and math.isfinite(h) and w > 0 and h > 0):
+            raise ValueError(f"invalid minimap size: width={width!r}, height={height!r}")
+        cx = float(center_x) if center_x is not None else 0.0
+        cy = float(center_y) if center_y is not None else 0.0
+        self.width = w
+        self.height = h
+        self.center_x = cx if math.isfinite(cx) else 0.0
+        self.center_y = cy if math.isfinite(cy) else 0.0
+        if magnification is None:
+            mag = 4.0
+        else:
+            mag = float(magnification)
+            if not math.isfinite(mag):
+                mag = 4.0
+        self.magnification = min(20.0, max(0.0, mag))
         self.canvas = _decode_canvas(canvas)
 
     @classmethod
@@ -189,15 +204,25 @@ class MinimapMeta:
             height = float(raw["height"])
         except (KeyError, TypeError, ValueError):
             return None
-        if width <= 0 or height <= 0:
+        if not (math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0):
             return None
         try:
-            cx = float(raw.get("centerX", raw.get("center_x", 0.0)) or 0.0)
-            cy = float(raw.get("centerY", raw.get("center_y", 0.0)) or 0.0)
+            raw_cx = raw.get("centerX", raw.get("center_x", 0.0))
+            raw_cy = raw.get("centerY", raw.get("center_y", 0.0))
+            cx = 0.0 if raw_cx is None else float(raw_cx)
+            cy = 0.0 if raw_cy is None else float(raw_cy)
+            if not math.isfinite(cx):
+                cx = 0.0
+            if not math.isfinite(cy):
+                cy = 0.0
         except (TypeError, ValueError):
             cx = cy = 0.0
         try:
-            mag = float(raw.get("magnification", raw.get("mag", 4.0)) or 4.0)
+            raw_mag = raw.get("magnification", raw.get("mag", 4.0))
+            mag = 4.0 if raw_mag is None else float(raw_mag)
+            if not math.isfinite(mag):
+                mag = 4.0
+            mag = min(20.0, max(0.0, mag))
         except (TypeError, ValueError):
             mag = 4.0
         canvas = raw.get("canvas") or raw.get("canvas_base64")
@@ -206,8 +231,12 @@ class MinimapMeta:
         try:
             cw = raw.get("canvas_width")
             ch = raw.get("canvas_height")
-            if cw and ch:
-                obj._canvas_size_override = (int(cw), int(ch))
+            if cw is not None and ch is not None:
+                fcw, fch = float(cw), float(ch)
+                if math.isfinite(fcw) and math.isfinite(fch):
+                    icw, ich = int(fcw), int(fch)
+                    if icw > 0 and ich > 0:
+                        obj._canvas_size_override = (icw, ich)
         except Exception:
             pass
         return obj
@@ -220,7 +249,8 @@ class MinimapMeta:
             return override
         if self.canvas is not None and getattr(self.canvas, "size", 0):
             return int(self.canvas.shape[1]), int(self.canvas.shape[0])
-        step = float(2.0 ** max(0.0, float(self.magnification)))
+        mag = min(20.0, max(0.0, float(self.magnification)))
+        step = float(2.0 ** mag)
         return (max(1, round_half_up(self.width / step)),
                 max(1, round_half_up(self.height / step)))
 
@@ -290,6 +320,16 @@ def local_to_world(meta: MinimapMeta | None,
         "visible_w": 0, "visible_h": 0,
         "need_scroll_x": False, "need_scroll_y": False,
     }
+    try:
+        lx = float(local_x)
+        ly = float(local_y)
+        vis_w_raw = float(visible_wh[0])
+        vis_h_raw = float(visible_wh[1])
+    except (TypeError, ValueError, IndexError):
+        return out
+    if not (math.isfinite(lx) and math.isfinite(ly)
+            and math.isfinite(vis_w_raw) and math.isfinite(vis_h_raw)):
+        return out
     if meta is None:
         # 方案 A：没有地图元数据时退化为纯画布坐标，供巡路闭环使用
         if stitched_off is not None:
@@ -298,25 +338,27 @@ def local_to_world(meta: MinimapMeta | None,
                 oy = float(stitched_off[1])
             except (TypeError, ValueError, IndexError):
                 return out
-            out.update(ok=True, canvas_x=ox + float(local_x),
-                       canvas_y=oy + float(local_y),
+            if not (math.isfinite(ox) and math.isfinite(oy)):
+                return out
+            out.update(ok=True, canvas_x=ox + lx,
+                       canvas_y=oy + ly,
                        offset_x=round_half_up(ox), offset_y=round_half_up(oy),
                        matched_x=True, matched_y=True,
-                       visible_w=float(visible_wh[0]),
-                       visible_h=float(visible_wh[1]),
+                       visible_w=vis_w_raw,
+                       visible_h=vis_h_raw,
                        reason=REASON_CANVAS_ONLY)
         return out
 
     cw, ch = meta.canvas_size
-    vw = max(1.0, min(float(visible_wh[0]), float(cw)))
-    vh = max(1.0, min(float(visible_wh[1]), float(ch)))
+    vw = max(1.0, min(vis_w_raw, float(cw)))
+    vh = max(1.0, min(vis_h_raw, float(ch)))
     need_x = cw > vw + SCROLL_TOL_PX
     need_y = ch > vh + SCROLL_TOL_PX
     out.update(canvas_w=cw, canvas_h=ch, visible_w=vw, visible_h=vh,
                need_scroll_x=need_x, need_scroll_y=need_y)
 
-    local_x = min(max(0.0, float(local_x)), vw)
-    local_y = min(max(0.0, float(local_y)), vh)
+    local_x = min(max(0.0, lx), vw)
+    local_y = min(max(0.0, ly), vh)
 
     offset_x = 0.0
     offset_y = 0.0
@@ -346,6 +388,8 @@ def local_to_world(meta: MinimapMeta | None,
             try:
                 _sox = float(stitched_off[0])
                 _soy = float(stitched_off[1])
+                if not (math.isfinite(_sox) and math.isfinite(_soy)):
+                    raise ValueError("non-finite stitched_off")
                 offset_x = _sox if (need_x or abs(_sox) <= 2.5) else 0.0
                 offset_y = _soy if (need_y or abs(_soy) <= 2.5) else 0.0
                 reason = REASON_STITCH
@@ -372,9 +416,9 @@ def local_to_world(meta: MinimapMeta | None,
         try:
             _sox = float(stitched_off[0])
             _soy = float(stitched_off[1])
-            if abs(_sox) <= 2.5:
+            if math.isfinite(_sox) and abs(_sox) <= 2.5:
                 offset_x = _sox
-            if abs(_soy) <= 2.5:
+            if math.isfinite(_soy) and abs(_soy) <= 2.5:
                 offset_y = _soy
         except (TypeError, ValueError, IndexError):
             pass
@@ -436,6 +480,14 @@ def snap_to_foothold(footholds, wx, wy, y_tol=140.0):
       dy = 与平台的实际垂直距离（含「黄点标记 vs 脚底」的固定偏移）
     找不到返回 None。
     """
+    try:
+        wx = float(wx)
+        wy = float(wy)
+        y_tol = float(y_tol)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(wx) and math.isfinite(wy) and math.isfinite(y_tol)) or y_tol < 0:
+        return None
     best = None
     best_d = None
     for i, f in enumerate(footholds or []):
@@ -443,6 +495,9 @@ def snap_to_foothold(footholds, wx, wy, y_tol=140.0):
             x1 = float(f["x1"]); y1 = float(f["y1"])
             x2 = float(f["x2"]); y2 = float(f["y2"])
         except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(x1) and math.isfinite(y1)
+                and math.isfinite(x2) and math.isfinite(y2)):
             continue
         lo, hi = (x1, x2) if x1 <= x2 else (x2, x1)
         if hi - lo < 1.0:

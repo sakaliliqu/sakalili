@@ -261,6 +261,7 @@ def _apply_external_key_config():
         except (TypeError, ValueError):
             pass
     for _b4f in ("fullmap_combat_enabled", "fullmap_prefer_most_mobs", "attack_mouse_enabled",
+                 "fullmap_enable_jump_grab", "fullmap_enable_rope_jump", "fullmap_enable_long_drop",
                  "normal_enable", "jc_alert_enabled", "jc_result_esc_enabled"):
         if _b4f in data:
             _b4v = data.get(_b4f)
@@ -330,6 +331,7 @@ def _apply_external_key_config():
                    "human_turn_windup_ms", "human_atk_turn_windup_ms",
                    "human_tap_hold_ms"):
         _pair_cfg(_field, 0.0, 2000.0)
+    _pair_cfg("jc_result_esc_hold_ms", 10.0, 1000.0)
     for _field, _hi in (("human_turn_overshoot_tap_ms", 200.0),
                         ("human_turn_overshoot_prob", 1.0),
                         ("realme_facing_ttl_s", 10.0),
@@ -1226,15 +1228,24 @@ def _um_mouse_tick(state) -> None:
 
 
 def _um_press_esc() -> bool:
-    """按一次 ESC（拟人化 100~200ms 随机）；失败只记日志，由调用方继续收尾。"""
+    """按一次 ESC（优先按配置 jc_result_esc_hold_ms 随机时长）；失败只记日志，由调用方继续收尾。"""
     if not CONFIG.get("jc_result_esc_enabled", True):
         return False
     key = str(CONFIG.get("jc_result_esc_key") or "esc")
-    hold_ms = _tap_hold_ms()
+    esc_hold = CONFIG.get("jc_result_esc_hold_ms")
+    if esc_hold is not None:
+        try:
+            hold_ms = max(10.0, float(_rand_ms(esc_hold)) * 1000.0)
+        except Exception:
+            hold_ms = _tap_hold_ms()
+    else:
+        hold_ms = _tap_hold_ms()
     try:
         kb.down(key)
-        sleep(hold_ms / 1000.0)
-        kb.up(key)
+        try:
+            sleep(hold_ms / 1000.0)
+        finally:
+            kb.up(key)
         _diag(f"[拟人化] ESC 按住 {hold_ms:.0f}ms（随机）")
     except Exception as exc:
         try:

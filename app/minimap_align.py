@@ -19,6 +19,8 @@
 
 from __future__ import annotations
 
+import math
+
 CLAMP_DOT_PX = 2.5        # 黄点在窗口内的位移超过它才算「在动」（面板px）
 CLAMP_DOT_SPEED_MAX = 12.0  # 黄点位移速度上限（面板px/s）：超过说明是换目标
 CLAMP_MAP_PX = 0.6        # 地图帧间位移不超过它才算「静止」（面板px）
@@ -97,14 +99,24 @@ class ScrollAligner:
         now              monotonic 时间戳（秒）
         """
         try:
-            self._win_w = float(window_canvas_wh[0])
-            self._win_h = float(window_canvas_wh[1])
-            self._canvas_w = float(canvas_wh[0])
+            win_w = float(window_canvas_wh[0])
+            win_h = float(window_canvas_wh[1])
+            canvas_w = float(canvas_wh[0])
+            now_f = float(now)
         except (TypeError, ValueError, IndexError):
             return self.result()
+        if not (math.isfinite(win_w) and math.isfinite(win_h)
+                and math.isfinite(canvas_w) and math.isfinite(now_f)):
+            return self.result()
+        self._win_w = win_w
+        self._win_h = win_h
+        self._canvas_w = canvas_w
         if box is None:
             return self.result()
-        w, h = int(box[2]), int(box[3])
+        try:
+            w, h = int(box[2]), int(box[3])
+        except (TypeError, ValueError, IndexError):
+            return self.result()
         if w <= 0 or h <= 0:
             return self.result()
         if (w, h) != self._box:
@@ -119,24 +131,41 @@ class ScrollAligner:
         self._k = self._win_w / float(w) if self._win_w > 0 else 0.0
         if stitch is not None:
             try:
-                self.offset = [float(stitch.offset[0]), float(stitch.offset[1])]
-                self.conf = float(stitch.conf)
+                ox = float(stitch.offset[0])
+                oy = float(stitch.offset[1])
+                cf = float(stitch.conf)
+                if math.isfinite(ox) and math.isfinite(oy) and math.isfinite(cf):
+                    self.offset = [ox, oy]
+                    self.conf = cf
             except (AttributeError, TypeError, ValueError, IndexError):
                 pass
         if dot_local is None:
             self._last_dot = None
+            self._samples.clear()
+            self._advance()
             return self.result()
-        cx = float(dot_local[0])
-        cy = float(dot_local[1])
+        try:
+            cx = float(dot_local[0])
+            cy = float(dot_local[1])
+        except (TypeError, ValueError, IndexError):
+            self._last_dot = None
+            self._samples.clear()
+            self._advance()
+            return self.result()
+        if not (math.isfinite(cx) and math.isfinite(cy)):
+            self._last_dot = None
+            self._samples.clear()
+            self._advance()
+            return self.result()
         if self._last_dot is not None:
             if (abs(cx - self._last_dot[0]) > CLAMP_DOT_JUMP_PX
                     or abs(cy - self._last_dot[1]) > CLAMP_DOT_JUMP_PX):
                 self._samples.clear()     # 换目标：旧样本不作贴边证据
         self._last_dot = (cx, cy)
-        self._samples.append((float(now), cx, self.offset[0]))
+        self._samples.append((now_f, cx, self.offset[0]))
         if len(self._samples) > 80:
             del self._samples[:len(self._samples) - 80]
-        self._check_clamp(now, cx, cy, w)
+        self._check_clamp(now_f, cx, cy, w)
         self._advance()
         return self.result()
 
@@ -150,16 +179,21 @@ class ScrollAligner:
             return                       # 刚锚定，留 1s 冷却，避免抖动反复重锚
         t1, cx1, ox1 = self._samples[-1]
         ref = None
-        for t0, cx0, ox0 in reversed(self._samples[:-1]):
+        ref_idx = -1
+        for idx in range(len(self._samples) - 2, -1, -1):
+            t0, cx0, ox0 = self._samples[idx]
             if t1 - t0 >= CLAMP_SPAN_S:
                 ref = (t0, cx0, ox0)
+                ref_idx = idx
                 break
         if ref is None:
-            ref = self._samples[0]
+            return
         _t0, cx0, ox0 = ref
+        win_ox = [s[2] for s in self._samples[ref_idx:]]
+        map_drift = max(win_ox) - min(win_ox) if win_ox else abs(ox1 - ox0)
         d_dot = cx1 - cx0
         span = max(1e-3, t1 - _t0)
-        if abs(d_dot) < CLAMP_DOT_PX or abs(ox1 - ox0) > CLAMP_MAP_PX:
+        if abs(d_dot) < CLAMP_DOT_PX or map_drift > CLAMP_MAP_PX:
             self.edge = 0
             return
         # 换目标（诱饵/装饰）时黄点会「瞬移」：真实走动速度 ≤ 7.8 面板px/s，
@@ -200,6 +234,7 @@ class ScrollAligner:
             self._anchor = None
             self.abs_off = None
             self.src = "rel"
+            self.edge = 0
             return
         self.abs_off = min(max(0.0, abs_now), limit)
         self.src = "clamp"

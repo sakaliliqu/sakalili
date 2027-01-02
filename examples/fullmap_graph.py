@@ -114,7 +114,7 @@ TELEPORT_DISTANCE_PX = 150.0
 
 def normalize_map_id(map_id) -> str:
     """归一化地图 ID（去除纯数字前导零，如 '000040001' -> '40001'）。"""
-    s = str(map_id or "").strip()
+    s = "" if map_id is None else str(map_id).strip()
     if s.isdigit():
         return str(int(s))
     return s
@@ -145,7 +145,7 @@ def _same_map_id(a, b) -> bool:
 
 def map_id_filename_candidates(map_id) -> List[str]:
     """同时兼容旧格式 '<id>.json' 与 sakaliliqu/map 的 9 位零填充 '<id:09d>.json'。"""
-    s = str(map_id or "").strip()
+    s = "" if map_id is None else str(map_id).strip()
     if not s:
         return []
     out: List[str] = [f"{s}.json"]
@@ -270,6 +270,8 @@ class PlatformNode:
     def surface_y_at(self, x: float) -> float:
         """平台在指定 X 处的精确表面高度（斜坡/台阶局部插值）。"""
         cand: List[float] = []
+        nearest_dx: Optional[float] = None
+        nearest_y: Optional[float] = None
         for ln in self.raw_lines:
             x1, y1 = float(ln["x1"]), float(ln["y1"])
             x2, y2 = float(ln["x2"]), float(ln["y2"])
@@ -278,8 +280,16 @@ class PlatformNode:
                 continue
             if min(x1, x2) <= x <= max(x1, x2):
                 cand.append(y1 + (x - x1) / dx * (y2 - y1))
+            else:
+                for ex, ey in ((x1, y1), (x2, y2)):
+                    ed = abs(x - ex)
+                    if nearest_dx is None or ed < nearest_dx:
+                        nearest_dx = ed
+                        nearest_y = ey
         if cand:
             return min(cand, key=lambda v: abs(v - self.y))
+        if nearest_y is not None:
+            return float(nearest_y)
         return float(self.y)
 
     def forbids_fall_down_at(self, x: float) -> bool:
@@ -477,7 +487,9 @@ class PlatformGraph:
             return (int(round(cost * 100)), ropes, hops)
 
         def _state_key(pid: int, x: Optional[float]) -> Tuple[int, Optional[int]]:
-            return (pid, int(round(x / bkt)) if x is not None else None)
+            if x is None or not math.isfinite(x):
+                return (pid, None)
+            return (pid, int(round(x / bkt)))
 
         start_m = _metric(0.0, 0, 0)
         start_k = _state_key(start_pid, sx)
@@ -506,6 +518,10 @@ class PlatformGraph:
                     if pen < 0.0:
                         pen = 0.0
                 entry_x, exit_x = self._edge_entry_exit_x(e, cur_x)
+                if entry_x is not None and not math.isfinite(entry_x):
+                    entry_x = None
+                if exit_x is not None and not math.isfinite(exit_x):
+                    exit_x = None
                 walk_t = (abs(entry_x - cur_x) / spd
                           if (cur_x is not None and entry_x is not None) else 0.0)
                 nc = cost + walk_t + e.cost + pen
@@ -592,7 +608,17 @@ class PlatformGraph:
                 continue
             if pi in self.nodes and pi not in pids:
                 pids.append(pi)
+        start_id: Optional[int] = None
+        if start_pid is not None:
+            try:
+                cand = int(start_pid)
+                if cand in pids:
+                    start_id = cand
+            except (TypeError, ValueError):
+                start_id = None
         if len(pids) <= 2:
+            if len(pids) == 2 and start_id is not None and pids[0] != start_id:
+                return [pids[1], pids[0]]
             return pids
         # 预计算全对真实耗时矩阵（以各平台中心为代表起点）
         INF = 1e9
@@ -623,8 +649,8 @@ class PlatformGraph:
                 rem.remove(nxt)
             return tour
 
-        if start_pid is not None and int(start_pid) in pids:
-            best_order = _nn_from(int(start_pid))
+        if start_id is not None:
+            best_order = _nn_from(start_id)
         else:
             best_order = min((_nn_from(s) for s in pids), key=_tour_cost)
 
@@ -929,9 +955,9 @@ class PlatformGraphBuilder:
         raw = self._extract_footholds(map_data)
         chains = self._chain_footholds(raw)
         nodes = self._merge_chains(chains)
+        nodes = self._merge_platform_pairs(nodes, map_id)
         if self.merge_short_platforms:
             nodes = self._merge_short_platforms(nodes)
-        nodes = self._merge_platform_pairs(nodes, map_id)
         self._assign_layers(nodes)
         has_life_data, mob_rate = self._bind_life_mobs(nodes, map_data)
         ladders = self._build_ladders(self._extract_ladders(map_data), nodes)
@@ -1099,10 +1125,15 @@ class PlatformGraphBuilder:
             if not isinstance(f, dict) or _as_bool(f.get("is_wall")):
                 continue
             try:
-                if abs(float(f["x2"]) - float(f["x1"])) < 2.0:
-                    continue                     # 垂直墙体，不可站立
+                x1, y1 = float(f["x1"]), float(f["y1"])
+                x2, y2 = float(f["x2"]), float(f["y2"])
             except (KeyError, TypeError, ValueError):
                 continue
+            if not (math.isfinite(x1) and math.isfinite(y1)
+                    and math.isfinite(x2) and math.isfinite(y2)):
+                continue
+            if abs(x2 - x1) < 2.0:
+                continue                     # 垂直墙体，不可站立
             out.append([f])
         return out
 
@@ -1297,11 +1328,16 @@ class PlatformGraphBuilder:
         out: List[LadderRopeNode] = []
         for i, ld in enumerate(raw_ladders):
             try:
-                x = int(ld["x"])
-                top = int(min(ld["y1"], ld["y2"]))
-                bot = int(max(ld["y1"], ld["y2"]))
+                fx = float(ld["x"])
+                fy1 = float(ld["y1"])
+                fy2 = float(ld["y2"])
             except (KeyError, TypeError, ValueError):
                 continue
+            if not (math.isfinite(fx) and math.isfinite(fy1) and math.isfinite(fy2)):
+                continue
+            x = int(round(fx))
+            top = int(round(min(fy1, fy2)))
+            bot = int(round(max(fy1, fy2)))
             is_lad = _as_bool(ld.get("l")) if "l" in ld else (str(ld.get("kind", "")).lower() == "ladder")
             node = LadderRopeNode(id=i + 1, x=x, y1=top, y2=bot,
                                   is_ladder=is_lad)
@@ -1380,6 +1416,9 @@ class PlatformGraphBuilder:
         c_coef = source_y - y_at_launch
         for t in self._quadratic_roots(a_coef, b_coef, c_coef):
             if apex_t - 1e-6 <= t <= JUMP_MAX_AIR_S + 1e-6:
+                # 必须从斜坡上方落到斜坡表面（相对法向速度向下 > 0），拒绝从下往上穿斜坡
+                if (JUMP_VY0 + JUMP_G * t - direction * JUMP_VX * slope) <= 0.0:
+                    continue
                 lx = launch_x + direction * JUMP_VX * min(t, JUMP_MAX_AIR_S)
                 if safe_lo - 1e-6 <= lx <= safe_hi + 1e-6:
                     ly = self._line_y(target_line, lx)
@@ -1539,9 +1578,7 @@ class PlatformGraphBuilder:
 
     def _natural_drop_edge(self, a: PlatformNode, b: PlatformNode,
                            nodes: List[PlatformNode], direction: int) -> Optional[PlatformEdge]:
-        ddy = b.y - a.y
-        if ddy < DOWN_JUMP_MIN_DY:
-            return None
+        edge_x = float(a.x_max) if direction > 0 else float(a.x_min)
         exit_x = a.x_max + 4.0 if direction > 0 else a.x_min - 4.0
         if direction > 0 and b.x_max < exit_x:
             return None
@@ -1560,10 +1597,15 @@ class PlatformGraphBuilder:
                 return None
             landing_x = min(safe_hi, exit_x)
             distance = exit_x - landing_x
+        src_y = float(a.surface_y_at(edge_x))
+        tgt_y = float(b.surface_y_at(landing_x))
+        ddy = tgt_y - src_y
+        if ddy < DOWN_JUMP_MIN_DY:
+            return None
         fall = natural_fall_time(ddy)
         if distance > MOVE_SPEED_PX_S * fall + 16.0:
             return None
-        blocked = self._blocked(exit_x, a.y, b.y, nodes, a.id, b.id)
+        blocked = self._blocked(exit_x, src_y, tgt_y, nodes, a.id, b.id)
         if blocked:
             # 文档 04 §4.4：仅深层自然下落被截获时，改试抛物线长落差跳。
             if ddy > 300:
@@ -1571,15 +1613,14 @@ class PlatformGraphBuilder:
             return None
         action = ACT_WALK_RIGHT_DROP if direction > 0 else ACT_WALK_LEFT_DROP
         side = "右" if direction > 0 else "左"
-        target_y = b.surface_y_at(landing_x)
         return PlatformEdge(
             from_id=a.id, to_id=b.id, action=action,
             cost=WALK_DROP_BASE_COST + fall, trigger_x=exit_x,
             trigger_x_range=(exit_x, exit_x), takeoff_x=exit_x,
-            takeoff_x_range=(exit_x, exit_x), takeoff_y=float(a.y),
+            takeoff_x_range=(exit_x, exit_x), takeoff_y=src_y,
             landing_x=landing_x, landing_x_range=(landing_x, landing_x),
-            target_y=target_y,
-            description=f"下走{side} P{a.id}->P{b.id} dy={ddy} fall={fall:.3f}s")
+            target_y=tgt_y,
+            description=f"下走{side} P{a.id}->P{b.id} dy={ddy:.0f} fall={fall:.3f}s")
 
     def _jump_grab_edge(self, a: PlatformNode, ld: LadderRopeNode,
                         nodes: Optional[List[PlatformNode]] = None) -> Optional[PlatformEdge]:
@@ -1807,12 +1848,22 @@ class PlatformGraphBuilder:
     def _build_edges(self, nodes: List[PlatformNode],
                      ladders: List[LadderRopeNode]) -> List[PlatformEdge]:
         edges: List[PlatformEdge] = []
+        walk_sides: Dict[int, set] = defaultdict(set)
+        walk_pairs: Dict[Tuple[int, int], int] = {}
+        for a in nodes:
+            for b in nodes:
+                if a.id == b.id:
+                    continue
+                side = self._walk_touch_side(a, b)
+                if side is not None:
+                    walk_sides[a.id].add(side)
+                    walk_pairs[(a.id, b.id)] = side
         for a in nodes:
             for b in nodes:
                 if a.id == b.id:
                     continue
                 # 平台端头与斜坡端点首尾相接 → 直接走过去，不建跳/下跳边
-                walk_side = self._walk_touch_side(a, b)
+                walk_side = walk_pairs.get((a.id, b.id))
                 if walk_side is not None:
                     edges.append(self._walk_edge(a, b, walk_side))
                     continue
@@ -1836,15 +1887,17 @@ class PlatformGraphBuilder:
                         # 起跳窗口内被第三方平台挡住的 x 段挖除，最长剩余段 ≥20px
                         # 才建边，否则跳起会撞头、动作白失败一次。
                         span = self._up_jump_clear_span(
-                            xs, xe, a.y, b.y, nodes, a.id, b.id)
+                            xs, xe, a.y, b.y, nodes, a.id, b.id,
+                            bottom_node=a, top_node=b)
                         if span is not None:
                             xs, xe = span
+                            mid_x = (xs + xe) / 2.0
                             edges.append(PlatformEdge(
                                 from_id=a.id, to_id=b.id, action=ACT_JUMP_UP,
                                 cost=JUMP_UP_BASE_COST + dy / 400.0,
                                 trigger_x_range=(xs, xe),
-                                landing_x=(xs + xe) / 2.0,
-                                target_y=b.y,
+                                landing_x=mid_x,
+                                target_y=b.surface_y_at(mid_x),
                                 description=(f"上跳 P{a.id}->P{b.id} dy={dy:.0f} "
                                              f"窗口[{xs:.0f},{xe:.0f}]")))
 
@@ -1857,7 +1910,8 @@ class PlatformGraphBuilder:
                         xe = overlap_hi - SAFE_MARGIN
                         clear = self._up_jump_clear_span(
                             xs, xe, b.y, a.y, nodes, a.id, b.id,
-                            src_node=a, check_forbid_fall_down=True)
+                            src_node=a, check_forbid_fall_down=True,
+                            bottom_node=b, top_node=a)
                         if clear is not None:
                             cxs, cxe = clear
                             center = 0.5 * (b.x_min + b.x_max)
@@ -1871,11 +1925,12 @@ class PlatformGraphBuilder:
                                 target_y=b.surface_y_at(trigger_x),
                                 description=(f"下跳 P{a.id}->P{b.id} dy={ddy:.0f} "
                                              f"窗口[{cxs:.0f},{cxe:.0f}]")))
-                if ddy >= DOWN_JUMP_MIN_DY:
-                    for direction in (1, -1):
-                        edge = self._natural_drop_edge(a, b, nodes, direction)
-                        if edge is not None:
-                            edges.append(edge)
+                for direction in (1, -1):
+                    if direction in walk_sides[a.id]:
+                        continue
+                    edge = self._natural_drop_edge(a, b, nodes, direction)
+                    if edge is not None:
+                        edges.append(edge)
 
         for ld in ladders:
             bid, tid = ld.bottom_platform_id, ld.top_platform_id
@@ -1914,7 +1969,9 @@ class PlatformGraphBuilder:
                             y_top: float, nodes: List[PlatformNode],
                             src_id: int, tgt_id: int,
                             src_node: Optional[PlatformNode] = None,
-                            check_forbid_fall_down: bool = False):
+                            check_forbid_fall_down: bool = False,
+                            bottom_node: Optional[PlatformNode] = None,
+                            top_node: Optional[PlatformNode] = None):
         """上/下跳窗口 [xs, xe] 内挖除被中间层平台遮挡（或 forbidFallDown）的 x，返回最长连续剩余段。
 
         y_top/y_bottom 语义与 _blocked 一致（y 值小 = 高）：y_top=b.y（目标面）、
@@ -1934,7 +1991,9 @@ class PlatformGraphBuilder:
         run_lo = run_hi = None
         for i in range(n + 1):
             x = lo + (hi - lo) * i / n
-            blocked = self._blocked(x, y_top, y_bottom, nodes, src_id, tgt_id)
+            yt = top_node.surface_y_at(x) if top_node is not None else y_top
+            yb = bottom_node.surface_y_at(x) if bottom_node is not None else y_bottom
+            blocked = self._blocked(x, yt, yb, nodes, src_id, tgt_id)
             if not blocked and check_forbid_fall_down and src_node is not None:
                 blocked = src_node.forbids_fall_down_at(x)
             if blocked:
@@ -1969,10 +2028,10 @@ class WorldRoutePlanner:
                  source_platform_id: Optional[int] = None) -> Optional[WorldPortalEdge]:
         if PlatformGraphBuilder._portal_type(source_portal) != 2:
             return None
-        source_id = str(source_map)
-        if target_map in (None, 999999999, "999999999", ""):
+        source_id = normalize_map_id(source_map)
+        target_id = normalize_map_id(target_map)
+        if not source_id or not target_id or target_id == "999999999":
             return None
-        target_id = str(target_map)
         if source_id == target_id:
             return None
         edge = WorldPortalEdge(source_id, target_id, dict(source_portal),
@@ -1994,7 +2053,10 @@ class WorldRoutePlanner:
                           node.id if node is not None else None)
 
     def find_path(self, start_map, target_map) -> Optional[List[WorldPortalEdge]]:
-        start, target = str(start_map), str(target_map)
+        start = normalize_map_id(start_map)
+        target = normalize_map_id(target_map)
+        if not start or not target or target == "999999999":
+            return None
         if start == target:
             return []
         open_set = [(0, 0, start, [])]

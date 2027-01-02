@@ -17,6 +17,7 @@
 - 不再绘制地图 JSON 拓扑（手绘美术与 foothold 几何不同源，位置对不上）。
 """
 
+import math
 import os
 import sys
 import time
@@ -231,6 +232,8 @@ class FullmapCanvasPanel(QWidget):
                 self._ref_origin = (float(origin[0]), float(origin[1]))
             except (TypeError, ValueError, IndexError):
                 self._ref_origin = (0.0, 0.0)
+        else:
+            self._ref_origin = (0.0, 0.0)
         self._redraw()
 
     def _ref_ok(self) -> bool:
@@ -256,22 +259,36 @@ class FullmapCanvasPanel(QWidget):
         if box is not None and scroll_off is not None and frame is not None:
             try:
                 x, y, w, h = (int(v) for v in box)
-                crop = frame[y:y + h, x:x + w]
-                if crop.size:
-                    # 有参考图时不再累积拼接：参考图本身就是整幅美术，再叠历史帧
-                    # 只会把重影糊上去（偏移有亚像素误差时尤其明显）。
-                    _has_ref = self._ref_ok()
-                    if not _has_ref:
-                        self._paste(crop, scroll_off, now)
-                    # 记录当前小地图窗口（canvas 坐标），作为「与底图对应」的视口
-                    self._win_rect = (float(scroll_off[0]), float(scroll_off[1]),
-                                      int(w), int(h))
-                    # 仅无参考图且临近重绘节拍时缓存原始窗口图，省掉 60Hz 无效整块 copy
-                    if not _has_ref and (self._win_img is None or now - self._last_draw_at >= _FEED_MIN_INTERVAL):
-                        self._win_img = crop.copy()
+                sox, soy = float(scroll_off[0]), float(scroll_off[1])
+                fh, fw = frame.shape[:2]
+                if math.isfinite(sox) and math.isfinite(soy) and w > 0 and h > 0 and fw > 0 and fh > 0:
+                    cx0 = max(0, min(x, fw))
+                    cy0 = max(0, min(y, fh))
+                    cx1 = max(cx0, min(x + w, fw))
+                    cy1 = max(cy0, min(y + h, fh))
+                    crop = frame[cy0:cy1, cx0:cx1]
+                    cw_c, ch_c = cx1 - cx0, cy1 - cy0
+                    if crop.size and cw_c > 0 and ch_c > 0:
+                        # 先记录当前小地图窗口尺寸，再用 _ref_ok() 判定参考图是否匹配
+                        self._win_rect = (sox, soy, int(cw_c), int(ch_c))
+                        # 有参考图时不再累积拼接：参考图本身就是整幅美术，再叠历史帧
+                        # 只会把重影糊上去（偏移有亚像素误差时尤其明显）。
+                        _has_ref = self._ref_ok()
+                        if not _has_ref:
+                            self._paste(crop, (sox, soy), now)
+                        # 仅无参考图且临近重绘节拍时缓存原始窗口图，省掉 60Hz 无效整块 copy
+                        if not _has_ref and (self._win_img is None or now - self._last_draw_at >= _FEED_MIN_INTERVAL):
+                            self._win_img = crop.copy()
             except Exception:
                 pass
-        _new_dot = (tuple(float(v) for v in canvas_pos) if canvas_pos else None)
+        _new_dot = None
+        if canvas_pos:
+            try:
+                dx, dy = float(canvas_pos[0]), float(canvas_pos[1])
+                if math.isfinite(dx) and math.isfinite(dy):
+                    _new_dot = (dx, dy)
+            except (TypeError, ValueError, IndexError):
+                _new_dot = None
         self._dot_canvas = _new_dot
         # 仅画布面板可见时刷新状态行与重绘，切到其他标签页时避免无意义 Qt 渲染
         self._cur_pid = platform_id
@@ -373,9 +390,15 @@ class FullmapCanvasPanel(QWidget):
         小地图滚动时窗口矩形跟着平移。没有参考图才退回旧的累积缓冲视口。
         """
         ref = self._ref_img if self._ref_ok() else None
+        has_topo_overlay = bool(self._topo) and (
+            self._topo_visible
+            or self._mobs_visible
+            or bool(self._patrol_path)
+            or self._patrol_target_pid is not None
+        )
         if (ref is None and self._used is None and self._dot_canvas is None
                 and self._win_img is None
-                and not (self._topo_visible and self._topo)):
+                and not has_topo_overlay):
             return
         if ref is not None:
             bh, bw = ref.shape[:2]
@@ -385,31 +408,45 @@ class FullmapCanvasPanel(QWidget):
             win = None
         else:
             # 视口：以「当前小地图窗口」为视口；还没有窗口（未进入巡路）
-            # 才退回已用区域。
+            # 才退回已用区域或拓扑边界。
             win = None
             if self._win_rect is not None:
                 wr = self._win_rect
                 win = (self._origin[0] + int(round(wr[0])),
                        self._origin[1] + int(round(wr[1])),
                        int(wr[2]), int(wr[3]))
-            if win is not None:
-                pts = [win[0], win[1], win[0] + win[2], win[1] + win[3]]
-                margin = 0
+            if win is not None and self._win_img is not None:
+                # 直接渲染 _win_img 时不再按 _buf.shape 裁切视口，避免偏移越界丢帧
+                x0, y0 = win[0], win[1]
+                x1, y1 = win[0] + win[2], win[1] + win[3]
             else:
-                margin = 24
-                pts = []
-                if self._used is not None:
-                    pts += [self._used[0], self._used[1],
-                            self._used[2], self._used[3]]
-                if self._dot_canvas is not None:
-                    pts += [self._origin[0] + self._dot_canvas[0],
-                            self._origin[1] + self._dot_canvas[1]]
-            if not pts:
-                return
-            x0 = max(0, int(min(pts[0::2]) - margin))
-            y0 = max(0, int(min(pts[1::2]) - margin))
-            x1 = min(self._buf.shape[1], int(max(pts[0::2]) + margin))
-            y1 = min(self._buf.shape[0], int(max(pts[1::2]) + margin))
+                if win is not None:
+                    pts = [win[0], win[1], win[0] + win[2], win[1] + win[3]]
+                    margin = 0
+                else:
+                    margin = 24
+                    pts = []
+                    if self._used is not None:
+                        pts += [self._used[0], self._used[1],
+                                self._used[2], self._used[3]]
+                    if self._dot_canvas is not None:
+                        pts += [self._origin[0] + self._dot_canvas[0],
+                                self._origin[1] + self._dot_canvas[1]]
+                    if not pts and self._topo:
+                        for nd in self._topo.get("nodes") or ():
+                            try:
+                                pts += [self._origin[0] + float(nd["x_min"]),
+                                        self._origin[1] + float(nd["y"]),
+                                        self._origin[0] + float(nd["x_max"]),
+                                        self._origin[1] + float(nd["y"])]
+                            except (KeyError, TypeError, ValueError):
+                                continue
+                if not pts:
+                    return
+                x0 = max(0, int(min(pts[0::2]) - margin))
+                y0 = max(0, int(min(pts[1::2]) - margin))
+                x1 = min(self._buf.shape[1], int(max(pts[0::2]) + margin))
+                y1 = min(self._buf.shape[0], int(max(pts[1::2]) + margin))
             bx, by = self._origin
         if x1 <= x0 or y1 <= y0:
             return
@@ -426,42 +463,45 @@ class FullmapCanvasPanel(QWidget):
         view = QImage(vw, vh, QImage.Format_RGB888)
         view.fill(QColor(18, 18, 18))
         p = QPainter(view)
-        p.setRenderHint(QPainter.SmoothPixmapTransform)
-        p.setRenderHint(QPainter.Antialiasing)
-        if self._map_visible:
-            if ref is not None:
-                roi = np.ascontiguousarray(ref)
-            elif win is not None and self._win_img is not None:
-                roi = np.ascontiguousarray(self._win_img)
-            else:
-                roi = np.ascontiguousarray(self._buf[y0:y1, x0:x1])
-            img = QImage(roi.data, roi.shape[1], roi.shape[0],
-                         roi.shape[1] * 3, QImage.Format_RGB888).copy()
-            p.drawImage(QRectF(off_x, off_y, dw, dh), img)
-        if ref is not None and self._win_rect is not None:
-            # 当前小地图窗口：整幅参考图上「正在看的那一段」
-            # wr 是 canvas 面板坐标，要加上 origin 才落到参考图坐标上
-            wr = self._win_rect
-            rx = (float(wr[0]) + bx - x0) * scale + off_x
-            ry = (float(wr[1]) + by - y0) * scale + off_y
-            rw = max(1.0, float(wr[2]) * scale)
-            rh = max(1.0, float(wr[3]) * scale)
-            p.setPen(QPen(QColor(90, 200, 255), 1.4))
-            p.setBrush(QColor(90, 200, 255, 26))
-            p.drawRect(QRectF(rx, ry, rw, rh))
-        if self._topo_visible and self._topo:
-            self._draw_topology(p, x0, y0, scale, off_x, off_y, bx, by)
-        if self._dot_canvas is not None:
-            dx = (bx + self._dot_canvas[0] - x0) * scale + off_x
-            dy = (by + self._dot_canvas[1] - y0) * scale + off_y
-            r = max(3.0, 1.8 * scale)
-            p.setPen(QPen(QColor(255, 255, 255), 1))
-            p.setBrush(QColor(255, 225, 0))
-            p.drawEllipse(QPointF(dx, dy), r, r)
-            p.setPen(QPen(QColor(255, 225, 0, 180), 1))
-            p.setBrush(Qt.NoBrush)
-            p.drawEllipse(QPointF(dx, dy), r + 4.0, r + 4.0)
-        p.end()
+        try:
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.setRenderHint(QPainter.Antialiasing)
+            if self._map_visible:
+                if ref is not None:
+                    roi = np.ascontiguousarray(ref)
+                elif win is not None and self._win_img is not None:
+                    roi = np.ascontiguousarray(self._win_img)
+                else:
+                    roi = np.ascontiguousarray(self._buf[y0:y1, x0:x1])
+                if roi.ndim == 3 and roi.shape[2] == 3 and roi.shape[0] > 0 and roi.shape[1] > 0:
+                    img = QImage(roi.data, roi.shape[1], roi.shape[0],
+                                 roi.shape[1] * 3, QImage.Format_RGB888).copy()
+                    p.drawImage(QRectF(off_x, off_y, dw, dh), img)
+            if ref is not None and self._win_rect is not None:
+                # 当前小地图窗口：整幅参考图上「正在看的那一段」
+                # wr 是 canvas 面板坐标，要加上 origin 才落到参考图坐标上
+                wr = self._win_rect
+                rx = (float(wr[0]) + bx - x0) * scale + off_x
+                ry = (float(wr[1]) + by - y0) * scale + off_y
+                rw = max(1.0, float(wr[2]) * scale)
+                rh = max(1.0, float(wr[3]) * scale)
+                p.setPen(QPen(QColor(90, 200, 255), 1.4))
+                p.setBrush(QColor(90, 200, 255, 26))
+                p.drawRect(QRectF(rx, ry, rw, rh))
+            if has_topo_overlay:
+                self._draw_topology(p, x0, y0, scale, off_x, off_y, bx, by)
+            if self._dot_canvas is not None:
+                dx = (bx + self._dot_canvas[0] - x0) * scale + off_x
+                dy = (by + self._dot_canvas[1] - y0) * scale + off_y
+                r = max(3.0, 1.8 * scale)
+                p.setPen(QPen(QColor(255, 255, 255), 1))
+                p.setBrush(QColor(255, 225, 0))
+                p.drawEllipse(QPointF(dx, dy), r, r)
+                p.setPen(QPen(QColor(255, 225, 0, 180), 1))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(QPointF(dx, dy), r + 4.0, r + 4.0)
+        finally:
+            p.end()
         self.view_label.setPixmap(QPixmap.fromImage(view))
 
     # ------------------------------------------------------------------ #
@@ -484,41 +524,42 @@ class FullmapCanvasPanel(QWidget):
             return QPointF((float(x) + bx - ox) * scale + off_x,
                            (float(y) + by - oy) * scale + off_y)
 
-        # 1) 梯 / 绳（细竖线，放底层）+ 编号：绳 R<id>（紫）、梯 L<id>（蓝）
-        for idx, ld in enumerate(topo.get("ladders") or ()):
-            is_lad = bool(ld.get("is_ladder"))
-            col = _COL_LADDER if is_lad else _COL_ROPE
-            p.setPen(QPen(col, 1.6))
-            a = to_view(ld["x"], ld["y1"])
-            b = to_view(ld["x"], ld["y2"])
-            p.drawLine(a, b)
-            try:
-                lid = int(ld.get("id", idx + 1))
-            except (TypeError, ValueError):
-                lid = idx + 1
-            mid = QPointF(a.x() + 3, (a.y() + b.y()) * 0.5 + 3)
-            p.drawText(mid, ("L%d" if is_lad else "R%d") % lid)
-
-        # 2) 平台线（有 foothold 原始折线画折线，否则画水平段；无刷怪点平台灰化显示）
         has_life = bool(topo.get("has_life_data", False))
-        for nd in topo.get("nodes") or ():
-            is_cur = (cur_pid is not None and int(nd["id"]) == int(cur_pid))
-            sp_cnt = int(nd.get("spawn_count", 0) or 0)
-            is_empty = has_life and sp_cnt <= 0
-            if is_cur:
-                pen_col, pen_w = _COL_PLATFORM_CUR, 3.0
-            elif is_empty:
-                pen_col, pen_w = _COL_PLATFORM_EMPTY, 1.2
-            else:
-                pen_col, pen_w = _COL_PLATFORM, 1.6
-            p.setPen(QPen(pen_col, pen_w))
-            lines = nd.get("lines") or []
-            if lines:
-                for (lx1, ly1, lx2, ly2) in lines:
-                    p.drawLine(to_view(lx1, ly1), to_view(lx2, ly2))
-            else:
-                p.drawLine(to_view(nd["x_min"], nd["y"]),
-                           to_view(nd["x_max"], nd["y"]))
+        if self._topo_visible:
+            # 1) 梯 / 绳（细竖线，放底层）+ 编号：绳 R<id>（紫）、梯 L<id>（蓝）
+            for idx, ld in enumerate(topo.get("ladders") or ()):
+                is_lad = bool(ld.get("is_ladder"))
+                col = _COL_LADDER if is_lad else _COL_ROPE
+                p.setPen(QPen(col, 1.6))
+                a = to_view(ld["x"], ld["y1"])
+                b = to_view(ld["x"], ld["y2"])
+                p.drawLine(a, b)
+                try:
+                    lid = int(ld.get("id", idx + 1))
+                except (TypeError, ValueError):
+                    lid = idx + 1
+                mid = QPointF(a.x() + 3, (a.y() + b.y()) * 0.5 + 3)
+                p.drawText(mid, ("L%d" if is_lad else "R%d") % lid)
+
+            # 2) 平台线（有 foothold 原始折线画折线，否则画水平段；无刷怪点平台灰化显示）
+            for nd in topo.get("nodes") or ():
+                is_cur = (cur_pid is not None and int(nd["id"]) == int(cur_pid))
+                sp_cnt = int(nd.get("spawn_count", 0) or 0)
+                is_empty = has_life and sp_cnt <= 0
+                if is_cur:
+                    pen_col, pen_w = _COL_PLATFORM_CUR, 3.0
+                elif is_empty:
+                    pen_col, pen_w = _COL_PLATFORM_EMPTY, 1.2
+                else:
+                    pen_col, pen_w = _COL_PLATFORM, 1.6
+                p.setPen(QPen(pen_col, pen_w))
+                lines = nd.get("lines") or []
+                if lines:
+                    for (lx1, ly1, lx2, ly2) in lines:
+                        p.drawLine(to_view(lx1, ly1), to_view(lx2, ly2))
+                else:
+                    p.drawLine(to_view(nd["x_min"], nd["y"]),
+                               to_view(nd["x_max"], nd["y"]))
 
         # 2.5) 静态刷怪点（浅紫空心圈，来自 sakaliliqu/map 的 life.mobs）
         if self._mobs_visible:
@@ -580,17 +621,18 @@ class FullmapCanvasPanel(QWidget):
                         continue
 
         # 4) P 编号（最后画，压在线上层；含静态刷怪数据时附带怪数 P16·5）
-        for nd in topo.get("nodes") or ():
-            is_cur = (cur_pid is not None and int(nd["id"]) == int(cur_pid))
-            sp_cnt = int(nd.get("spawn_count", 0) or 0)
-            is_empty = has_life and sp_cnt <= 0
-            mid = to_view(0.5 * (nd["x_min"] + nd["x_max"]), nd["y"])
-            if is_cur:
-                txt_col = _COL_PLATFORM_CUR
-            elif is_empty:
-                txt_col = QColor(150, 158, 168)
-            else:
-                txt_col = QColor(255, 240, 150)
-            p.setPen(QPen(txt_col))
-            lbl = ("P%d·%d" % (int(nd["id"]), sp_cnt)) if (has_life and sp_cnt > 0) else ("P%d" % int(nd["id"]))
-            p.drawText(mid + QPointF(-8, -3), lbl)
+        if self._topo_visible:
+            for nd in topo.get("nodes") or ():
+                is_cur = (cur_pid is not None and int(nd["id"]) == int(cur_pid))
+                sp_cnt = int(nd.get("spawn_count", 0) or 0)
+                is_empty = has_life and sp_cnt <= 0
+                mid = to_view(0.5 * (nd["x_min"] + nd["x_max"]), nd["y"])
+                if is_cur:
+                    txt_col = _COL_PLATFORM_CUR
+                elif is_empty:
+                    txt_col = QColor(150, 158, 168)
+                else:
+                    txt_col = QColor(255, 240, 150)
+                p.setPen(QPen(txt_col))
+                lbl = ("P%d·%d" % (int(nd["id"]), sp_cnt)) if (has_life and sp_cnt > 0) else ("P%d" % int(nd["id"]))
+                p.drawText(mid + QPointF(-8, -3), lbl)

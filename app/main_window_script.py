@@ -542,7 +542,7 @@ class MainWindowScriptMixin:
         threading.Thread(target=_run, daemon=True, name="lie-beep").start()
 
     def _on_lie_detected(self, res: dict) -> None:
-        if not isinstance(res, dict):
+        if getattr(self, "_closing", False) or not isinstance(res, dict):
             return
         self._lie_last_result = res
         cost_ms = float(res.get("cost_ms", 0.0) or 0.0)
@@ -631,7 +631,7 @@ class MainWindowScriptMixin:
             self._notify_ugp1_async(f"⚠ 检测到{label}（{act_txt}）", "[测谎检测]")
 
     def _on_vital_ocr_updated(self, result) -> None:
-        if not isinstance(result, dict):
+        if getattr(self, "_closing", False) or not isinstance(result, dict):
             return
         if not self._potion_enabled():
             return
@@ -1033,6 +1033,8 @@ class MainWindowScriptMixin:
         self._run_script()
 
     def _on_script_done(self, path: str, ok: bool, message: str) -> None:
+        if getattr(self, "_closing", False):
+            return
         self._log_script(f"[脚本] 结束: {message}")
         # 脚本被强杀/异常退出时它可能来不及发 KU：延迟在后台补发一轮。
         # 停止按钮/F12 已经排好"复用句柄、末尾只关一次"的补发，这里不再排，

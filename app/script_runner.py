@@ -285,12 +285,12 @@ class _KeyboardAPI:
             if a_down:
                 try:
                     self._api._core.key_up("a")
-                except Exception:
+                except (Exception, PhysicalOutputLost):
                     pass
             if ctrl_down:
                 try:
                     self._api._core.key_up("ctrl")
-                except Exception:
+                except (Exception, PhysicalOutputLost):
                     pass
         self._api.sleep(0.045)
         iv = max(0.0, float(interval))
@@ -338,9 +338,10 @@ class _InputStateAPI:
 
     def wait_for_key(self, key: str | None = None, timeout: float = 10.0) -> str | None:
         """阻塞等待某个键按下；key=None 表示任意键。超时返回 None。"""
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + max(0.0, float(timeout))
         wanted = key.lower() if key else None
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
+            self._api.check_stop()
             for ev in self.poll_events():
                 if ev["type"] == "key_down" and (wanted is None or ev["key"] == wanted):
                     return ev["key"]
@@ -348,8 +349,9 @@ class _InputStateAPI:
         return None
 
     def wait_for_click(self, button: str | None = None, timeout: float = 10.0) -> dict | None:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while time.monotonic() < deadline:
+            self._api.check_stop()
             for ev in self.poll_events():
                 if ev["type"] == "mouse_down" and (button is None or ev["button"] == button):
                     return ev
@@ -409,13 +411,14 @@ class ScriptRunner:
             # 真正兜底的是子进程里显式 reconfigure；这里保留是为了源码运行时也一致。
             env["PYTHONUTF8"] = "1"
             # 后台注入后端会把按住的键写到这个文件；父进程停止时据此补 up。
-            self._held_file = os.path.join(
+            held_file = os.path.join(
                 tempfile.gettempdir(),
-                f"ysd_held_{os.getpid()}_{int(time.time() * 1000)}.json")
-            self._remove_held_file()
-            env["YSD_HELD_FILE"] = self._held_file
+                f"ysd_held_{os.getpid()}_{time.time_ns()}.json")
+            self._held_file = held_file
+            self._remove_held_file(held_file)
+            env["YSD_HELD_FILE"] = held_file
 
-            run = {"stopped": False}
+            run = {"stopped": False, "held_file": held_file, "releasing": False}
             self._run = run
             self._path = path
             self._monitor.drain()  # 丢掉历史事件，避免脚本一启动误读旧按键
@@ -481,23 +484,32 @@ class ScriptRunner:
         wait>0：阻塞等待最多 wait 秒，超时再 kill，用于命令行/测试场景。
         返回是否已确认结束（非阻塞模式返回 True 表示终止请求已发出）。
         """
+        already_releasing = False
         with self._lock:
             proc = self._proc
+            run = self._run
+            held_file = str(run.get("held_file") or self._held_file or "")
             if proc is not None and proc.poll() is not None:
                 proc = None
             if proc is not None:
-                self._run["stopped"] = True
+                run["stopped"] = True
+                if wait <= 0:
+                    if run.get("releasing"):
+                        already_releasing = True
+                    else:
+                        run["releasing"] = True
         if proc is None:
             if wait <= 0:
-                self._release_async(None)
+                self._release_async(None, held_file)
                 return True
             self._release_stuck_input()
-            self._release_background_held()
+            self._release_background_held(held_file)
             return True
         # H1: 无论点「停止」按钮还是 F12，先通过 stdin 管道立即通知子进程置 stop_event 并释放键鼠
         self._send_control_cmd(proc, "STOP")
         if wait <= 0:
-            self._release_async(proc)
+            if not already_releasing:
+                self._release_async(proc, held_file)
             return True
         try:
             proc.wait(timeout=wait)
@@ -511,13 +523,14 @@ class ScriptRunner:
             pass
         # 进程可能在被杀前刚好按下新键，进程结束后再补一次
         self._release_stuck_input()
-        self._release_background_held()
+        self._release_background_held(held_file)
         with self._lock:
             if self._proc is proc:
                 self._proc = None
         return True if proc is None else not self._is_alive(proc)
 
-    def _release_async(self, proc: subprocess.Popen | None = None) -> None:
+    def _release_async(self, proc: subprocess.Popen | None = None,
+                       held_file: str | None = None) -> None:
         """后台补发键位/鼠标释放：调用线程（UI）只负责 terminate，不碰串口。"""
         with self._release_waiters_lock:
             self._release_active += 1
@@ -525,7 +538,7 @@ class ScriptRunner:
 
         def run() -> None:
             try:
-                self._release_in_background(proc)
+                self._release_in_background(proc, held_file)
             finally:
                 with self._release_waiters_lock:
                     self._release_active = max(0, self._release_active - 1)
@@ -545,7 +558,8 @@ class ScriptRunner:
     # 子进程看到 F12 后自行释放键鼠并退出的宽限期；超时仍存活则强杀兜底。
     _GRACE_EXIT_S = 1.2
 
-    def _release_in_background(self, proc: subprocess.Popen | None = None) -> None:
+    def _release_in_background(self, proc: subprocess.Popen | None = None,
+                               held_file: str | None = None) -> None:
         # 宽限等待：子进程自己的 F12 监听会触发释放+退出，让它先干净退出（释放 COM4），
         # 主程序补发时串口已空闲，避免 PermissionError / 补发延迟 ~1s。
         if proc is not None:
@@ -565,14 +579,19 @@ class ScriptRunner:
                 except Exception:
                     try:
                         proc.kill()
+                        proc.wait(timeout=1.0)
                     except Exception:
                         pass
+            if proc.poll() is not None:
+                with self._lock:
+                    if self._proc is proc:
+                        self._proc = None
         try:
             self._release_stuck_input()
         except Exception:
             pass
         try:
-            self._release_background_held()
+            self._release_background_held(held_file)
         except Exception:
             pass
 
@@ -624,27 +643,30 @@ class ScriptRunner:
         except (Exception, PhysicalOutputLost):
             pass
 
-    def _release_background_held(self) -> None:
+    def _release_background_held(self, path: str | None = None) -> None:
         """按子进程发布的按下集合，用窗口后台 PostMessage 通道补发 key/mouse-up。
 
         子进程可能已被强杀，所以这里不依赖它的任何配合；窗口后台文件带目标 hwnd/title。
         """
-        path = self._held_file
-        if not path:
+        target_path = self._held_file if path is None else path
+        if not target_path:
             return
         try:
-            with open(path, "r", encoding="utf-8") as fh:
+            with open(target_path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
+            if not isinstance(data, dict):
+                self._remove_held_file(target_path)
+                return
             keys = [str(k) for k in (data.get("keys") or [])]
             buttons = [str(b) for b in (data.get("buttons") or [])]
         except (OSError, ValueError):
             return
         if not keys and not buttons:
-            self._remove_held_file()
+            self._remove_held_file(target_path)
             return
         kind = str(data.get("backend") or "").strip().lower()
         if kind != "background":
-            self._remove_held_file()
+            self._remove_held_file(target_path)
             return
         from .background_input import BackgroundInputBackend
 
@@ -675,13 +697,13 @@ class ScriptRunner:
             self._log(f"[输入] 已通过 {kind} 后台补发抬起："
                       + "、".join(released))
         if len(released) == expected:
-            self._remove_held_file()
+            self._remove_held_file(target_path)
 
-    def _remove_held_file(self) -> None:
-        path = self._held_file
-        if not path:
+    def _remove_held_file(self, path: str | None = None) -> None:
+        target_path = self._held_file if path is None else path
+        if not target_path:
             return
-        for target in (path, path + ".tmp"):
+        for target in (target_path, target_path + ".tmp"):
             try:
                 os.remove(target)
             except OSError:
@@ -708,12 +730,13 @@ class ScriptRunner:
         except Exception:
             code = -1
 
-        # 进程已结束：按最终发布的按下集合再补一次，覆盖“终止瞬间刚按下”的键
+        # 进程已结束：按本轮次绑定的按下集合再补一次，覆盖“终止瞬间刚按下”的键
+        held_file = str(run.get("held_file") or "")
         try:
-            self._release_background_held()
+            self._release_background_held(held_file)
         except Exception:
             pass
-        self._remove_held_file()
+        self._remove_held_file(held_file)
 
         stopped = run["stopped"]
         if stopped:

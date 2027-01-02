@@ -41,11 +41,13 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from ctypes import wintypes
 
@@ -73,6 +75,8 @@ _kernel32.GlobalLock.argtypes = (wintypes.HGLOBAL,)
 _kernel32.GlobalLock.restype = ctypes.c_void_p
 _kernel32.GlobalUnlock.argtypes = (wintypes.HGLOBAL,)
 _kernel32.GlobalUnlock.restype = wintypes.BOOL
+_kernel32.GlobalFree.argtypes = (wintypes.HGLOBAL,)
+_kernel32.GlobalFree.restype = wintypes.HGLOBAL
 _user32.GetForegroundWindow.argtypes = ()
 _user32.GetForegroundWindow.restype = wintypes.HWND
 _user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
@@ -204,6 +208,8 @@ def clipboard_get_text() -> str | None:
 def clipboard_set_text(text: str) -> None:
     if not _open_clipboard():
         raise NotifyError("剪贴板被其它程序占用，无法写入。请稍后重试或关闭剪贴板管理工具。")
+    handle = 0
+    transferred = False
     try:
         if not _user32.EmptyClipboard():
             raise NotifyError("清空剪贴板失败（可能被剪贴板管理软件锁定）。")
@@ -220,7 +226,13 @@ def clipboard_set_text(text: str) -> None:
             _kernel32.GlobalUnlock(handle)
         if not _user32.SetClipboardData(CF_UNICODETEXT, handle):
             raise NotifyError("写入剪贴板失败（SetClipboardData 返回 0）。")
+        transferred = True
     finally:
+        if handle and not transferred:
+            try:
+                _kernel32.GlobalFree(handle)
+            except Exception:
+                pass
         _user32.CloseClipboard()
 
 
@@ -258,9 +270,10 @@ def _window_class(hwnd: int) -> str:
     return buf.value
 
 
-def _window_rect(hwnd: int) -> tuple[int, int, int, int]:
+def _window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     rect = wintypes.RECT()
-    _user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return None
     return rect.left, rect.top, rect.right, rect.bottom
 
 
@@ -409,7 +422,7 @@ def find_wechat_exe() -> str:
     return ""
 
 
-def _activate(hwnd: int, timeout: float) -> None:
+def _activate(hwnd: int, timeout: float, core: InputCore | None = None) -> None:
     if _user32.IsIconic(hwnd):
         _user32.ShowWindow(hwnd, SW_RESTORE)
     _user32.ShowWindow(hwnd, SW_SHOW)
@@ -432,12 +445,28 @@ def _activate(hwnd: int, timeout: float) -> None:
         if _user32.GetForegroundWindow() == hwnd:
             break
         time.sleep(0.05)
-    if _user32.GetForegroundWindow() != hwnd:
-        # 兜底：点一下标题栏（安全区域）把它带到前台
-        left, top, right, bottom = _window_rect(hwnd)
-        InputCore().move_to(left + 120, top + 12)
-        InputCore().click()
-        time.sleep(0.3)
+    if _user32.GetForegroundWindow() != hwnd and not _user32.IsIconic(hwnd):
+        # 兜底：点一下标题栏（安全区域）把它带到前台；复用传入的 core 避免泄露后台线程
+        rect = _window_rect(hwnd)
+        if rect is not None:
+            left, top, right, bottom = rect
+            if (left > -10000 and top > -10000
+                    and (right - left) >= 160 and (bottom - top) >= 40):
+                owned_core = None
+                click_core = core
+                if click_core is None:
+                    owned_core = InputCore()
+                    click_core = owned_core
+                try:
+                    click_core.move_to(left + 120, top + 12)
+                    click_core.click()
+                    time.sleep(0.3)
+                finally:
+                    if owned_core is not None:
+                        try:
+                            owned_core.close()
+                        except Exception:
+                            pass
     if _user32.GetForegroundWindow() != hwnd:
         raise NotifyError(
             f"微信窗口无法切到前台（{timeout:.0f}s 内）。"
@@ -495,7 +524,7 @@ def resolve_webhook() -> dict:
         return {"url": env, "source": "env", "path": "", "candidates": candidates}
     for path in candidates:
         try:
-            with open(path, "r", encoding="utf-8") as fh:
+            with open(path, "r", encoding="utf-8-sig") as fh:
                 for line in fh:
                     line = line.strip()
                     if line and not line.startswith("#"):
@@ -568,6 +597,16 @@ class WeChatNotifier:
     # ---- 企业微信 webhook ---- #
     @staticmethod
     def _send_webhook(url: str, text: str, timeout: float) -> None:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise NotifyError(f"webhook 地址无效（仅允许 http/https URL）: {url!r}")
+        try:
+            eff_timeout = float(timeout)
+        except (TypeError, ValueError):
+            eff_timeout = 20.0
+        if not math.isfinite(eff_timeout):
+            eff_timeout = 20.0
+        eff_timeout = max(1.0, min(60.0, eff_timeout))
         payload = json.dumps({"msgtype": "text", "text": {"content": text}},
                              ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
@@ -575,9 +614,13 @@ class WeChatNotifier:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=max(1.0, timeout)) as resp:
-                body = resp.read().decode("utf-8", "replace")
+            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+                body = resp.read(65536).decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
+            try:
+                exc.close()
+            except Exception:
+                pass
             raise NotifyError(f"webhook 返回 HTTP {exc.code}，请检查地址是否完整、机器人是否被移出群。") from exc
         except Exception as exc:
             raise NotifyError(f"webhook 请求失败: {type(exc).__name__}: {exc}") from exc
@@ -585,6 +628,8 @@ class WeChatNotifier:
             data = json.loads(body)
         except ValueError as exc:
             raise NotifyError(f"webhook 返回内容不是 JSON: {body[:200]!r}") from exc
+        if not isinstance(data, dict):
+            raise NotifyError(f"webhook 返回 JSON 格式异常（非对象）: {body[:200]!r}")
         if data.get("errcode", 0) != 0:
             raise NotifyError(
                 f"webhook 返回错误 errcode={data.get('errcode')} errmsg={data.get('errmsg')}；"
@@ -615,7 +660,7 @@ class WeChatNotifier:
             steps.append("发送前检查窗口响应")
             _require_responsive(hwnd, "发送前检查窗口响应")
 
-            _activate(hwnd, timeout)
+            _activate(hwnd, timeout, core=self._core)
             steps.append("唤醒并复查窗口响应")
             _require_responsive(hwnd, "唤醒窗口后复查响应")
 
@@ -715,7 +760,7 @@ class WeChatNotifier:
                 f"微信通道总时限已到：卡在「{step}」，微信不在前台，"
                 "输入可能打到别的窗口，已中止。"
             )
-        _activate(hwnd, max(1.0, deadline - time.monotonic()))
+        _activate(hwnd, max(1.0, deadline - time.monotonic()), core=self._core)
         if _user32.GetForegroundWindow() != hwnd:
             raise NotifyError(
                 f"「{step}」失败：微信无法切回前台，已中止，未继续注入。"

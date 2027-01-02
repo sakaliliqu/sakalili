@@ -332,6 +332,9 @@ def _read_exact(h_pipe, num_bytes: int, deadline: float) -> bytes:
     """Read exactly num_bytes from the pipe using Overlapped I/O."""
     result = bytearray()
     while len(result) < num_bytes:
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            raise SecureIpcError("ReadFile timed out")
         needed = num_bytes - len(result)
         ov = OVERLAPPED()
         ov.hEvent = _k32.CreateEventW(None, True, False, None)
@@ -345,10 +348,16 @@ def _read_exact(h_pipe, num_bytes: int, deadline: float) -> bytes:
             ok = _k32.ReadFile(h_pipe, buf, needed, ctypes.byref(bytes_read), ctypes.byref(ov))
             err = ctypes.get_last_error()
             if ok:
+                if bytes_read.value == 0:
+                    raise SecureIpcError("Pipe closed (0 bytes read)")
                 result.extend(bytes(buf[: bytes_read.value]))
             elif err == ERROR_IO_PENDING:
                 io_pending = True
-                time_left = max(0.001, deadline - time.perf_counter())
+                time_left = deadline - time.perf_counter()
+                if time_left <= 0:
+                    _cancel_and_drain_overlapped(h_pipe, ov)
+                    io_pending = False
+                    raise SecureIpcError("ReadFile timed out")
                 wait_ms = max(1, int(time_left * 1000))
                 res = _k32.WaitForSingleObject(ov.hEvent, wait_ms)
                 if res == WAIT_OBJECT_0:
@@ -362,6 +371,8 @@ def _read_exact(h_pipe, num_bytes: int, deadline: float) -> bytes:
                             raise SecureIpcError("Pipe connection broken (client disconnected)")
                         raise SecureIpcError(f"GetOverlappedResult error: winerror={ge}")
                     io_pending = False
+                    if bytes_read.value == 0:
+                        raise SecureIpcError("Pipe closed (0 bytes read)")
                     result.extend(bytes(buf[: bytes_read.value]))
                 else:
                     _cancel_and_drain_overlapped(h_pipe, ov)
@@ -387,6 +398,9 @@ def _write_raw_frame(h_pipe, msg_type: int, payload: bytes, deadline: float):
 
     total_written = 0
     while total_written < len(data):
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            raise SecureIpcError("WriteFile timed out")
         chunk = data[total_written:]
         ov = OVERLAPPED()
         ov.hEvent = _k32.CreateEventW(None, True, False, None)
@@ -400,10 +414,16 @@ def _write_raw_frame(h_pipe, msg_type: int, payload: bytes, deadline: float):
             ok = _k32.WriteFile(h_pipe, buf, len(chunk), ctypes.byref(written), ctypes.byref(ov))
             err = ctypes.get_last_error()
             if ok:
+                if written.value == 0:
+                    raise SecureIpcError("Pipe closed (0 bytes written)")
                 total_written += written.value
             elif err == ERROR_IO_PENDING:
                 io_pending = True
-                time_left = max(0.001, deadline - time.perf_counter())
+                time_left = deadline - time.perf_counter()
+                if time_left <= 0:
+                    _cancel_and_drain_overlapped(h_pipe, ov)
+                    io_pending = False
+                    raise SecureIpcError("WriteFile timed out")
                 wait_ms = max(1, int(time_left * 1000))
                 res = _k32.WaitForSingleObject(ov.hEvent, wait_ms)
                 if res == WAIT_OBJECT_0:
@@ -417,6 +437,8 @@ def _write_raw_frame(h_pipe, msg_type: int, payload: bytes, deadline: float):
                             raise SecureIpcError("Pipe broken during write")
                         raise SecureIpcError(f"GetOverlappedResult error: winerror={ge}")
                     io_pending = False
+                    if written.value == 0:
+                        raise SecureIpcError("Pipe closed (0 bytes written)")
                     total_written += written.value
                 else:
                     _cancel_and_drain_overlapped(h_pipe, ov)
@@ -460,6 +482,10 @@ class SecureIpcServer:
         self.token_hex = tok or secrets.token_hex(32)
         if len(self.token_hex) != 64:
             raise ValueError("Token must be a 64-character hex string (32 bytes)")
+        try:
+            bytes.fromhex(self.token_hex)
+        except ValueError as exc:
+            raise ValueError("Token must be a valid 64-character hex string") from exc
         if pn:
             self.pipe_name = validate_pipe_name(pn)
         else:
@@ -467,6 +493,7 @@ class SecureIpcServer:
 
         self._lock = threading.RLock()
         self._running = False
+        self._gen = 0
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
 
@@ -528,29 +555,43 @@ class SecureIpcServer:
         with self._lock:
             if self._running:
                 return
+            self._gen += 1
+            gen = self._gen
+            stop_ev = threading.Event()
+            self._stop_event = stop_ev
             self._running = True
-            self._stop_event.clear()
-            self._worker_thread = threading.Thread(target=self._run_server, daemon=True, name="SecureIpcServer")
+            self._worker_thread = threading.Thread(
+                target=self._run_server, args=(gen, stop_ev),
+                daemon=True, name="SecureIpcServer",
+            )
             self._worker_thread.start()
 
     def stop(self):
         with self._lock:
-            if not self._running:
+            if not self._running and self._worker_thread is None:
                 return
             self._running = False
             self._stop_event.set()
-        if self._worker_thread and self._worker_thread.is_alive():
-            self._worker_thread.join(timeout=2.0)
-        self._worker_thread = None
+            worker = self._worker_thread
+        if worker and worker is not threading.current_thread() and worker.is_alive():
+            worker.join(timeout=2.0)
+        with self._lock:
+            if self._worker_thread is worker:
+                self._worker_thread = None
 
     def rotate_token(self, new_token_hex: Optional[str] = None) -> str:
+        new_token = new_token_hex or secrets.token_hex(32)
+        if len(new_token) != 64:
+            raise ValueError("Token must be a 64-character hex string (32 bytes)")
+        try:
+            bytes.fromhex(new_token)
+        except ValueError as exc:
+            raise ValueError("Token must be a valid 64-character hex string") from exc
         with self._lock:
-            new_token = new_token_hex or secrets.token_hex(32)
-            if len(new_token) != 64:
-                raise ValueError("Token must be a 64-character hex string (32 bytes)")
             was_running = self._running
-            if was_running:
-                self.stop()
+        if was_running:
+            self.stop()
+        with self._lock:
             self.token_hex = new_token
             self.pipe_name = derive_pipe_name(new_token)
             self._connected = False
@@ -564,8 +605,9 @@ class SecureIpcServer:
             if validated == self.pipe_name:
                 return
             was_running = self._running
-            if was_running:
-                self.stop()
+        if was_running:
+            self.stop()
+        with self._lock:
             self.pipe_name = validated
             if was_running:
                 self.start()
@@ -611,8 +653,10 @@ class SecureIpcServer:
         self._first_pipe_created = True
         return h_pipe, keep_alive
 
-    def _run_server(self):
+    def _run_server(self, gen: int = 0, stop_event: Optional[threading.Event] = None):
         """Server worker loop managing the named pipe lifecycle."""
+        if stop_event is None:
+            stop_event = self._stop_event
         if sys.platform != "win32":
             self._last_error = "Secure IPC requires Windows OS"
             return
@@ -626,13 +670,19 @@ class SecureIpcServer:
             h_pipe, _keep_alive = self._create_pipe_handle(pipe_path)
         except Exception as exc:
             self._last_error = f"CreateNamedPipe failed: {exc}"
-            self._running = False
+            with self._lock:
+                if gen == 0 or self._gen == gen:
+                    self._running = False
             return
 
         try:
-            while not self._stop_event.is_set():
+            while not stop_event.is_set():
                 connect_ov = OVERLAPPED()
                 connect_ov.hEvent = _k32.CreateEventW(None, True, False, None)
+                if not connect_ov.hEvent:
+                    self._last_error = "CreateEventW failed for ConnectNamedPipe"
+                    time.sleep(0.05)
+                    continue
                 connected_ok = False
                 io_pending = False
                 try:
@@ -643,7 +693,7 @@ class SecureIpcServer:
                         connected_ok = True
                     elif err == ERROR_IO_PENDING:
                         io_pending = True
-                        while not self._stop_event.is_set():
+                        while not stop_event.is_set():
                             wait_res = _k32.WaitForSingleObject(connect_ov.hEvent, 100)
                             if wait_res == WAIT_OBJECT_0:
                                 dummy = wintypes.DWORD(0)
@@ -669,7 +719,7 @@ class SecureIpcServer:
                     if connect_ov.hEvent:
                         _k32.CloseHandle(connect_ov.hEvent)
 
-                if self._stop_event.is_set():
+                if stop_event.is_set():
                     break
                 if not connected_ok:
                     continue
@@ -704,7 +754,7 @@ class SecureIpcServer:
 
                 last_heartbeat = time.perf_counter()
                 try:
-                    while not self._stop_event.is_set() and self._connected:
+                    while not stop_event.is_set() and self._connected:
                         sent_any = False
 
                         while True:
@@ -762,7 +812,7 @@ class SecureIpcServer:
                     self._s2c_key = None
                     self._s2c_iv_salt = None
                     try:
-                        if not self._stop_event.is_set():
+                        if not stop_event.is_set():
                             next_pipe, next_ka = self._create_pipe_handle(pipe_path)
                             _k32.DisconnectNamedPipe(h_pipe)
                             _k32.CloseHandle(h_pipe)
@@ -775,8 +825,10 @@ class SecureIpcServer:
         finally:
             if h_pipe and h_pipe != INVALID_HANDLE_VALUE:
                 _k32.CloseHandle(h_pipe)
-            self._connected = False
-            self._running = False
+            with self._lock:
+                self._connected = False
+                if gen == 0 or self._gen == gen:
+                    self._running = False
 
     def _server_handshake(self, h_pipe, psk: bytes) -> Tuple[bytes, bytes]:
         """Perform strict 3-step UGP1 handshake on the connected pipe within 500ms."""
@@ -877,6 +929,9 @@ class SecureIpcClient:
             self.pipe_name = derive_pipe_name(self.token_hex)
         else:
             self.pipe_name = ""
+        self._state_lock = threading.Lock()
+        self._io_lock = threading.RLock()
+        self._close_pending = False
         self._h_pipe = None
         self._s2c_key: Optional[bytes] = None
         self._s2c_iv_salt: Optional[bytes] = None
@@ -892,9 +947,14 @@ class SecureIpcClient:
             raise SecureIpcError("Secure IPC client requires Windows")
         if len(self.token_hex) != 64:
             raise ValueError("Token must be a 64-character hex string")
+        try:
+            psk = bytes.fromhex(self.token_hex)
+        except ValueError as exc:
+            raise ValueError("Token must be a valid 64-character hex string") from exc
         if not self.pipe_name:
             self.pipe_name = derive_pipe_name(self.token_hex)
 
+        self.close()
         pipe_path = pipe_path_from_name(self.pipe_name)
         deadline = time.perf_counter() + timeout_sec
 
@@ -924,55 +984,101 @@ class SecureIpcClient:
         if not h_pipe:
             raise SecureIpcError(f"Named pipe connection timed out: winerror {last_pipe_err}")
 
-        self._h_pipe = h_pipe
+        with self._state_lock:
+            self._close_pending = False
+            self._h_pipe = h_pipe
         try:
-            psk = bytes.fromhex(self.token_hex)
             self._client_handshake(h_pipe, psk, deadline=time.perf_counter() + 0.50)
-            self._connected = True
-            self._last_seq_id = 0
+            with self._state_lock:
+                if self._close_pending or self._h_pipe != h_pipe:
+                    raise SecureIpcError("Client closed during handshake")
+                self._connected = True
+                self._last_seq_id = 0
         except Exception:
             self.close()
             raise
 
-    def close(self):
-        self._connected = False
-        if self._h_pipe and self._h_pipe != INVALID_HANDLE_VALUE:
-            _k32.CloseHandle(self._h_pipe)
-            self._h_pipe = None
+    def _close_handle_locked(self) -> None:
+        h_pipe = self._h_pipe
+        self._h_pipe = None
         self._s2c_key = None
         self._s2c_iv_salt = None
+        self._close_pending = False
+        if h_pipe and h_pipe != INVALID_HANDLE_VALUE and sys.platform == "win32":
+            _k32.CloseHandle(h_pipe)
+
+    def close(self):
+        with self._state_lock:
+            self._connected = False
+            self._close_pending = True
+            h_pipe = self._h_pipe
+        if h_pipe and h_pipe != INVALID_HANDLE_VALUE and sys.platform == "win32":
+            cancel_io_ex = globals().get("_CancelIoEx")
+            if cancel_io_ex is not None:
+                try:
+                    cancel_io_ex(h_pipe, None)
+                except Exception:
+                    pass
+        acquired = self._io_lock.acquire(timeout=0.5)
+        if acquired:
+            try:
+                with self._state_lock:
+                    self._close_handle_locked()
+            finally:
+                self._io_lock.release()
 
     def read_frame(self, timeout_sec: float = 1.0) -> Tuple[int, Dict[str, Any]]:
         """Read and decrypt next UGP1 frame."""
-        if not self._connected or not self._h_pipe:
-            raise SecureIpcError("Client not connected")
+        with self._io_lock:
+            try:
+                with self._state_lock:
+                    if not self._connected or not self._h_pipe or self._close_pending:
+                        raise SecureIpcError("Client not connected")
+                    h_pipe = self._h_pipe
+                    s2c_key = self._s2c_key
+                    s2c_iv_salt = self._s2c_iv_salt
+                    last_seq = self._last_seq_id
+                if not s2c_key or not s2c_iv_salt:
+                    raise SecureIpcError("Session keys not established")
 
-        deadline = time.perf_counter() + timeout_sec
-        msg_type, payload = _read_raw_frame(self._h_pipe, deadline)
+                deadline = time.perf_counter() + timeout_sec
+                msg_type, payload = _read_raw_frame(h_pipe, deadline)
 
-        if msg_type not in (MSG_ENCRYPTED_DATA, MSG_HEARTBEAT):
-            raise SecureIpcError(f"Unexpected message type: {msg_type}")
+                if msg_type not in (MSG_ENCRYPTED_DATA, MSG_HEARTBEAT):
+                    raise SecureIpcError(f"Unexpected message type: {msg_type}")
 
-        if len(payload) < 8 + 16:
-            raise SecureIpcError(f"Payload too short: {len(payload)} bytes")
+                if len(payload) < 8 + 16:
+                    raise SecureIpcError(f"Payload too short: {len(payload)} bytes")
 
-        seq_id = struct.unpack("<Q", payload[0:8])[0]
-        if seq_id <= self._last_seq_id:
-            raise SecureIpcError(f"Replay detected: seq_id {seq_id} <= last_seq_id {self._last_seq_id}")
-        self._last_seq_id = seq_id
+                seq_id = struct.unpack("<Q", payload[0:8])[0]
+                if seq_id <= last_seq:
+                    raise SecureIpcError(f"Replay detected: seq_id {seq_id} <= last_seq_id {last_seq}")
 
-        nonce = self._s2c_iv_salt + payload[0:8]
-        aad = MAGIC + bytes([msg_type]) + payload[0:8]
-        ciphertext = payload[8:]
+                nonce = s2c_iv_salt + payload[0:8]
+                aad = MAGIC + bytes([msg_type]) + payload[0:8]
+                ciphertext = payload[8:]
 
-        aesgcm = AESGCM(self._s2c_key)
-        try:
-            plaintext = aesgcm.decrypt(nonce, ciphertext, aad)
-        except Exception as exc:
-            raise AuthError(f"AES-GCM decryption/authentication failed: {exc}")
+                aesgcm = AESGCM(s2c_key)
+                try:
+                    plaintext = aesgcm.decrypt(nonce, ciphertext, aad)
+                except Exception as exc:
+                    raise AuthError(f"AES-GCM decryption/authentication failed: {exc}")
 
-        data = json.loads(plaintext.decode("utf-8"))
-        return msg_type, data
+                try:
+                    data = json.loads(plaintext.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
+                    raise SecureIpcError(f"Invalid frame JSON: {exc}")
+                if not isinstance(data, dict):
+                    raise SecureIpcError("Frame JSON must be an object")
+
+                with self._state_lock:
+                    if seq_id > self._last_seq_id:
+                        self._last_seq_id = seq_id
+                return msg_type, data
+            finally:
+                with self._state_lock:
+                    if self._close_pending:
+                        self._close_handle_locked()
 
     def _client_handshake(self, h_pipe, psk: bytes, deadline: float):
         msg_type, hello_payload = _read_raw_frame(h_pipe, deadline)

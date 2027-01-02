@@ -52,7 +52,8 @@ def classify_connect_error(exc: Exception, stage: str) -> str:
             return f"读帧解密失败（GCM Tag 不匹配）：{msg}"
         return f"握手失败：{msg}"
     if isinstance(exc, SecureIpcError):
-        if "Read frame timed out" in msg:
+        if ("Read frame timed out" in msg or "ReadFile timed out" in msg
+                or "WriteFile timed out" in msg):
             return ("握手超时（服务端 0.5s 内未完成）"
                     if stage == "connect" else
                     "读帧超时（握手成功但等待窗口内没有帧）")
@@ -91,7 +92,8 @@ def _human_mouse_cfg() -> dict:
 
 def _um_float(cfg: dict, key: str, default: float) -> float:
     try:
-        return float(cfg.get(key))
+        val = float(cfg.get(key))
+        return val if math.isfinite(val) else float(default)
     except (TypeError, ValueError):
         return float(default)
 
@@ -106,8 +108,10 @@ def resolve_screen_point(payload: dict[str, Any]) -> tuple[int, int] | None:
     spt = payload.get("screen_point")
     if isinstance(spt, (list, tuple)) and len(spt) >= 2:
         try:
-            return int(spt[0]), int(spt[1])
-        except (TypeError, ValueError):
+            fx, fy = float(spt[0]), float(spt[1])
+            if math.isfinite(fx) and math.isfinite(fy):
+                return int(round(fx)), int(round(fy))
+        except (TypeError, ValueError, OverflowError):
             pass
     hwnd = 0
     try:
@@ -117,9 +121,11 @@ def resolve_screen_point(payload: dict[str, Any]) -> tuple[int, int] | None:
     cpt = payload.get("client_point")
     if hwnd > 0 and isinstance(cpt, (list, tuple)) and len(cpt) >= 2:
         try:
-            pt = _POINT(int(cpt[0]), int(cpt[1]))
-            if _user32.ClientToScreen(wintypes.HWND(hwnd), ctypes.byref(pt)):
-                return int(pt.x), int(pt.y)
+            cx, cy = float(cpt[0]), float(cpt[1])
+            if math.isfinite(cx) and math.isfinite(cy):
+                pt = _POINT(int(round(cx)), int(round(cy)))
+                if _user32.ClientToScreen(wintypes.HWND(hwnd), ctypes.byref(pt)):
+                    return int(pt.x), int(pt.y)
         except Exception:
             pass
     return None
@@ -443,8 +449,6 @@ class Ugp1Bridge(QObject):
         ts, (x, y) = best
         if ts < float(getattr(self, "_remote_pos_ts", 0.0) or 0.0):
             return
-        self._remote_pos = (int(round(x)), int(round(y)))
-        self._remote_pos_ts = ts
         self.note_remote_pos(x, y, ts=ts, sync_core=True)
 
     def note_remote_pos(self, x, y, ts=None, sync_core: bool = True) -> None:
@@ -453,8 +457,18 @@ class Ugp1Bridge(QObject):
             fx, fy = float(x), float(y)
         except (TypeError, ValueError):
             return
-        self._remote_pos = (int(round(fx)), int(round(fy)))
-        self._remote_pos_ts = float(time.time() if ts is None else ts)
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return
+        try:
+            pos = (int(round(fx)), int(round(fy)))
+            fts = float(time.time() if ts is None else ts)
+            if not math.isfinite(fts):
+                fts = time.time()
+        except (TypeError, ValueError, OverflowError):
+            return
+        with self._lock:
+            self._remote_pos = pos
+            self._remote_pos_ts = fts
         if sync_core:
             setter = getattr(self.core, "set_cursor_model", None)
             if callable(setter):
@@ -484,6 +498,7 @@ class Ugp1Bridge(QObject):
             self._set_state("disconnected", "配对密钥必须是 64 位 HEX")
             return
         self.stop(reason="重新连接", release=True, quiet=True)
+        stop_ev = threading.Event()
         with self._lock:
             self._token = token
             self._last_seq = 0
@@ -496,17 +511,18 @@ class Ugp1Bridge(QObject):
             self._prewarm_focus_claimed = False
             self._client_rect_cache = None
             self._frame_size_cache = None
+            self._stop = stop_ev
             gen = self._generation
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, args=(gen,), daemon=True,
+        self._thread = threading.Thread(target=self._run, args=(gen, stop_ev), daemon=True,
                                         name="Ugp1Bridge")
         self._thread.start()
 
     def stop(self, reason: str = "手动断开", release: bool = True,
              quiet: bool = False) -> None:
         was_active = self.running or self.state != "disconnected"
-        self._stop.set()
         with self._lock:
+            stop_ev = self._stop
+            stop_ev.set()
             self._generation += 1
             self._remote_pos = None
             self._last_in_minigame = False
@@ -515,9 +531,15 @@ class Ugp1Bridge(QObject):
             self._state_game_type = ""
             client = self._client
             self._client = None
+            worker = self._thread
         if client is not None:
             try:
                 client.close()      # 让阻塞中的 read_frame 尽快退出
+            except Exception:
+                pass
+        if worker is not None and worker is not threading.current_thread() and worker.is_alive():
+            try:
+                worker.join(timeout=0.5)
             except Exception:
                 pass
         if release and self.main_forward_enabled() and not getattr(self.core, "_manual_forward", False):
@@ -531,8 +553,7 @@ class Ugp1Bridge(QObject):
                 self.log.emit(f"[桥接] 已断开：{reason}（按住的鼠标按钮已释放）")
         else:
             self._write_um_state(False, reason)
-        # 停止/关窗时把缓冲里的轨迹刷到文件（不关闭，工作线程退出时再关）
-        self._traj_flush()
+        self._traj_close(reason)
 
     def set_gain(self, gain: float, log: bool = True) -> None:
         """远端鼠标增益：实际位移 / 发送位移。发送量 = delta / 增益。"""
@@ -699,14 +720,24 @@ class Ugp1Bridge(QObject):
                 disk_edge != getattr(self, "_um_last_disk_edge", None))
             if not need_disk:
                 return
-            self._um_last_disk_edge = disk_edge
-            tmp = self._um_path + ".tmp"
+            tmp = f"{self._um_path}.{os.getpid()}.{threading.get_ident()}.tmp"
             try:
                 with open(tmp, "w", encoding="utf-8") as fh:
-                    json.dump(payload, fh, ensure_ascii=False)
-                os.replace(tmp, self._um_path)
-            except OSError:
-                pass
+                    json.dump(payload, fh, ensure_ascii=False, allow_nan=False)
+                for _attempt in range(3):
+                    try:
+                        os.replace(tmp, self._um_path)
+                        self._um_last_disk_edge = disk_edge
+                        break
+                    except PermissionError:
+                        if _attempt == 2:
+                            raise
+                        time.sleep(0.01)
+            except (OSError, ValueError):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def _update_um_mouse_locked(self, data: dict[str, Any], seq: int,
                                 now_m: float) -> None:
@@ -721,25 +752,31 @@ class Ugp1Bridge(QObject):
         if not (isinstance(spt, (list, tuple)) and len(spt) >= 2):
             return
         try:
-            mx = int(round(float(spt[0])))
-            my = int(round(float(spt[1])))
-        except (TypeError, ValueError):
+            fx, fy = float(spt[0]), float(spt[1])
+            if not (math.isfinite(fx) and math.isfinite(fy)):
+                return
+            mx = int(round(fx))
+            my = int(round(fy))
+        except (TypeError, ValueError, OverflowError):
             return
 
         def _pair(value):
             if isinstance(value, (list, tuple)) and len(value) >= 2:
                 try:
-                    return [int(round(float(value[0]))),
-                            int(round(float(value[1])))]
-                except (TypeError, ValueError):
+                    a, b = float(value[0]), float(value[1])
+                    if math.isfinite(a) and math.isfinite(b):
+                        return [int(round(a)), int(round(b))]
+                except (TypeError, ValueError, OverflowError):
                     return None
             return None
 
         def _rect(value):
             if isinstance(value, (list, tuple)) and len(value) >= 4:
                 try:
-                    return [int(round(float(value[i]))) for i in range(4)]
-                except (TypeError, ValueError):
+                    vals = [float(value[i]) for i in range(4)]
+                    if all(math.isfinite(v) for v in vals):
+                        return [int(round(v)) for v in vals]
+                except (TypeError, ValueError, OverflowError):
                     return None
             return None
 
@@ -789,24 +826,57 @@ class Ugp1Bridge(QObject):
         try:
             cp = data.get("client_point")
             if isinstance(cp, (list, tuple)) and len(cp) >= 2:
-                frame_point = [int(round(float(cp[0]))), int(round(float(cp[1])))]
-        except (TypeError, ValueError):
+                cx, cy = float(cp[0]), float(cp[1])
+                if math.isfinite(cx) and math.isfinite(cy):
+                    frame_point = [int(round(cx)), int(round(cy))]
+        except (TypeError, ValueError, OverflowError):
             frame_point = None
         try:
             sp = data.get("screen_point")
             if isinstance(sp, (list, tuple)) and len(sp) >= 2:
-                screen_point = [int(round(float(sp[0]))), int(round(float(sp[1])))]
-        except (TypeError, ValueError):
+                sx, sy = float(sp[0]), float(sp[1])
+                if math.isfinite(sx) and math.isfinite(sy):
+                    screen_point = [int(round(sx)), int(round(sy))]
+        except (TypeError, ValueError, OverflowError):
             screen_point = None
         if frame_point is None and screen_point is not None:
             rect = data.get("client_rect")
             try:
                 if isinstance(rect, (list, tuple)) and len(rect) >= 4:
-                    frame_point = [screen_point[0] - int(rect[0]),
-                                   screen_point[1] - int(rect[1])]
-            except (TypeError, ValueError):
+                    rx, ry = float(rect[0]), float(rect[1])
+                    if math.isfinite(rx) and math.isfinite(ry):
+                        frame_point = [screen_point[0] - int(round(rx)),
+                                       screen_point[1] - int(round(ry))]
+            except (TypeError, ValueError, OverflowError):
                 pass
         return frame_point, screen_point
+
+    _TRAJ_MAX_FILES = 100
+
+    def _traj_prune_locked(self, keep_path: str = "") -> None:
+        try:
+            entries = []
+            for name in os.listdir(self._traj_dir):
+                if not (name.startswith("shapes_") and name.endswith(".jsonl")):
+                    continue
+                full = os.path.join(self._traj_dir, name)
+                if keep_path and os.path.abspath(full) == os.path.abspath(keep_path):
+                    continue
+                try:
+                    mtime = os.path.getmtime(full)
+                except OSError:
+                    mtime = 0.0
+                entries.append((mtime, full))
+            limit = max(1, int(self._TRAJ_MAX_FILES) - (1 if keep_path else 0))
+            if len(entries) > limit:
+                entries.sort(key=lambda item: item[0])
+                for _, old_path in entries[:-limit]:
+                    try:
+                        os.unlink(old_path)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
 
     def _traj_open_locked(self, key: tuple[int, int], data: dict[str, Any],
                           gen: int | None) -> None:
@@ -843,6 +913,7 @@ class Ugp1Bridge(QObject):
         self._traj_buf = []
         self._traj_buf_at = time.monotonic()
         self._traj_lines = 0
+        self._traj_prune_locked(keep_path=path)
         self.log.emit(f"[UGP1] 轨迹记录开始：{os.path.basename(path)}"
                       f"（第{game_number}局/轮{round_id}）")
 
@@ -1002,9 +1073,10 @@ class Ugp1Bridge(QObject):
         with self._traj_lock:
             self._traj_write_locked(record, gen)
 
-    def _run(self, gen: int) -> None:
+    def _run(self, gen: int, stop_ev: threading.Event | None = None) -> None:
+        stop_event = self._stop if stop_ev is None else stop_ev
         failures = 0
-        while not self._stop.is_set() and gen == self._generation:
+        while not stop_event.is_set() and gen == self._generation:
             self._set_state("connecting", "握手中…")
             client = SecureIpcClient(token_hex=self._token)
             with self._lock:
@@ -1029,7 +1101,7 @@ class Ugp1Bridge(QObject):
                     f"[UGP1] 已连接：管道 {client.pipe_name}"
                     "（鼠标目标写入 um_state.json，由脚本执行）")
                 stage = "frame"
-                while not self._stop.is_set() and gen == self._generation:
+                while not stop_event.is_set() and gen == self._generation:
                     msg_type, data = client.read_frame(timeout_sec=1.0)
                     self._handle_frame(msg_type, data, gen)
                 reason = "已停止"
@@ -1045,7 +1117,7 @@ class Ugp1Bridge(QObject):
                         self._client = None
                 # 连接断开/重连：把已收到的轨迹刷盘，本轮文件继续保留
                 self._traj_flush()
-            if self._stop.is_set() or gen != self._generation:
+            if stop_event.is_set() or gen != self._generation:
                 break
             failures += 1
             # 审计 F1（2026-12-19）：原退避上限 1.5s，对端未开启安全输出时
@@ -1057,7 +1129,7 @@ class Ugp1Bridge(QObject):
             self._set_state(
                 "disconnected", f"{reason}；{delay:.1f}s 后重连{_hint}")
             self.log.emit(f"[UGP1] 连接断开：{reason}（{delay:.1f}s 后重连）{_hint}")
-            if self._stop.wait(delay):
+            if stop_event.wait(delay):
                 break
         self._traj_close("连接结束", gen)
 
@@ -1167,7 +1239,7 @@ class Ugp1Bridge(QObject):
         if not running or not in_game:
             return
 
-        is_shapes = str(data.get("game_type") or "").strip().lower() == "shapes"
+        is_shapes = str(game_type or "").strip().lower() == "shapes"
         if is_shapes:
             self._traj_ensure(data, gen)
         else:
@@ -1175,7 +1247,8 @@ class Ugp1Bridge(QObject):
 
         if not self._last_in_minigame:
             # 新一局小游戏：光标目标改由脚本执行，这里只重置展示模型
-            self._remote_pos = None
+            with self._lock:
+                self._remote_pos = None
             self._last_in_minigame = True
 
         action = str(data.get("action") or "NONE").strip().upper()

@@ -61,7 +61,7 @@ class MinimapZoomCanvas(QWidget):
 
     def set_zoom(self, zoom: int) -> None:
         self._zoom = max(1, int(zoom))
-        if self._image is not None:
+        if self._image is not None and not self._image.isNull():
             self.setMinimumSize(self._image.width() * self._zoom + 24,
                                 self._image.height() * self._zoom + 24)
         self.update()
@@ -415,19 +415,23 @@ class MinimapZoomCanvas(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if self._mode == "safe" and self._safe_dragging:
+            if event.button() != Qt.LeftButton:
+                self._safe_dragging = False
+                self._safe_preview = None
+                self.update()
+                super().mouseReleaseEvent(event)
+                return
             self._safe_dragging = False
             rect = self._safe_preview
             self._safe_preview = None
             if rect is not None and rect.width() >= 2 and rect.height() >= 2:
                 if len(self._safe_list) >= 2:
-                    # 已经有两个了，不再追加，画完直接 emit 当前完整列表
+                    # 已经有两个了，不再追加，也不发射伪造的新安全区信号
                     print("[放大窗口] 安全区已达上限（2 个），右键清除后才能再画")
                 else:
                     self._safe_list.append(rect)
-                print(f"[DEBUG canvas] safe_list now has {len(self._safe_list)} items: {self.safe_list_local()}")
-                # 无论追加还是已达上限，都 emit 当前完整列表（让主窗口存盘）
-                self.safe_ready.emit(rect.x(), rect.y(),
-                                     rect.width(), rect.height())
+                    self.safe_ready.emit(rect.x(), rect.y(),
+                                         rect.width(), rect.height())
             self.update()
             return
         super().mouseReleaseEvent(event)
@@ -455,7 +459,9 @@ class MinimapZoomCanvas(QWidget):
                 self.drops_changed.emit(self.drops_local())
             self.update()
         elif self._mode == "safe":
-            self.clear_safe_last()
+            if self._safe_list:
+                self.clear_safe_last()
+                self.safe_ready.emit(0.0, 0.0, 0.0, 0.0)
 
 
 class MinimapZoomDialog(QDialog):
@@ -558,8 +564,10 @@ def frame_to_qimage(frame: np.ndarray | None) -> QImage | None:
     """numpy RGB 帧 → QImage（复制，避免缓冲区被回收）。"""
     if frame is None:
         return None
-    data = np.ascontiguousarray(frame)
-    if data.ndim != 3 or data.shape[2] != 3:
+    if getattr(frame, "ndim", 0) != 3 or frame.shape[2] != 3:
         return None
-    h, w = data.shape[:2]
+    h, w = frame.shape[:2]
+    if h <= 0 or w <= 0:
+        return None
+    data = np.ascontiguousarray(frame, dtype=np.uint8)
     return QImage(data.data, w, h, 3 * w, QImage.Format_RGB888).copy()

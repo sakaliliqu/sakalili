@@ -11,10 +11,13 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
+import time
 
 from .paths import app_dir
 
 KEY_CONFIG_NAME = "key_config.json"
+_SAVE_LOCK = threading.Lock()
 
 
 def _reject_json_constant(const: str):
@@ -37,6 +40,26 @@ def _finite_float(val, default: float, lo: float | None = None,
         v = min(float(hi), v)
     return v
 
+
+def _finite_int(val, default: int, lo: int | None = None,
+                hi: int | None = None) -> int:
+    """将 val 转为有限整数并夹取到 [lo, hi]；NaN / Inf / Overflow / 非法类型回退 default。"""
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return int(default)
+    if not math.isfinite(f):
+        return int(default)
+    try:
+        v = int(f)
+    except (TypeError, ValueError, OverflowError):
+        return int(default)
+    if lo is not None:
+        v = max(int(lo), v)
+    if hi is not None:
+        v = min(int(hi), v)
+    return v
+
 DEFAULT_KEY_CONFIG = {
     "attack_key": "z",
     # 群攻开关：勾选后，攻击范围内 ≥2 只 monster 用群体攻击键；
@@ -57,7 +80,7 @@ DEFAULT_KEY_CONFIG = {
     "mana_key": "2",
     "hp_potion_pct": 0,
     "mp_potion_pct": 0,
-    "input_backend": "serial",         # serial=物理串口；foreground=前台；background=窗口后台；moonlight=SDL 后台
+    "input_backend": "serial",         # serial=物理串口；foreground=前台；background=窗口后台
     "allow_local_fallback": False,     # B1: serial 后端下默认禁止串口故障回退本机 SendInput
     "serial_port": "",                 # 物理输出串口，如 COM4；留空自动选 USB 串口
     # 手动键鼠转发：目标窗口（通常是 Moonlight）。hwnd=0 表示未选择，
@@ -116,6 +139,8 @@ DEFAULT_KEY_CONFIG = {
     # 低分辨率整块推理容易漏检/低置信，放大区把有效分辨率提高约 zoom_scale 倍。
     "realme_zoom_enabled": True,
     "realme_zoom_scale": 3.0,          # 放大倍数（>1 才启用；1.0=关闭）
+    "realme_zoom_skip_conf": 0.55,     # outer 检出置信度≥该值时跳过放大区二次推理
+    "realme_zoom_skip_age_s": 0.30,    # outer 检出宽限期（秒）
     "hud_mask_enabled": True,          # 外层送检副本遮挡已框选 HUD（小地图/血蓝条）
     "hud_mask_bottom_px": 0,           # 额外遮挡底部固定像素条（默认 0，防误遮底层地面/掉落物）
     "realme_facing_l": "left",       # realme_l 朝向：left/right/middle/none
@@ -378,6 +403,16 @@ def _coerce(data) -> dict:
         "jz_alert_enabled": bool(DEFAULT_KEY_CONFIG["jz_alert_enabled"]),
         "jc_rec_enabled": bool(DEFAULT_KEY_CONFIG["jc_rec_enabled"]),
         "jc_rec_dir": str(DEFAULT_KEY_CONFIG["jc_rec_dir"]),
+        "allow_local_fallback": bool(DEFAULT_KEY_CONFIG["allow_local_fallback"]),
+        "hud_mask_enabled": bool(DEFAULT_KEY_CONFIG["hud_mask_enabled"]),
+        "hud_mask_bottom_px": int(DEFAULT_KEY_CONFIG["hud_mask_bottom_px"]),
+        "vital_mode": str(DEFAULT_KEY_CONFIG["vital_mode"]),
+        "fullmap_enable_jump_grab": bool(DEFAULT_KEY_CONFIG["fullmap_enable_jump_grab"]),
+        "fullmap_enable_rope_jump": bool(DEFAULT_KEY_CONFIG["fullmap_enable_rope_jump"]),
+        "fullmap_enable_long_drop": bool(DEFAULT_KEY_CONFIG["fullmap_enable_long_drop"]),
+        "realme_zoom_scale": float(DEFAULT_KEY_CONFIG["realme_zoom_scale"]),
+        "realme_zoom_skip_conf": float(DEFAULT_KEY_CONFIG["realme_zoom_skip_conf"]),
+        "realme_zoom_skip_age_s": float(DEFAULT_KEY_CONFIG["realme_zoom_skip_age_s"]),
         "combat_fence": None,
     }
     for _name in HUMAN_CFG_FIELDS:
@@ -399,20 +434,29 @@ def _coerce(data) -> dict:
                     if math.isfinite(_a) and math.isfinite(_b):
                         _a, _b = max(0.0, min(500.0, _a)), max(0.0, min(500.0, _b))
                         out[_name] = [_a, _b] if _a <= _b else [_b, _a]
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     pass
             elif isinstance(_v, (int, float)) and not isinstance(_v, bool):
                 if math.isfinite(float(_v)):
                     out[_name] = max(0.0, min(500.0, float(_v)))
         elif isinstance(_def, list):
-            if isinstance(_v, (list, tuple)):
+            if isinstance(_v, (list, tuple)) and len(_v) >= len(_def):
+                _elem_type = type(_def[0]) if _def else float
                 _clean_list = []
                 _bad = False
-                for _item in _v:
-                    if isinstance(_item, float) and not math.isfinite(_item):
+                for _item in _v[:len(_def)]:
+                    if isinstance(_item, bool):
                         _bad = True
                         break
-                    _clean_list.append(_item)
+                    try:
+                        _fv = float(_item)
+                    except (TypeError, ValueError, OverflowError):
+                        _bad = True
+                        break
+                    if not math.isfinite(_fv):
+                        _bad = True
+                        break
+                    _clean_list.append(int(_fv) if _elem_type is int else _fv)
                 if not _bad:
                     out[_name] = _clean_list
         elif isinstance(_def, bool):
@@ -420,13 +464,18 @@ def _coerce(data) -> dict:
                 out[_name] = _v.strip().lower() in ("1", "true", "yes", "on")
             else:
                 out[_name] = bool(_v)
+        elif isinstance(_def, int):
+            _iv = _finite_int(_v, _def)
+            out[_name] = _iv
+        elif isinstance(_def, float):
+            out[_name] = _finite_float(_v, _def)
         else:
             try:
                 _cv = type(_def)(_v)
                 if isinstance(_cv, float) and not math.isfinite(_cv):
                     continue
                 out[_name] = _cv
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
     out["fullmap_map_id"] = str(data.get("fullmap_map_id") or "").strip()[:32]
     out["fullmap_map_json"] = str(data.get("fullmap_map_json") or "").strip()[:512]
@@ -446,7 +495,7 @@ def _coerce(data) -> dict:
                 for _v in list(_raw_ids)[:256]:
                     try:
                         _ids.append(int(_v))
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, OverflowError):
                         continue
                 if _ids:
                     clean[_mid_s] = sorted(set(_ids))
@@ -460,16 +509,20 @@ def _coerce(data) -> dict:
             if not _mid_s or not isinstance(_ent, dict):
                 continue
             _pids, _lids = [], []
-            for _v in list(_ent.get("platforms") or [])[:256]:
-                try:
-                    _pids.append(int(_v))
-                except (TypeError, ValueError):
-                    continue
-            for _v in list(_ent.get("ladders") or [])[:256]:
-                try:
-                    _lids.append(int(_v))
-                except (TypeError, ValueError):
-                    continue
+            _raw_p = _ent.get("platforms")
+            if isinstance(_raw_p, (list, tuple, set)):
+                for _v in list(_raw_p)[:256]:
+                    try:
+                        _pids.append(int(_v))
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+            _raw_l = _ent.get("ladders")
+            if isinstance(_raw_l, (list, tuple, set)):
+                for _v in list(_raw_l)[:256]:
+                    try:
+                        _lids.append(int(_v))
+                    except (TypeError, ValueError, OverflowError):
+                        continue
             if _pids or _lids:
                 clean[_mid_s] = {"platforms": sorted(set(_pids)),
                                  "ladders": sorted(set(_lids))}
@@ -483,23 +536,18 @@ def _coerce(data) -> dict:
         if isinstance(raw, (list, tuple)) and len(raw) >= 2:
             try:
                 lo, hi = float(raw[0]), float(raw[1])
-                if hi < lo:
-                    lo, hi = hi, lo
-                out[field] = [max(0.0, min(500.0, lo)), max(0.0, min(500.0, hi))]
-            except (TypeError, ValueError):
+                if math.isfinite(lo) and math.isfinite(hi):
+                    if hi < lo:
+                        lo, hi = hi, lo
+                    out[field] = [max(0.0, min(500.0, lo)), max(0.0, min(500.0, hi))]
+            except (TypeError, ValueError, OverflowError):
                 pass
     for field, cap in (("fullmap_dwell_danger_radius_px", 200.0),
                        ("fullmap_dwell_repeat_shift_px", 500.0)):
-        try:
-            out[field] = max(0.0, min(cap, float(data.get(field, out[field]))))
-        except (TypeError, ValueError):
-            pass
-    try:
-        out["fullmap_dwell_stay_prob"] = max(
-            0.0, min(1.0, float(data.get("fullmap_dwell_stay_prob",
-                                        out["fullmap_dwell_stay_prob"]))))
-    except (TypeError, ValueError):
-        pass
+        out[field] = _finite_float(data.get(field, out[field]), out[field], 0.0, cap)
+    out["fullmap_dwell_stay_prob"] = _finite_float(
+        data.get("fullmap_dwell_stay_prob", out["fullmap_dwell_stay_prob"]),
+        out["fullmap_dwell_stay_prob"], 0.0, 1.0)
     out["fullmap_roam_prob"] = _finite_float(
         data.get("fullmap_roam_prob", out["fullmap_roam_prob"]),
         out["fullmap_roam_prob"], 0.0, 1.0)
@@ -511,11 +559,12 @@ def _coerce(data) -> dict:
     if isinstance(raw_obs, (list, tuple)) and len(raw_obs) >= 2:
         try:
             lo, hi = float(raw_obs[0]), float(raw_obs[1])
-            if hi < lo:
-                lo, hi = hi, lo
-            out["fullmap_interrupt_observe_s"] = [
-                max(0.0, min(10.0, lo)), max(0.0, min(10.0, hi))]
-        except (TypeError, ValueError):
+            if math.isfinite(lo) and math.isfinite(hi):
+                if hi < lo:
+                    lo, hi = hi, lo
+                out["fullmap_interrupt_observe_s"] = [
+                    max(0.0, min(10.0, lo)), max(0.0, min(10.0, hi))]
+        except (TypeError, ValueError, OverflowError):
             pass
     for field in ("attack_key", "group_attack_key", "jump_key", "teleport_key",
                   "loot_key", "heal_key", "mana_key"):
@@ -531,11 +580,7 @@ def _coerce(data) -> dict:
         potion_on = potion_on.strip().lower() in ("1", "true", "yes", "on")
     out["potion_enabled"] = bool(potion_on)
     for field in ("hp_potion_pct", "mp_potion_pct"):
-        try:
-            out[field] = max(0, min(100, int(float(
-                data.get(field, out[field])))))
-        except (TypeError, ValueError):
-            pass
+        out[field] = _finite_int(data.get(field, out[field]), out[field], 0, 100)
     # 群攻开关：旧版 attack_mode=group 的配置自动迁移为开启
     grp_en = data.get("group_attack_enabled", None)
     if grp_en is None:
@@ -575,12 +620,9 @@ def _coerce(data) -> dict:
     token = str(data.get("ugp1_token_hex") or "").strip()
     if token:
         out["ugp1_token_hex"] = token[:128]
-    try:
-        out["ugp1_mouse_gain"] = max(
-            0.20, min(5.0, float(data.get("ugp1_mouse_gain",
-                                          out["ugp1_mouse_gain"]))))
-    except (TypeError, ValueError):
-        pass
+    out["ugp1_mouse_gain"] = _finite_float(
+        data.get("ugp1_mouse_gain", out["ugp1_mouse_gain"]),
+        out["ugp1_mouse_gain"], 0.20, 5.0)
     mouse_out = data.get("ugp1_mouse_output_enabled",
                          out["ugp1_mouse_output_enabled"])
     if isinstance(mouse_out, str):
@@ -588,43 +630,25 @@ def _coerce(data) -> dict:
     out["ugp1_mouse_output_enabled"] = bool(mouse_out)
     prewarm = data.get("ugp1_prewarm_click")
     if isinstance(prewarm, (list, tuple)) and len(prewarm) >= 2:
-        try:
-            out["ugp1_prewarm_click"] = [
-                max(0, min(8192, int(prewarm[0]))),
-                max(0, min(8192, int(prewarm[1])))]
-        except (TypeError, ValueError):
-            pass
+        out["ugp1_prewarm_click"] = [
+            _finite_int(prewarm[0], out["ugp1_prewarm_click"][0], 0, 8192),
+            _finite_int(prewarm[1], out["ugp1_prewarm_click"][1], 0, 8192)]
     out["bridge_host"] = (str(data.get("bridge_host") or "").strip()[:64]
                           or DEFAULT_KEY_CONFIG["bridge_host"])
-    try:
-        out["bridge_port"] = max(1, min(65535, int(
-            data.get("bridge_port", out["bridge_port"]))))
-    except (TypeError, ValueError):
-        pass
+    out["bridge_port"] = _finite_int(
+        data.get("bridge_port", out["bridge_port"]), out["bridge_port"], 1, 65535)
     mode = str(data.get("grind_mode") or "").strip().lower()
     if mode in ("platform_patrol", "dual_layer", "multi_layer", "patrol"):
         out["grind_mode"] = mode
-    try:
-        out["detect_fps"] = max(5, min(20, int(data.get("detect_fps",
-                                                       out["detect_fps"]))))
-    except (TypeError, ValueError):
-        pass
-    try:
-        out["tolerance_px"] = max(0, min(5000, int(data.get("tolerance_px",
-                                                          out["tolerance_px"]))))
-    except (TypeError, ValueError):
-        pass
+    out["detect_fps"] = _finite_int(
+        data.get("detect_fps", out["detect_fps"]), out["detect_fps"], 5, 20)
+    out["tolerance_px"] = _finite_int(
+        data.get("tolerance_px", out["tolerance_px"]), out["tolerance_px"], 0, 5000)
     for field in ("patrol_range_w_px", "patrol_range_h_px"):
-        try:
-            out[field] = max(0, min(5000, int(data.get(field, out[field]))))
-        except (TypeError, ValueError):
-            pass
-    try:
-        out["patrol_teleport_dist_px"] = max(
-            0, min(5000, int(data.get("patrol_teleport_dist_px",
-                                      out["patrol_teleport_dist_px"]))))
-    except (TypeError, ValueError):
-        pass
+        out[field] = _finite_int(data.get(field, out[field]), out[field], 0, 5000)
+    out["patrol_teleport_dist_px"] = _finite_int(
+        data.get("patrol_teleport_dist_px", out["patrol_teleport_dist_px"]),
+        out["patrol_teleport_dist_px"], 0, 5000)
     tp_order = str(data.get("patrol_teleport_order") or "").strip().lower()
     if tp_order in ("dir_then_key", "key_then_dir"):
         out["patrol_teleport_order"] = tp_order
@@ -638,24 +662,21 @@ def _coerce(data) -> dict:
         def _num(key):
             try:
                 val = center.get(key)
-                return None if val is None else float(val)
-            except (TypeError, ValueError):
+                if val is None:
+                    return None
+                fv = float(val)
+                return fv if math.isfinite(fv) else None
+            except (TypeError, ValueError, OverflowError):
                 return None
         px, py = _num("x"), _num("y")
         nx, ny = _num("nx"), _num("ny")
-        try:
-            zw = max(0, int(center.get("zone_w") or 0))
-            zh = max(0, int(center.get("zone_h") or 0))
-        except (TypeError, ValueError):
-            zw = zh = 0
+        zw = _finite_int(center.get("zone_w") or 0, 0, 0)
+        zh = _finite_int(center.get("zone_h") or 0, 0, 0)
         out["platform_center"] = {"x": px, "y": py, "nx": nx, "ny": ny,
                                   "zone_w": zw, "zone_h": zh}
-    try:
-        out["preview_hold_ms"] = max(
-            0, min(2000, int(data.get("preview_hold_ms",
-                                      out["preview_hold_ms"]))))
-    except (TypeError, ValueError):
-        pass
+    out["preview_hold_ms"] = _finite_int(
+        data.get("preview_hold_ms", out["preview_hold_ms"]),
+        out["preview_hold_ms"], 0, 2000)
     name = str(data.get("realme_class") or "").strip()
     if name:
         out["realme_class"] = name
@@ -674,11 +695,13 @@ def _coerce(data) -> dict:
     hat_hsv = data.get("realme_hat_hsv")
     if isinstance(hat_hsv, (list, tuple)) and len(hat_hsv) == 3:
         try:
-            h, s, v = (int(float(x)) for x in hat_hsv)
-            out["realme_hat_hsv"] = [max(0, min(179, h)),
-                                     max(0, min(255, s)),
-                                     max(0, min(255, v))]
-        except (TypeError, ValueError):
+            vals = [float(x) for x in hat_hsv]
+            if all(math.isfinite(x) for x in vals):
+                h, s, v = (int(x) for x in vals)
+                out["realme_hat_hsv"] = [max(0, min(179, h)),
+                                         max(0, min(255, s)),
+                                         max(0, min(255, v))]
+        except (TypeError, ValueError, OverflowError):
             pass
     star_on = data.get("realme_star_enabled", out["realme_star_enabled"])
     if isinstance(star_on, str):
@@ -911,6 +934,15 @@ def _coerce(data) -> dict:
         if isinstance(_ev, str):
             _ev = _ev.strip().lower() in ("1", "true", "yes", "on")
         out[_ef] = bool(_ev)
+    out["realme_zoom_scale"] = _finite_float(
+        data.get("realme_zoom_scale", out["realme_zoom_scale"]),
+        out["realme_zoom_scale"], 1.0, 10.0)
+    out["realme_zoom_skip_conf"] = _finite_float(
+        data.get("realme_zoom_skip_conf", out["realme_zoom_skip_conf"]),
+        out["realme_zoom_skip_conf"], 0.0, 1.0)
+    out["realme_zoom_skip_age_s"] = _finite_float(
+        data.get("realme_zoom_skip_age_s", out["realme_zoom_skip_age_s"]),
+        out["realme_zoom_skip_age_s"], 0.0, 10.0)
     out["attack_stall_warn_s"] = _finite_float(
         data.get("attack_stall_warn_s", out["attack_stall_warn_s"]),
         out["attack_stall_warn_s"], 5.0, 3600.0)
@@ -923,18 +955,12 @@ def _coerce(data) -> dict:
     _rec_dir = str(data.get("jc_rec_dir") or "").strip()[:512]
     if _rec_dir:
         out["jc_rec_dir"] = _rec_dir
-    try:
-        out["hud_mask_bottom_px"] = max(
-            0, min(240, int(float(data.get(
-                "hud_mask_bottom_px", DEFAULT_KEY_CONFIG["hud_mask_bottom_px"])))))
-    except (TypeError, ValueError):
-        out["hud_mask_bottom_px"] = int(DEFAULT_KEY_CONFIG["hud_mask_bottom_px"])
-    try:
-        out["lie_detect_interval_ms"] = max(
-            100, min(5000, int(float(data.get("lie_detect_interval_ms",
-                                              out["lie_detect_interval_ms"])))))
-    except (TypeError, ValueError):
-        pass
+    out["hud_mask_bottom_px"] = _finite_int(
+        data.get("hud_mask_bottom_px", DEFAULT_KEY_CONFIG["hud_mask_bottom_px"]),
+        int(DEFAULT_KEY_CONFIG["hud_mask_bottom_px"]), 0, 240)
+    out["lie_detect_interval_ms"] = _finite_int(
+        data.get("lie_detect_interval_ms", out["lie_detect_interval_ms"]),
+        out["lie_detect_interval_ms"], 100, 5000)
     _lie_act = str(data.get("lie_detect_action") or out["lie_detect_action"]).strip().lower()
     out["lie_detect_action"] = _lie_act if _lie_act in ("stop", "pause", "alert_only") else "stop"
     return out
@@ -945,7 +971,7 @@ def load_key_config() -> dict:
     try:
         with open(key_config_path(), "r", encoding="utf-8") as fh:
             return _coerce(json.load(fh, parse_constant=_reject_json_constant))
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError, OverflowError):
         return _coerce(None)
 
 
@@ -953,9 +979,32 @@ def save_key_config(data: dict) -> None:
     """原子写入配置（禁止 NaN/Infinity）；失败只抛 OSError/ValueError，由调用方记日志。"""
     payload = _coerce(data)
     path = key_config_path()
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2, allow_nan=False)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with _SAVE_LOCK:
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2, allow_nan=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            last_err: OSError | None = None
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, path)
+                    last_err = None
+                    break
+                except PermissionError as exc:
+                    last_err = exc
+                    if attempt < 4:
+                        time.sleep(0.02)
+            if last_err is not None:
+                raise last_err
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+            raise

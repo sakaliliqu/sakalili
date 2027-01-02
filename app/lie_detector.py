@@ -66,6 +66,8 @@ def _longest_true_run(mask: np.ndarray) -> Optional[Tuple[int, int]]:
 def _to_gray(image: np.ndarray, color_order: str = "RGB") -> np.ndarray:
     if image.ndim == 2:
         return image
+    if image.ndim == 3 and image.shape[2] == 1:
+        return image[:, :, 0]
     order = str(color_order or "RGB").upper()
     if image.shape[2] == 4:
         code = cv2.COLOR_BGRA2GRAY if order == "BGR" else cv2.COLOR_RGBA2GRAY
@@ -200,7 +202,11 @@ class DialogValidator:
 
     def game_body_rect(self, gray: np.ndarray, rect: Rect) -> Optional[Rect]:
         x, y, w, h = rect
+        if w <= 0 or h <= 0:
+            return None
         roi = gray[y : y + h, x : x + w]
+        if roi.size == 0:
+            return None
         if w > 900:
             work = cv2.resize(roi, (750, max(1, round(750 * h / w))))
         else:
@@ -369,8 +375,35 @@ def detect_dialogs_fullframe(
     color_order: str = "RGB",
 ) -> Dict[str, object]:
     t0 = time.perf_counter()
+    if image is None or getattr(image, "size", 0) == 0 or getattr(image, "ndim", 0) < 2:
+        return {
+            "detected": False,
+            "kind": "",
+            "label": KIND_LABELS.get("", "无"),
+            "small": None,
+            "game": None,
+            "title": None,
+            "title_matched": False,
+            "cost_ms": 0.0,
+            "analysis_size": (0, 0),
+            "ts": time.time(),
+        }
     h, w = image.shape[:2]
-    scale = min(1.0, max_width / float(w)) if w > 0 else 1.0
+    if h <= 0 or w <= 0:
+        return {
+            "detected": False,
+            "kind": "",
+            "label": KIND_LABELS.get("", "无"),
+            "small": None,
+            "game": None,
+            "title": None,
+            "title_matched": False,
+            "cost_ms": 0.0,
+            "analysis_size": (0, 0),
+            "ts": time.time(),
+        }
+    mw = int(max_width) if max_width is not None else 0
+    scale = min(1.0, mw / float(w)) if (mw > 0 and w > 0) else 1.0
     if scale < 1.0:
         work_w = max(1, round(w * scale))
         work_h = max(1, round(h * scale))
@@ -422,10 +455,13 @@ class LieDetectWorker(QObject):
         self._stop = False
         self._validator: Optional[DialogValidator] = None
         self._loose_streak = 0
+        self._gen = 0
 
     def submit(self, frame: np.ndarray, *, loose_popup: bool = False,
                manual: bool = False, color_order: str = "RGB") -> None:
         with self._lock:
+            if self._stop:
+                return
             self._pending = {
                 "frame": frame,
                 "loose_popup": bool(loose_popup),
@@ -435,10 +471,16 @@ class LieDetectWorker(QObject):
         self._event.set()
 
     def reset_streak(self) -> None:
-        self._loose_streak = 0
+        with self._lock:
+            self._gen += 1
+            self._loose_streak = 0
+            self._pending = None
 
     def shutdown(self) -> None:
-        self._stop = True
+        with self._lock:
+            self._stop = True
+            self._gen += 1
+            self._pending = None
         self._event.set()
 
     def run(self) -> None:
@@ -454,6 +496,7 @@ class LieDetectWorker(QObject):
             with self._lock:
                 task = self._pending
                 self._pending = None
+                gen = self._gen
             if task is None:
                 continue
             frame = task.get("frame")
@@ -469,18 +512,21 @@ class LieDetectWorker(QObject):
                     color_order=str(task.get("color_order") or "RGB"),
                 )
                 manual = bool(task.get("manual", False))
-                # 防抖确认：标题模板命中置信度高，1 帧即确认；
-                # 宽松模式无标题命中需连续 2 帧确认，避免普通大窗瞬间误停机。
-                if res["detected"]:
-                    if res["title_matched"] or manual:
-                        confirmed = True
-                        self._loose_streak = 2
+                with self._lock:
+                    if self._stop or gen != self._gen:
+                        continue
+                    # 防抖确认：标题模板命中置信度高，1 帧即确认；
+                    # 宽松模式无标题命中需连续 2 帧确认，避免普通大窗瞬间误停机。
+                    if res["detected"]:
+                        if res["title_matched"] or manual:
+                            confirmed = True
+                            self._loose_streak = 2
+                        else:
+                            self._loose_streak += 1
+                            confirmed = self._loose_streak >= 2
                     else:
-                        self._loose_streak += 1
-                        confirmed = self._loose_streak >= 2
-                else:
-                    self._loose_streak = 0
-                    confirmed = False
+                        self._loose_streak = 0
+                        confirmed = False
                 res["confirmed"] = confirmed
                 res["manual"] = manual
                 self.updated.emit(res)

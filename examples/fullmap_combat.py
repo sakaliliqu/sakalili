@@ -102,9 +102,10 @@ def scanline_stand(monster_xs: Sequence[float], radius: float,
         return None
     if not math.isfinite(radius) or radius <= 0:
         return None
-    xs = [float(x) for x in monster_xs if _finite(x)]
-    if not xs:
+    valid_xs = [(idx, float(x)) for idx, x in enumerate(monster_xs) if _finite(x)]
+    if not valid_xs:
         return None
+    xs_by_idx = {idx: x for idx, x in valid_xs}
     bounds = None
     if legal_bounds is not None:
         try:
@@ -115,7 +116,7 @@ def scanline_stand(monster_xs: Sequence[float], radius: float,
             return None
         bounds = (min(lo, hi), max(lo, hi))
     intervals = []
-    for index, x in enumerate(xs):
+    for index, x in valid_xs:
         lo, hi = x - radius, x + radius
         if bounds is not None:
             lo, hi = max(lo, bounds[0]), min(hi, bounds[1])
@@ -124,35 +125,52 @@ def scanline_stand(monster_xs: Sequence[float], radius: float,
     if not intervals:
         return None
 
-    # hi+epsilon 让闭区间的端点接触仍算覆盖；epsilon 只用于事件排序，不改变输出坐标。
+    # 精确闭区间扫描线：同坐标先处理进入(0)再处理离开(1)，不引入 hi+eps 越界漂移。
     eps = max(1e-7, radius * 1e-9)
     events = []
     for lo, hi, _index in intervals:
-        events.append((lo, 1))
-        events.append((hi + eps, -1))
-    events.sort(key=lambda item: item[0])
+        events.append((lo, 0, 1))
+        events.append((hi, 1, -1))
+    events.sort(key=lambda item: (item[0], item[1]))
     active = 0
     best = -1
     segments: list[tuple[float, float]] = []
+
+    def _record_seg(seg_lo: float, seg_hi: float, cov: int) -> None:
+        nonlocal best, segments
+        if cov <= 0:
+            return
+        if cov > best:
+            best = cov
+            segments = [(seg_lo, seg_hi)]
+        elif cov == best:
+            segments.append((seg_lo, seg_hi))
+
     i = 0
-    while i < len(events):
+    n_ev = len(events)
+    while i < n_ev:
         x = events[i][0]
         j = i
-        while j < len(events) and events[j][0] == x:
-            active += events[j][1]
+        while j < n_ev and events[j][0] == x and events[j][1] == 0:
+            active += events[j][2]
             j += 1
-        end = events[j][0] if j < len(events) else x
-        if active > best:
-            best = active
-            segments = [(x, max(x, end))]
-        elif active == best:
-            segments.append((x, max(x, end)))
-        i = j
-    if best <= 0:
+        peak_at_x = active
+        k = j
+        while k < n_ev and events[k][0] == x:
+            active += events[k][2]
+            k += 1
+        if peak_at_x > active:
+            _record_seg(x, x, peak_at_x)
+        if k < n_ev and active > 0:
+            next_x = events[k][0]
+            if next_x > x:
+                _record_seg(x, next_x, active)
+        i = k
+    if best <= 0 or not segments:
         return None
 
     cur = float(current_x) if _finite(current_x) else None
-    current_coverage = (sum(1 for x in xs if abs(x - cur) <= radius + eps)
+    current_coverage = (sum(1 for _idx, x in valid_xs if abs(x - cur) <= radius + eps)
                         if cur is not None else 0)
     bias = min(1.0, max(0.0, float(center_bias)))
     def _segment_key(pair):
@@ -169,16 +187,23 @@ def scanline_stand(monster_xs: Sequence[float], radius: float,
                 -(hi - lo), lo)
 
     lo, hi = min(segments, key=_segment_key)
+    if bounds is not None:
+        lo = min(max(lo, bounds[0]), bounds[1])
+        hi = min(max(hi, bounds[0]), bounds[1])
+        if hi < lo:
+            lo = hi
     mid = (lo + hi) / 2.0
     covered = tuple(index for ilo, ihi, index in intervals
                     if ilo - eps <= mid <= ihi + eps)
     if not covered:
         return None
-    centroid = sum(xs[index] for index in covered) / len(covered)
+    centroid = sum(xs_by_idx[index] for index in covered) / len(covered)
     target = (1.0 - bias) * mid + bias * centroid
     # 向区间内部收一点，避免“最大覆盖”却把角色停在技能判定圈切线上。
     inner = min(radius * 0.08, max(0.0, hi - lo) * 0.25)
     target = min(max(target, lo + inner), hi - inner)
+    if bounds is not None:
+        target = min(max(target, bounds[0]), bounds[1])
     return StandingPlan(float(target), (float(lo), float(hi)),
                         int(best), tuple(sorted(covered)), int(current_coverage))
 
@@ -219,6 +244,9 @@ class MonsterHeatmap:
         self.samples: dict[object, list[float]] = {}
 
     def observe(self, monsters: Iterable[dict], now: float) -> None:
+        if not _finite(now):
+            return
+        now_f = float(now)
         for index, monster in enumerate(monsters):
             try:
                 x, y = float(monster["x"]), float(monster["y"])
@@ -231,9 +259,9 @@ class MonsterHeatmap:
                 key = ("anonymous", index)
             old = self.samples.get(key)
             weight = min(8.0, (old[3] if old else 0.0) + 1.0)
-            self.samples[key] = [x, y, float(now), weight]
+            self.samples[key] = [x, y, now_f, weight]
         expired = [key for key, sample in self.samples.items()
-                   if float(now) - sample[2] > self.ttl_s]
+                   if now_f - sample[2] > self.ttl_s]
         for key in expired:
             self.samples.pop(key, None)
         if len(self.samples) > self.max_samples:
@@ -242,52 +270,78 @@ class MonsterHeatmap:
             self.samples = dict(keep)
 
     def peak(self, now: float, bounds: tuple[float, float]) -> Optional[float]:
+        if not _finite(now):
+            return None
+        try:
+            blo, bhi = float(bounds[0]), float(bounds[1])
+        except (TypeError, ValueError, IndexError):
+            return None
+        if not (math.isfinite(blo) and math.isfinite(bhi)) or bhi < blo:
+            return None
+        now_f = float(now)
         events = []
         active_samples = []
         for x, _y, seen_at, count in self.samples.values():
-            age = max(0.0, float(now) - seen_at)
+            age = max(0.0, now_f - seen_at)
             if age > self.ttl_s:
                 continue
             weight = count * (0.5 ** (age / self.half_life_s))
             if weight <= 1e-6:
                 continue
-            lo, hi = max(bounds[0], x - self.radius), min(bounds[1], x + self.radius)
+            lo, hi = max(blo, x - self.radius), min(bhi, x + self.radius)
             if hi < lo:
                 continue
             active_samples.append((x, weight))
-            events.append((lo, weight))
-            events.append((hi + 1e-7, -weight))
+            events.append((lo, 0, weight))
+            events.append((hi, 1, -weight))
         if not events:
             return None
-        events.sort(key=lambda item: item[0])
+        events.sort(key=lambda item: (item[0], item[1]))
         density = 0.0
         best = -1.0
         segments = []
+
+        def _rec(seg_lo: float, seg_hi: float, val: float) -> None:
+            nonlocal best, segments
+            if val <= 1e-9:
+                return
+            if val > best + 1e-9:
+                best = val
+                segments = [(seg_lo, seg_hi)]
+            elif abs(val - best) <= 1e-9:
+                segments.append((seg_lo, seg_hi))
+
         i = 0
-        while i < len(events):
+        n_ev = len(events)
+        while i < n_ev:
             x = events[i][0]
             j = i
-            while j < len(events) and events[j][0] == x:
-                density += events[j][1]
+            while j < n_ev and events[j][0] == x and events[j][1] == 0:
+                density += events[j][2]
                 j += 1
-            end = events[j][0] if j < len(events) else x
-            if density > best + 1e-9:
-                best = density
-                segments = [(x, max(x, end))]
-            elif abs(density - best) <= 1e-9 and density > 0:
-                segments.append((x, max(x, end)))
-            i = j
+            peak_at_x = density
+            k = j
+            while k < n_ev and events[k][0] == x:
+                density += events[k][2]
+                k += 1
+            if peak_at_x > density + 1e-9:
+                _rec(x, x, peak_at_x)
+            if k < n_ev and density > 1e-9:
+                next_x = events[k][0]
+                if next_x > x:
+                    _rec(x, next_x, density)
+            i = k
         if best <= 0 or not segments:
             return None
         lo, hi = max(segments, key=lambda pair: pair[1] - pair[0])
-        mid = (lo + hi) / 2.0
+        mid = min(max((lo + hi) / 2.0, blo), bhi)
         near = [(x, weight) for x, weight in active_samples
                 if abs(x - mid) <= self.radius + 1e-6]
         if not near:
-            return min(max(mid, bounds[0]), bounds[1])
+            return float(mid)
         centroid = sum(x * weight for x, weight in near) / sum(w for _x, w in near)
         target = 0.65 * mid + 0.35 * centroid
-        return float(min(max(target, bounds[0]), bounds[1]))
+        return float(min(max(target, blo), bhi))
 
 
 class CombatBrain:
@@ -330,6 +384,10 @@ class CombatBrain:
         if external_hold:
             self.reset()
             return CombatDecision("idle", None, "external_takeover", "external")
+        if not (_finite(now) and _finite(current_x)):
+            return CombatDecision("idle", None, "invalid_state", "combat")
+        now = float(now)
+        current_x = float(current_x)
         if str(map_id) != str(self.map_id if self.map_id is not None else map_id):
             self.heatmaps.clear()
             self.reset()
@@ -378,10 +436,10 @@ class CombatBrain:
                                   bounds, current_x, self.center_bias)
             if plan is None:
                 return CombatDecision("idle", None, "cliff_no_legal_stand", "cliff")
-            outside_bounds = not (bounds[0] <= float(current_x) <= bounds[1])
-            need_move = (
+            outside_bounds = not (bounds[0] <= current_x <= bounds[1])
+            need_move = outside_bounds or (
                 abs(plan.x - current_x) > self.arrive_tol
-                and (outside_bounds or plan.current_coverage == 0
+                and (plan.current_coverage == 0
                      or plan.coverage > plan.current_coverage)
             )
             direction = 0 if not need_move else (1 if plan.x > current_x else -1)
@@ -404,13 +462,14 @@ class CombatBrain:
             self.empty_since = None
             return CombatDecision("patrol", None, "visible_blind_area_not_clear", "combat")
         if fresh and self.empty_since is None:
-            self.empty_since = float(now)
-        empty_for = max(0.0, float(now) - float(self.empty_since or now))
+            self.empty_since = now
+        empty_for = (max(0.0, now - float(self.empty_since))
+                     if self.empty_since is not None else 0.0)
         if empty_for < self.clear_confirm_s:
             return CombatDecision("idle", None, "clear_confirm", "combat")
 
         if self.last_dir and not self.return_used and self.early_return_step > 0:
-            target = float(current_x) - self.last_dir * self.early_return_step
+            target = current_x - self.last_dir * self.early_return_step
             target = min(max(target, bounds[0]), bounds[1])
             if abs(target - current_x) > self.arrive_tol:
                 self.return_target = target
@@ -503,34 +562,67 @@ class LootPlanner:
         # 避免按 16px 分桶的屏幕 X 位置整局被永久禁捡。
         self._attempts = {}
 
+    @staticmethod
+    def _drop_key(drop, x: Optional[float] = None) -> Optional[str]:
+        if not isinstance(drop, dict):
+            return None
+        raw_id = drop.get("id")
+        if raw_id is not None and str(raw_id) != "":
+            return str(raw_id)
+        if x is not None and _finite(x):
+            return "%d" % round(float(x))
+        try:
+            fx = float(drop.get("x"))
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(fx):
+            return None
+        return "%d" % round(fx)
+
     def _attempt_count(self, key: str, now: float) -> int:
         rec = self._attempts.get(key)
         if rec is None:
             return 0
+        now_f = float(now)
         if isinstance(rec, tuple):
             cnt, ts = rec
-            if ts is not None and (float(now) - float(ts)) > self.drop_ttl_s:
+            if ts is None:
+                self._attempts[key] = (int(cnt), now_f)
+                return int(cnt)
+            if (now_f - float(ts)) > self.drop_ttl_s:
                 self._attempts.pop(key, None)
                 return 0
             return int(cnt)
+        self._attempts[key] = (int(rec), now_f)
         return int(rec)
 
     def candidates(self, drops, player, now: float):
-        px = float(player[0])
-        now_f = float(now)
+        try:
+            px = float(player[0])
+            now_f = float(now)
+        except (TypeError, ValueError, IndexError):
+            return []
+        if not (math.isfinite(px) and math.isfinite(now_f)):
+            return []
         # 顺手清理已过期的尝试记录
         for k in list(self._attempts.keys()):
             self._attempt_count(k, now_f)
         out = []
         for drop in drops or []:
+            if not isinstance(drop, dict):
+                continue
             try:
                 x = float(drop.get("x"))
                 born = float(drop.get("ts", now_f))
             except (TypeError, ValueError):
                 continue
+            if not (math.isfinite(x) and math.isfinite(born)):
+                continue
             if now_f - born > self.drop_ttl_s:
                 continue
-            key = str(drop.get("id", "%d" % round(x)))
+            key = self._drop_key(drop, x)
+            if not key:
+                continue
             if self._attempt_count(key, now_f) >= self.max_attempts:
                 continue
             out.append({"id": key, "x": x, "dist": abs(x - px),
@@ -542,6 +634,7 @@ class LootPlanner:
                     fresh_monster_distance=None):
         """返回最近有效掉落物；贴脸怪优先时返回 None（先打完再捡）。"""
         if fresh_monster_distance is not None \
+                and _finite(fresh_monster_distance) \
                 and float(fresh_monster_distance) <= self.attack_priority_px:
             return None
         found = self.candidates(drops, player, now)
@@ -560,7 +653,11 @@ class LootPlanner:
     def note_attempt(self, target_id: str, now: float | None = None) -> bool:
         """记一次拾取尝试；返回 False 表示该目标暂放弃（过 drop_ttl_s 后自动重置）。"""
         key = str(target_id)
-        ts = float(now) if now is not None else None
+        ts = float(now) if (now is not None and _finite(now)) else None
+        if ts is not None:
+            for k in list(self._attempts.keys()):
+                if k != key:
+                    self._attempt_count(k, ts)
         prev = self._attempts.get(key)
         if isinstance(prev, tuple):
             cnt, old_ts = prev
@@ -576,7 +673,7 @@ class LootPlanner:
         """目标从掉落列表消失即认为拾取成功。"""
         key = str(target_id)
         for drop in drops or []:
-            if str(drop.get("id", "")) == key:
+            if self._drop_key(drop) == key:
                 return False
         self._attempts.pop(key, None)
         return True

@@ -372,6 +372,7 @@ class DetectWorker(QObject):
     def __init__(self) -> None:
         super().__init__()
         self._queue: queue.Queue = queue.Queue()
+        self._stop = threading.Event()
         self._detector = YoloDetector()
         self._device: str | None = None
         self._loaded_device: object = _DEVICE_UNSET
@@ -385,9 +386,17 @@ class DetectWorker(QObject):
                meta: dict | None = None) -> None:
         """jobs: [{"zone", "frame", "rect", "classes", "imgsz"}]，一次提交同一帧的
         多块裁图（屏幕模式 1~3 块）。"""
+        if self._stop.is_set():
+            return
         self._queue.put(("detect", req_id, path, jobs, conf, iou, meta or {}))
 
     def shutdown(self) -> None:
+        self._stop.set()
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
         self._queue.put(("quit",))
 
     def set_device(self, device) -> None:
@@ -406,9 +415,9 @@ class DetectWorker(QObject):
             torch.set_num_threads(min(4, max(1, (os.cpu_count() or 4) // 2)))
         except Exception:
             pass
-        while True:
+        while not self._stop.is_set():
             item = self._queue.get()
-            if item[0] == "quit":
+            if item[0] == "quit" or self._stop.is_set():
                 return
             _, req_id, path, jobs, conf, iou, meta = item
             try:

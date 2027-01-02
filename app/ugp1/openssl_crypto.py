@@ -196,6 +196,8 @@ class AESGCM:
             _lib.EVP_CIPHER_CTX_free(ctx)
 
     def decrypt(self, nonce: bytes, data: bytes, associated_data: bytes | None = None) -> bytes:
+        if len(nonce) < 8 or len(nonce) > 16:
+            raise ValueError("AES-GCM nonce must be 8..16 bytes")
         if len(data) < 16:
             raise InvalidTag("Ciphertext shorter than 16-byte GCM tag")
         ct = data[:-16]
@@ -346,7 +348,10 @@ class X25519PrivateKey:
                     shared_len = ctypes.c_size_t(32)
                     if _lib.EVP_PKEY_derive(pctx, shared_buf, ctypes.byref(shared_len)) != 1:
                         raise RuntimeError("EVP_PKEY_derive failed")
-                    return bytes(shared_buf[:shared_len.value])
+                    shared = bytes(shared_buf[:shared_len.value])
+                    if len(shared) != 32 or not any(shared):
+                        raise ValueError("Invalid X25519 shared secret")
+                    return shared
                 finally:
                     _lib.EVP_PKEY_CTX_free(pctx)
             finally:
@@ -358,6 +363,8 @@ class X25519PrivateKey:
 def hkdf_sha256(ikm: bytes, length: int, salt: bytes | None, info: bytes | None) -> bytes:
     """RFC 5869 HKDF-SHA256 implementation using stdlib hmac + hashlib."""
     hash_len = 32
+    if not isinstance(length, int) or isinstance(length, bool) or length <= 0 or length > 255 * hash_len:
+        raise ValueError(f"HKDF output length must be 1..{255 * hash_len}, got {length!r}")
     if not salt:
         salt = b"\x00" * hash_len
     prk = hmac.new(salt, ikm, hashlib.sha256).digest()

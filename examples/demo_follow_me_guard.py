@@ -188,6 +188,8 @@ def _ptr_client_rect(info):
         width, height = float(rect[2]), float(rect[3])
     except (TypeError, ValueError, IndexError):
         return None
+    if not all(math.isfinite(v) for v in (left, top, width, height)):
+        return None
     if width <= 1 or height <= 1:
         return None
     return left, top, width, height
@@ -235,7 +237,7 @@ def _jz_alert_scan(snap, state) -> None:
     """
     if not CONFIG.get("jz_alert_enabled", True):
         return
-    if snap is None or getattr(snap, "source", "screen") != "screen":
+    if snap is None or str(getattr(snap, "source", "screen") or "").strip().lower() in ("", "none"):
         return
     limit = CONFIG.get("jz_alert_min_conf", MIN_CONF)
     try:
@@ -243,11 +245,16 @@ def _jz_alert_scan(snap, state) -> None:
     except Exception:
         return
     now = time.monotonic()
+    snap_seq = getattr(snap, "seq", None)
     if not hits:
+        if snap_seq is not None and snap_seq == state.get("jz_absent_seq"):
+            return
+        state["jz_absent_seq"] = snap_seq
         state["jz_absent"] = int(state.get("jz_absent", 0)) + 1
         if state["jz_absent"] >= 2:
             state["jz_active"] = False
         return
+    state["jz_absent_seq"] = None
     state["jz_absent"] = 0
     if state.get("jz_active"):
         return
@@ -282,6 +289,9 @@ def _away_alert_tick(state, mm, settings, mode, now, on_rope: bool = False) -> N
     # 黄菱形缺失、或宿主标记为「保持的旧位置」时不判断，也不推进/清零计时
     if me is None or bool(mm.me.get("stale")):
         return
+    if mode in ("dual_layer", "multi_layer") and on_rope:
+        # 在绳子上时 X 由绳子决定：暂停离区判断（既不推进也不清零 away_since）
+        return
     reason = None
     detail = ""
     if mode in ("platform", "platform_patrol"):
@@ -293,8 +303,7 @@ def _away_alert_tick(state, mm, settings, mode, now, on_rope: bool = False) -> N
             dist = math.hypot(me[0] - pc[0], me[1] - pc[1])
             detail = (f"dist={dist:.1f}px > tol={tol:.0f}px，"
                       f"me=({me[0]:.1f},{me[1]:.1f}) 中心=({pc[0]:.1f},{pc[1]:.1f})")
-    elif mode in ("dual_layer", "multi_layer") and not on_rope:
-        # 在绳子上时 X 由绳子决定，不算离开安全区
+    elif mode in ("dual_layer", "multi_layer"):
         zones = settings.get("safe_zones") if isinstance(settings, dict) else None
         _zmin, _zmax = _safe_zone_x_range(zones, me[1]) if zones else (None, None)
         if zones and (_zmin is None or not (_zmin <= me[0] <= _zmax)):
@@ -433,6 +442,12 @@ def _dl_layer(me_cy, safe_zones, ropes):
     安全区按 Y 中点从上到下排序，上半数=upper、下半数=lower；
     只有 1 个安全区时用它自己的 Y 中点分上下；没有安全区时退回绳子几何。
     """
+    try:
+        me_cy = float(me_cy)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(me_cy):
+        return None
     zones = []
     for z in safe_zones or []:
         if not isinstance(z, dict):
@@ -442,7 +457,7 @@ def _dl_layer(me_cy, safe_zones, ropes):
             h = float(z.get("h") or 0)
         except (TypeError, ValueError):
             continue
-        if h <= 0:
+        if not (math.isfinite(y) and math.isfinite(h)) or h <= 0:
             continue
         zones.append((y, y + h, y + h / 2.0))
     if len(zones) >= 2:
@@ -455,7 +470,8 @@ def _dl_layer(me_cy, safe_zones, ropes):
             return min(abs(me_cy - y0), abs(me_cy - y1))
 
         idx = min(range(len(zones)), key=lambda i: _dist(zones[i]))
-        return "upper" if idx < len(zones) / 2.0 else "lower"
+        mid_cut = 0.5 * (zones[0][2] + zones[-1][2])
+        return "upper" if zones[idx][2] <= mid_cut else "lower"
     if len(zones) == 1:
         _y0, _y1, mid = zones[0]
         return "upper" if me_cy < mid else "lower"
@@ -573,6 +589,17 @@ def _reset_dual_layer_runtime(state, reason):
             "dl_grab_dir", "dl_transition_dir",
             "dl_sweet_zone", "dl_sweet_hold_since", "dl_force_brake_at",
             "dl_outside_sweet_since",
+            "dl_chase_cx", "dl_chase_at",
+            "dl_grab_cycle", "dl_grab_backoff_count", "dl_grab_backoff_until",
+            "dl_grab_rope_key", "dl_grab_rose_confirm", "dl_grab_rose_last_seq",
+            "dl_grab_diag_seq", "dl_grab_diag_at",
+            "dl_last_jump_at", "dl_jump_from_y", "dl_jump_log_at", "dl_jump_up_until",
+            "dl_switch_from_y", "dl_drop_nowhere_n", "dl_rope_still_log_at",
+            "dl_top_reach_since",
+            "dl_dbg_mm_seq", "dl_dbg_mm_frames", "dl_dbg_mm_t0",
+            "dl_mm_seq_at", "dl_mm_fps",
+            "dl_dbg_jump_until", "dl_dbg_jump_log_at", "dl_dbg_jump_y0", "dl_dbg_jump_t0",
+            "safety_pull_until", "safety_pull_block_dir",
             "dl_warned_no_zone"):
         state.pop(key, None)
     state["dl_phase"] = "IDLE"

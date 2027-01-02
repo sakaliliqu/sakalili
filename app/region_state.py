@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 import threading
@@ -46,12 +47,44 @@ def region_path() -> str:
 
 
 def _atomic_write(payload: dict, path: str) -> None:
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, allow_nan=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        last_err: OSError | None = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                if attempt < 4:
+                    time.sleep(0.015)
+        if last_err is not None:
+            raise last_err
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _finite_floats(vals) -> list[float] | None:
+    try:
+        out = [float(v) for v in vals]
+    except (TypeError, ValueError):
+        return None
+    if not out or not all(math.isfinite(v) for v in out):
+        return None
+    return out
 
 
 def center_in_zone(cx: float, cy: float, rect, margin: float = 0.0) -> bool:
@@ -97,20 +130,50 @@ def publish_region(region, reason: str = "", minimized: bool = False,
     """
     global _publish_version
     path = path or region_path()
-    outer = region
+    def _clean_rect4(rect) -> tuple[int, int, int, int] | None:
+        if not rect:
+            return None
+        fv = _finite_floats(rect)
+        if fv is None or len(fv) < 4:
+            return None
+        return (int(fv[0]), int(fv[1]), int(fv[2]), int(fv[3]))
+
+    def _clean_size2(sz) -> list[int] | None:
+        if not sz:
+            return None
+        fv = _finite_floats(sz)
+        if fv is None or len(fv) < 2:
+            return None
+        return [int(fv[0]), int(fv[1])]
+
+    outer = _clean_rect4(region)
+    sub = _clean_rect4(sub)
     zones = zones or {}
     zones_ratio = zones_ratio or {}
 
     def _zone_payload(rect) -> dict | None:
-        if not (outer and rect):
+        cr = _clean_rect4(rect)
+        if not (outer and cr):
             return None
-        return {"x": int(rect[0]), "y": int(rect[1]),
-                "w": int(rect[2]), "h": int(rect[3]),
-                "screen_x": int(outer[0]) + int(rect[0]),
-                "screen_y": int(outer[1]) + int(rect[1])}
+        return {"x": cr[0], "y": cr[1],
+                "w": cr[2], "h": cr[3],
+                "screen_x": outer[0] + cr[0],
+                "screen_y": outer[1] + cr[1]}
 
     zone_payload = {name: _zone_payload(rect) for name, rect in zones.items()}
     zone_payload = {k: v for k, v in zone_payload.items() if v}
+
+    clean_sub_ratio = _finite_floats(sub_ratio) if (outer and sub and sub_ratio) else None
+    clean_zones_ratio: dict[str, list[float]] = {}
+    if outer and zones_ratio:
+        for k, vals in zones_ratio.items():
+            if vals:
+                fv = _finite_floats(vals)
+                if fv is not None:
+                    clean_zones_ratio[k] = fv
+
+    clean_cap_rect = _clean_rect4(capture.get("rect")) if isinstance(capture, dict) else None
+    clean_cap_screen = _clean_rect4(capture.get("screen")) if isinstance(capture, dict) else None
 
     with _publish_lock:
         _publish_version += 1
@@ -119,31 +182,27 @@ def publish_region(region, reason: str = "", minimized: bool = False,
             "updated_at": time.time(),
             "minimized": bool(minimized),
             "reason": reason,
-            "image_size": list(image_size) if image_size else None,
-            "outer": ({"x": int(outer[0]), "y": int(outer[1]),
-                       "w": int(outer[2]), "h": int(outer[3])} if outer else None),
-            "sub": ({"x": int(sub[0]), "y": int(sub[1]),
-                     "w": int(sub[2]), "h": int(sub[3]),
-                     "screen_x": int(outer[0]) + int(sub[0]),
-                     "screen_y": int(outer[1]) + int(sub[1])}
+            "image_size": _clean_size2(image_size),
+            "outer": ({"x": outer[0], "y": outer[1],
+                       "w": outer[2], "h": outer[3]} if outer else None),
+            "sub": ({"x": sub[0], "y": sub[1],
+                     "w": sub[2], "h": sub[3],
+                     "screen_x": outer[0] + sub[0],
+                     "screen_y": outer[1] + sub[1]}
                     if (outer and sub) else None),
-            "sub_ratio": [float(v) for v in sub_ratio] if (outer and sub and sub_ratio) else None,
+            "sub_ratio": clean_sub_ratio,
             "zones": zone_payload,
-            "zones_ratio": {k: [float(v) for v in vals]
-                            for k, vals in zones_ratio.items() if vals}
-            if outer and zones_ratio else {},
+            "zones_ratio": clean_zones_ratio,
             "capture": ({"mode": str(capture.get("mode", "union")),
-                         "rect": ([int(v) for v in capture["rect"]]
-                                  if capture.get("rect") else None),
-                         "screen": ([int(v) for v in capture["screen"]]
-                                    if capture.get("screen") else None),
+                         "rect": list(clean_cap_rect) if clean_cap_rect else None,
+                         "screen": list(clean_cap_screen) if clean_cap_screen else None,
                          "window": (dict(capture["window"])
                                     if capture.get("window") else None)}
-                        if capture else None),
+                        if isinstance(capture, dict) else None),
         }
         try:
             _atomic_write(payload, path)
-        except OSError:
+        except (OSError, TypeError, ValueError):
             # 写失败不能影响界面，脚本侧会拿到旧值或"不可用"错误
             pass
     return payload
@@ -255,28 +314,61 @@ class RegionAPI:
     def _read_raw(self) -> dict:
         path = self._path_now()
         with self._lock:
-            try:
-                st = os.stat(path)
-            except OSError:
-                self._cached_raw = None
-                self._cached_key = None
-                raise RegionError(
-                    f"区域信息不可用：找不到 {path}。"
-                    "请确认程序正在运行（旧版本程序不含区域接口）。"
-                ) from None
-            key = (st.st_mtime_ns, st.st_size)
-            if key != self._cached_key or self._cached_raw is None:
+            st = None
+            last_os_err: OSError | None = None
+            for attempt in range(3):
                 try:
-                    with open(path, "r", encoding="utf-8") as fh:
-                        self._cached_raw = json.load(fh)
-                    self._cached_key = key
-                except (OSError, ValueError) as exc:
-                    raise RegionError(f"区域信息读取失败（文件损坏）: {exc}") from exc
+                    st = os.stat(path)
+                    last_os_err = None
+                    break
+                except PermissionError as exc:
+                    last_os_err = exc
+                    if attempt < 2:
+                        time.sleep(0.01)
+                except OSError:
+                    self._cached_raw = None
+                    self._cached_key = None
+                    raise RegionError(
+                        f"区域信息不可用：找不到 {path}。"
+                        "请确认程序正在运行（旧版本程序不含区域接口）。"
+                    ) from None
+            if st is None:
+                raise RegionError(f"区域信息读取失败（文件被占用）: {last_os_err}") from last_os_err
+            key = (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
+            if key != self._cached_key or self._cached_raw is None:
+                parsed = None
+                last_exc: Exception | None = None
+                for attempt in range(3):
+                    try:
+                        with open(path, "r", encoding="utf-8") as fh:
+                            parsed = json.load(fh)
+                        last_exc = None
+                        break
+                    except PermissionError as exc:
+                        last_exc = exc
+                        if attempt < 2:
+                            time.sleep(0.01)
+                    except (OSError, ValueError) as exc:
+                        last_exc = exc
+                        break
+                if last_exc is not None:
+                    raise RegionError(f"区域信息读取失败（文件损坏）: {last_exc}") from last_exc
+                if not isinstance(parsed, dict):
+                    self._cached_raw = None
+                    self._cached_key = None
+                    raise RegionError("区域信息格式无效（根节点不是 JSON 对象）")
+                self._cached_raw = parsed
+                self._cached_key = key
             return self._cached_raw or {}
 
     @staticmethod
     def _size_of(rect, what: str) -> tuple[int, int]:
-        w, h = int(rect.get("w", 0)), int(rect.get("h", 0))
+        if not isinstance(rect, dict):
+            raise RegionError(f"{what}格式无效，请重新框选或重新绘制。")
+        try:
+            w, h = int(rect.get("w", 0)), int(rect.get("h", 0))
+        except (TypeError, ValueError) as exc:
+            raise RegionError(f"{what}尺寸格式无效: {exc}") from exc
         if w <= 0 or h <= 0:
             raise RegionError(f"{what}尺寸无效（w={w}, h={h}），请重新框选或重新绘制。")
         return w, h
@@ -285,15 +377,21 @@ class RegionAPI:
                    outer_rect, sub_ratio) -> RegionInfo:
         w, h = self._size_of(rect, "区域")
         img_size = raw.get("image_size")
-        return RegionInfo(
-            x=int(rect["x"]), y=int(rect["y"]), w=w, h=h,
-            version=int(raw.get("version", 0)),
-            updated_at=float(raw.get("updated_at", 0.0)),
-            local_x=int(local_x), local_y=int(local_y),
-            outer_rect=outer_rect, sub_ratio=sub_ratio,
-            image_size=(int(img_size[0]), int(img_size[1])) if img_size else None,
-            reason=str(raw.get("reason", "")),
-        )
+        try:
+            parsed_img_size = None
+            if isinstance(img_size, (list, tuple)) and len(img_size) >= 2:
+                parsed_img_size = (int(img_size[0]), int(img_size[1]))
+            return RegionInfo(
+                x=int(rect["x"]), y=int(rect["y"]), w=w, h=h,
+                version=int(raw.get("version", 0)),
+                updated_at=float(raw.get("updated_at", 0.0)),
+                local_x=int(local_x), local_y=int(local_y),
+                outer_rect=outer_rect, sub_ratio=sub_ratio,
+                image_size=parsed_img_size,
+                reason=str(raw.get("reason", "")),
+            )
+        except (KeyError, TypeError, ValueError, IndexError) as exc:
+            raise RegionError(f"区域信息字段无效: {exc}") from exc
 
     def snapshot(self) -> RegionInfo:
         """最新**子区域**信息（RegionInfo）；不可用时抛 RegionError。"""
@@ -301,28 +399,31 @@ class RegionAPI:
         if raw.get("minimized"):
             raise RegionError("程序窗口已最小化，当前没有可用的识别区域。请先还原程序窗口。")
         outer = raw.get("outer")
-        if not outer:
+        if not outer or not isinstance(outer, dict):
             reason = raw.get("reason") or "尚未框选识别区域"
             raise RegionError(f"当前没有识别区域：{reason}。请在程序里点「框选屏幕区域」。")
         self._size_of(outer, "外层区域")
         sub = raw.get("sub")
-        if not sub:
+        if not sub or not isinstance(sub, dict):
             raise RegionError(
                 "尚未绘制子区域：脚本读取的是外层识别区域内部的子区域，"
                 "不会退化为整个外层区域。请在程序左侧预览图上按住鼠标左键拖出子区域。"
             )
-        outer_rect = (int(outer["x"]), int(outer["y"]), int(outer["w"]), int(outer["h"]))
-        ratio = raw.get("sub_ratio")
-        ratio = tuple(float(v) for v in ratio) if ratio else None
-        # sub 里的 x/y 是相对外层的局部坐标，RegionInfo 统一用屏幕绝对坐标
-        rect = {
-            "x": sub.get("screen_x", outer_rect[0] + int(sub.get("x", 0))),
-            "y": sub.get("screen_y", outer_rect[1] + int(sub.get("y", 0))),
-            "w": sub.get("w", 0),
-            "h": sub.get("h", 0),
-        }
-        return self._info_from(raw, rect, sub.get("x", 0), sub.get("y", 0),
-                               outer_rect, ratio)
+        try:
+            outer_rect = (int(outer["x"]), int(outer["y"]), int(outer["w"]), int(outer["h"]))
+            ratio = raw.get("sub_ratio")
+            ratio = tuple(float(v) for v in ratio) if isinstance(ratio, (list, tuple)) and ratio else None
+            # sub 里的 x/y 是相对外层的局部坐标，RegionInfo 统一用屏幕绝对坐标
+            rect = {
+                "x": sub.get("screen_x", outer_rect[0] + int(sub.get("x", 0))),
+                "y": sub.get("screen_y", outer_rect[1] + int(sub.get("y", 0))),
+                "w": sub.get("w", 0),
+                "h": sub.get("h", 0),
+            }
+            return self._info_from(raw, rect, sub.get("x", 0), sub.get("y", 0),
+                                   outer_rect, ratio)
+        except (KeyError, TypeError, ValueError, IndexError) as exc:
+            raise RegionError(f"子区域字段无效: {exc}") from exc
 
     def info(self) -> RegionInfo:
         """别名：最新子区域信息。"""
@@ -338,10 +439,14 @@ class RegionAPI:
         if raw.get("minimized"):
             raise RegionError("程序窗口已最小化，当前没有可用的识别区域。请先还原程序窗口。")
         region = raw.get("outer")
-        if not region:
+        if not region or not isinstance(region, dict):
             reason = raw.get("reason") or "尚未框选识别区域"
             raise RegionError(f"当前没有识别区域：{reason}。请在程序里点「框选屏幕区域」。")
-        rect = (int(region["x"]), int(region["y"]), int(region["w"]), int(region["h"]))
+        self._size_of(region, "外层区域")
+        try:
+            rect = (int(region["x"]), int(region["y"]), int(region["w"]), int(region["h"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RegionError(f"外层区域字段无效: {exc}") from exc
         return self._info_from(raw, region, 0, 0, rect, None)
 
     def zone(self, name: str) -> RegionInfo:
@@ -350,21 +455,28 @@ class RegionAPI:
         if raw.get("minimized"):
             raise RegionError("程序窗口已最小化，当前没有可用的识别区域。请先还原程序窗口。")
         outer = raw.get("outer")
-        if not outer:
+        if not outer or not isinstance(outer, dict):
             reason = raw.get("reason") or "尚未框选识别区域"
             raise RegionError(f"当前没有识别区域：{reason}。请在程序里点「框选屏幕区域」。")
-        outer_rect = (int(outer["x"]), int(outer["y"]), int(outer["w"]), int(outer["h"]))
-        z = (raw.get("zones") or {}).get(str(name))
-        if not z:
+        self._size_of(outer, "外层区域")
+        zones = raw.get("zones")
+        z = zones.get(str(name)) if isinstance(zones, dict) else None
+        if not z or not isinstance(z, dict):
             raise RegionError(
                 f"尚未绘制 {name} 子区域。请在程序左侧预览图上选中「{name}」后拖拽绘制。"
             )
-        rect = {"x": z.get("screen_x", outer_rect[0] + int(z.get("x", 0))),
-                "y": z.get("screen_y", outer_rect[1] + int(z.get("y", 0))),
-                "w": z.get("w", 0), "h": z.get("h", 0)}
-        ratio = (raw.get("zones_ratio") or {}).get(str(name))
-        return self._info_from(raw, rect, z.get("x", 0), z.get("y", 0),
-                               outer_rect, tuple(float(v) for v in ratio) if ratio else None)
+        try:
+            outer_rect = (int(outer["x"]), int(outer["y"]), int(outer["w"]), int(outer["h"]))
+            rect = {"x": z.get("screen_x", outer_rect[0] + int(z.get("x", 0))),
+                    "y": z.get("screen_y", outer_rect[1] + int(z.get("y", 0))),
+                    "w": z.get("w", 0), "h": z.get("h", 0)}
+            ratios = raw.get("zones_ratio")
+            ratio = ratios.get(str(name)) if isinstance(ratios, dict) else None
+            ratio_t = tuple(float(v) for v in ratio) if isinstance(ratio, (list, tuple)) and ratio else None
+            return self._info_from(raw, rect, z.get("x", 0), z.get("y", 0),
+                                   outer_rect, ratio_t)
+        except (KeyError, TypeError, ValueError, IndexError) as exc:
+            raise RegionError(f"{name} 子区域字段无效: {exc}") from exc
 
     def me(self) -> RegionInfo:
         """me 位置区域（屏幕绝对坐标）。"""
@@ -457,8 +569,13 @@ class RegionAPI:
             raw = self._read_raw()
         except RegionError as exc:
             return result(False, "no_file", 0, 0.0, None, str(exc))
-        version = int(raw.get("version", 0))
-        updated_at = float(raw.get("updated_at", 0.0))
+        try:
+            version = int(raw.get("version", 0))
+            updated_at = float(raw.get("updated_at", 0.0))
+            if not math.isfinite(updated_at):
+                updated_at = 0.0
+        except (TypeError, ValueError) as exc:
+            return result(False, "invalid", 0, 0.0, None, f"区域元信息损坏: {exc}")
         if raw.get("minimized"):
             return result(False, "minimized", version, updated_at, None,
                           "程序窗口已最小化，当前没有可用的识别区域。")
@@ -565,6 +682,8 @@ class RegionAPI:
     def mean_color(self, target: str = "sub") -> tuple[int, int, int]:
         """整个区域的平均颜色，返回 (B, G, R)。"""
         img = self.capture(target)
+        if getattr(img, "size", 0) == 0:
+            raise RegionError("抓取图像为空，无法计算平均颜色")
         b, g, r = img.reshape(-1, 3).mean(axis=0)
         return int(round(b)), int(round(g)), int(round(r))
 

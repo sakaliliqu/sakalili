@@ -2958,14 +2958,20 @@ class MainWindowCaptureMixin:
                     self.lkvm_name_edit.setText(name)
                 self._start_lkvm_capture()
 
-    def _stop_lkvm_publish(self, reason: str = "") -> None:
+    def _stop_lkvm_publish(self, reason: str = "", closing: bool = False) -> None:
+        is_closing = bool(closing or getattr(self, "_closing", False))
         self._lkvm_pub_stop.set()
         t = self._lkvm_pub_thread
         if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=0.4)
+            t.join(timeout=2.0 if is_closing else 0.4)
         self._lkvm_pub_latest = None
         self._lkvm_pub_pending_attach = False
         if t is not None and t.is_alive():
+            if is_closing:
+                if hasattr(self, "_lkvm_pub_timer"):
+                    self._lkvm_pub_timer.stop()
+                self._lkvm_pub_thread = None
+                return
             # 采集卡阻塞尚未完全退出：先保持按钮禁用与定时器轮询，防止并发开启第二个发布端
             if hasattr(self, "btn_lkvm_pub_start"):
                 self.btn_lkvm_pub_start.setEnabled(False)
@@ -3246,6 +3252,8 @@ class MainWindowCaptureMixin:
             return None
 
     def _on_detected(self, req_id: int, detections: list, speed: dict) -> None:
+        if getattr(self, "_closing", False):
+            return
         if req_id != self._latest_req:
             return
         # 区域已被清除后到达的旧结果：不要画到空白预览，也不要留在脚本通道里

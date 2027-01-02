@@ -800,7 +800,7 @@ class MainWindowIOMixin:
         「停止」按钮与 F12 共用同一条彻底停止路径，都会把 _stop_all_active 置位，
         此时不恢复转发。若脚本仍在运行或后台清键线程尚未退出，严禁宿主抢回 COM4。
         """
-        if getattr(self, "_stop_all_active", False):
+        if getattr(self, "_closing", False) or getattr(self, "_stop_all_active", False):
             return
         if self.script_runner.running:
             return
@@ -1578,24 +1578,53 @@ class MainWindowIOMixin:
             self._log_script(f"[保存] overlay_state.json 失败：{exc}")
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if getattr(self, "_closing", False):
+            super().closeEvent(event)
+            return
+        self._closing = True
+        self._stop_all_active = True
         # 先按当前界面状态统一落盘，再停止抓取/脚本
-        self._save_all_state()
-        self._stop_forward("程序退出")
-        self.forward_timer.stop()
-        self._stop_lkvm_reader()
-        self._stop_lkvm_publish()
-        self.capture_timer.stop()
-        self.coord_timer.stop()
+        try:
+            self._save_all_state()
+        except Exception:
+            pass
+        try:
+            self._stop_forward("程序退出")
+        except Exception:
+            pass
+        for _timer_name in (
+            "forward_timer", "capture_timer", "coord_timer",
+            "_ugp1_down_timer", "um_cursor_timer", "ptr_trail_timer",
+            "_lkvm_pub_timer", "_log_flush_timer",
+        ):
+            _tmr = getattr(self, _timer_name, None)
+            if _tmr is not None:
+                try:
+                    _tmr.stop()
+                except Exception:
+                    pass
+        try:
+            _app = QApplication.instance()
+            _wf = getattr(self, "_wheel_filter", None)
+            if _app is not None and _wf is not None:
+                _app.removeEventFilter(_wf)
+        except Exception:
+            pass
+        try:
+            self._stop_lkvm_reader()
+        except Exception:
+            pass
+        try:
+            self._stop_lkvm_publish("程序退出", closing=True)
+        except Exception:
+            pass
         self._ugp1_mute_notify = True      # 关窗是主动停止，不发断线提醒
         self._ugp1_alert_pending = False
-        self._ugp1_down_timer.stop()
-        if self._zoom_dialog is not None:
+        if getattr(self, "_zoom_dialog", None) is not None:
             try:
                 self._zoom_dialog.close()
             except Exception:
                 pass
-        publish_empty("程序已退出")
-        publish_region(None, "程序已退出", minimized=False, sub=None, sub_ratio=None)
         try:
             self.ugp1.stop("程序退出")
         except Exception:
@@ -1603,13 +1632,24 @@ class MainWindowIOMixin:
         try:
             # 关窗：无论脚本是否还在跑，勾选框都先回弹
             self._set_auto_check(False)
+        except Exception:
+            pass
+        try:
             if self.script_runner.running:
                 # 退出时阻塞等一小会儿，确保子进程已被回收
                 self.script_runner.stop(wait=2.0)
-            try:
-                self.core.release_all()
-            except (Exception, PhysicalOutputLost):
-                pass
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "_wait_release_done"):
+                self._wait_release_done(timeout=2.0, cancel_pending=True)
+        except Exception:
+            pass
+        try:
+            self.core.release_all()
+        except (Exception, PhysicalOutputLost):
+            pass
+        try:
             self.core.close()
         except (Exception, PhysicalOutputLost):
             pass
@@ -1617,30 +1657,41 @@ class MainWindowIOMixin:
             self.monitor.stop()
         except Exception:
             pass
-        if self.capturer is not None:
-            self.capturer.close()
-        if self.camera_capturer is not None:
-            self.camera_capturer.close()
-        if self.window_capturer is not None:
-            self.window_capturer.close()
+        for _cap_name in ("capturer", "camera_capturer", "window_capturer"):
+            _cap = getattr(self, _cap_name, None)
+            if _cap is not None:
+                try:
+                    _cap.close()
+                except Exception:
+                    pass
+        # 先停掉所有后台识别/OCR/测谎工作线程，再清空并落盘共享状态文件，
+        # 防止迟到结果覆盖“程序已退出”标记。
+        for _w_name, _t_name, _wait_ms in (
+            ("detect_worker", "detect_thread", 2000),
+            ("vital_worker", "vital_thread", 1000),
+            ("lie_worker", "lie_thread", 1000),
+        ):
+            try:
+                _w = getattr(self, _w_name, None)
+                if _w is not None and hasattr(_w, "shutdown"):
+                    _w.shutdown()
+            except Exception:
+                pass
+            try:
+                _t = getattr(self, _t_name, None)
+                if _t is not None:
+                    _t.quit()
+                    if not _t.wait(_wait_ms):
+                        # 防止 QThread 仍在运行而被父 QObject 析构触发 Qt abort
+                        _t.setParent(None)
+            except Exception:
+                pass
         try:
-            self.detect_worker.shutdown()
-            self.detect_thread.quit()
-            self.detect_thread.wait(2000)
+            publish_empty("程序已退出")
         except Exception:
             pass
         try:
-            self.vital_worker.shutdown()
-            self.vital_thread.quit()
-            self.vital_thread.wait(1000)
-        except Exception:
-            pass
-        try:
-            if hasattr(self, "lie_worker"):
-                self.lie_worker.shutdown()
-            if hasattr(self, "lie_thread"):
-                self.lie_thread.quit()
-                self.lie_thread.wait(1000)
+            publish_region(None, "程序已退出", minimized=False, sub=None, sub_ratio=None)
         except Exception:
             pass
         # 退出前把内存缓存强制落盘，避免最后 200ms 的降频窗口里的状态丢失
@@ -1653,8 +1704,6 @@ class MainWindowIOMixin:
         except Exception:
             pass
         try:
-            if hasattr(self, "_log_flush_timer"):
-                self._log_flush_timer.stop()
             self._flush_log_files()
         except Exception:
             pass

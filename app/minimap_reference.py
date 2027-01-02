@@ -95,7 +95,7 @@ class MinimapReference:
         self.box_w = 0
         self.box_h = 0
         self.origin = (0.0, 0.0)  # 参考图 (0,0) 相对 canvas 面板原点的偏移
-        self.mtime = 0.0       # 参考图文件 mtime（变了要重载）
+        self.mtime = (0.0, 0.0)       # (png_mtime, json_mtime)，任一变化重载
         self.meta = {}
         self._load()
 
@@ -109,29 +109,37 @@ class MinimapReference:
             return
         try:
             with open(js, encoding="utf-8") as fp:
-                self.meta = json.load(fp) or {}
+                meta = json.load(fp) or {}
             try:
-                self.mtime = float(os.path.getmtime(png))
+                mtime = (float(os.path.getmtime(png)), float(os.path.getmtime(js)))
             except OSError:
-                self.mtime = 0.0
+                mtime = (0.0, 0.0)
             # 项目路径含中文，cv2.imread 会静默失败，必须 fromfile + imdecode
             img = cv2.imdecode(np.fromfile(png, dtype=np.uint8),
                                cv2.IMREAD_COLOR)
             if img is None or not img.size:
                 return
-            self.rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
             g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            self.gray = g.astype(np.float32)
-            self.box_w = int(self.meta.get("box_w") or 0)
-            self.box_h = int(self.meta.get("box_h") or 0)
+            gray = g.astype(np.float32)
+            box_w = int(meta.get("box_w") or 0)
+            box_h = int(meta.get("box_h") or 0)
             try:
-                op = self.meta.get("origin_panel") or (0.0, 0.0)
-                self.origin = (float(op[0]), float(op[1]))
+                op = meta.get("origin_panel") or (0.0, 0.0)
+                origin = (float(op[0]), float(op[1]))
             except (TypeError, ValueError, IndexError):
-                self.origin = (0.0, 0.0)
+                origin = (0.0, 0.0)
+            self.meta = meta
+            self.rgb = rgb
+            self.gray = gray
+            self.box_w = box_w
+            self.box_h = box_h
+            self.origin = origin
+            self.mtime = mtime
         except Exception:
             self.gray = None
             self.rgb = None
+            self.mtime = (0.0, 0.0)
 
     # ------------------------------------------------------------------ #
     def available(self) -> bool:
@@ -190,9 +198,13 @@ class MinimapReference:
             if (isinstance(prepared, (tuple, list)) and len(prepared) >= 2
                     and prepared[0] is not None and prepared[1] is not None):
                 pg, pm = prepared[0], prepared[1]
-                if dx_crop or dy_crop:
-                    gray = pg[dy_crop:dy_crop + h, dx_crop:dx_crop + w]
-                    mask = pm[dy_crop:dy_crop + h, dx_crop:dx_crop + w]
+                if pg.shape[:2] != (h, w) or pm.shape[:2] != (h, w):
+                    if (pg.shape[0] >= dy_crop + h and pg.shape[1] >= dx_crop + w
+                            and pm.shape[0] >= dy_crop + h and pm.shape[1] >= dx_crop + w):
+                        gray = pg[dy_crop:dy_crop + h, dx_crop:dx_crop + w]
+                        mask = pm[dy_crop:dy_crop + h, dx_crop:dx_crop + w]
+                    else:
+                        gray, mask = _terrain_pair(sub_rgb)
                 else:
                     gray, mask = pg, pm
             else:
@@ -200,6 +212,8 @@ class MinimapReference:
         except Exception:
             return None
         if gray is None or mask is None:
+            return None
+        if gray.shape[:2] != (h, w) or mask.shape[:2] != (h, w):
             return None
         m = (mask > 0).astype(np.float32)
         if float(m.sum()) < MIN_TERRAIN:
@@ -268,9 +282,13 @@ def get_reference(map_id: str):
         _CACHE["checked_at"] = now
         try:
             png = os.path.join(obj._dir, f"minimap_ref_{key}.png")
-            m = float(os.path.getmtime(png)) if os.path.isfile(png) else 0.0
+            js = os.path.join(obj._dir, f"minimap_ref_{key}.json")
+            m = (
+                float(os.path.getmtime(png)) if os.path.isfile(png) else 0.0,
+                float(os.path.getmtime(js)) if os.path.isfile(js) else 0.0,
+            )
         except OSError:
-            m = 0.0
+            m = (0.0, 0.0)
         if m != obj.mtime:
             obj = MinimapReference(key)
             _CACHE["obj"] = obj

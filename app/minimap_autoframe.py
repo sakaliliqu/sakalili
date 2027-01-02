@@ -249,7 +249,13 @@ def find_inner_box(frame: np.ndarray,
              "score": 0.0, "dark": 0.0, "mean": 0.0, "reason": "unavailable"}
     if cv2 is None or frame is None:
         return empty
+    if getattr(frame, "ndim", 0) != 3 or frame.shape[2] not in (3, 4):
+        return empty
+    if frame.shape[2] == 4:
+        frame = frame[:, :, :3]
     fh, fw = frame.shape[:2]
+    if fh <= 0 or fw <= 0:
+        return {**empty, "reason": "empty_roi"}
     if roi is None:
         roi = (0, 0, int(fw * ROI_W_RATIO), int(fh * ROI_H_RATIO))
     rx, ry, rw, rh = (int(v) for v in roi)
@@ -384,9 +390,13 @@ class CanvasStitcher:
     def _match(self, anchor, gray, terrain_mask=None, tpl_rect=None):
         """在 gray 中定位 anchor 的模板，返回 (dx, dy, conf, edge)。"""
         h, w = gray.shape[:2]
+        if anchor is None or anchor.shape[:2] != (h, w):
+            return 0.0, 0.0, 0.0, True
         tx, ty, tw, th = (tpl_rect if tpl_rect is not None
                           else self._template_rect(h, w))
         tpl = anchor[ty:ty + th, tx:tx + tw]
+        if tpl.shape[:2] != (th, tw):
+            return 0.0, 0.0, 0.0, True
         mask = None
         if terrain_mask is not None:
             mask = terrain_mask[ty:ty + th, tx:tx + tw]
@@ -438,31 +448,45 @@ class CanvasStitcher:
         tx, ty, tw, th = tpl_rect
         if tw < 8 or th < 6 or tx + tw > w or ty + th > h:
             return list(self.offset), self.conf
-        if self.anchor is None:
-            self.anchor = gray.copy()
-            self.anchor_mask = None if mask is None else mask.copy()
+
+        def _mask_usable() -> bool:
+            if mask is None:
+                return True
+            sub_m = mask[ty:ty + th, tx:tx + tw]
+            return sub_m.shape[:2] == (th, tw) and cv2.countNonZero(sub_m) >= 8
+
+        if self.anchor is None or self.anchor.shape[:2] != (h, w):
+            if _mask_usable():
+                self.anchor = gray.copy()
+                self.anchor_mask = None if mask is None else mask.copy()
+                self.anchor_off = list(self.offset)
+            else:
+                self.conf = 0.0
             return list(self.offset), self.conf
         dx, dy, conf, edge = self._match(self.anchor, gray, self.anchor_mask,
                                          tpl_rect=tpl_rect)
         self.conf = conf
-        # 单帧位移上限：画布每帧只走 1~2px，突跳说明匹配到了相似地形
-        if abs(dx) > self.max_step or abs(dy) > self.max_step:
-            self.anchor = gray.copy()
-            self.anchor_mask = None if mask is None else mask.copy()
-            self.anchor_off = list(self.offset)
+        # 低置信度或单帧位移越限：不写入不可信位移，仅在当前帧地形掩膜有效时重锚
+        if (conf < self.min_conf
+                or abs(dx) > self.max_step or abs(dy) > self.max_step):
+            if _mask_usable():
+                self.anchor = gray.copy()
+                self.anchor_mask = None if mask is None else mask.copy()
+                self.anchor_off = list(self.offset)
             self.frames += 1
             return list(self.offset), self.conf
         self.offset[0] = self.anchor_off[0] - dx
         self.offset[1] = self.anchor_off[1] - dy
-        # conf 不足 / 贴搜索窗边缘 / 位移已接近单帧上限：固化本次位移后重锚。
+        # 贴搜索窗边缘 / 位移已接近单帧上限：固化本次位移后重锚。
         # 贴近上限必须先固化再重锚，否则下一次匹配的 dx 会超过 max_step，
         # 被当成「突跳」直接丢弃 —— 帧间位移会按比例漏计（实测 3px/帧时只累计一半）。
-        if (conf < self.min_conf or edge
+        if (edge
                 or abs(dx) > self.max_step * 0.5
                 or abs(dy) > self.max_step * 0.5):
-            self.anchor = gray.copy()
-            self.anchor_mask = None if mask is None else mask.copy()
-            self.anchor_off = list(self.offset)
+            if _mask_usable():
+                self.anchor = gray.copy()
+                self.anchor_mask = None if mask is None else mask.copy()
+                self.anchor_off = list(self.offset)
         self.frames += 1
         return list(self.offset), self.conf
 

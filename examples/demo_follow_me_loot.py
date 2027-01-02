@@ -8,6 +8,9 @@ def _fullmap_get_p9(state):
     p9 = state.get("fullmap_p9")
     if p9 is not None:
         return p9
+    failed_at = state.get("fullmap_p9_failed_at")
+    if failed_at is not None and (time.monotonic() - float(failed_at)) < 30.0:
+        return None
     try:
         from fullmap_p9 import P9Coordinator
         p9 = P9Coordinator(
@@ -18,8 +21,13 @@ def _fullmap_get_p9(state):
             log=_fullmap_log,
         )
         state["fullmap_p9"] = p9
+        state.pop("fullmap_p9_failed_at", None)
         return p9
-    except Exception:
+    except Exception as exc:
+        state["fullmap_p9_failed_at"] = time.monotonic()
+        if not state.get("fullmap_p9_err_logged"):
+            state["fullmap_p9_err_logged"] = True
+            log(f"[全图] P9Coordinator 初始化失败（30s 后重试）：{type(exc).__name__}: {exc}")
         return None
 
 
@@ -34,12 +42,18 @@ def _dl_drop_list(settings):
     for p in raw or []:
         try:
             if isinstance(p, dict):
-                out.append({"x": float(p.get("x") or 0),
-                            "y": float(p.get("y") or 0)})
+                rx = p.get("x")
+                ry = p.get("y")
+                if rx is None or ry is None:
+                    continue
+                fx, fy = float(rx), float(ry)
             else:
-                out.append({"x": float(p[0]), "y": float(p[1])})
+                fx, fy = float(p[0]), float(p[1])
         except (TypeError, ValueError, IndexError):
             continue
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            continue
+        out.append({"x": fx, "y": fy})
     return out
 
 
@@ -80,12 +94,10 @@ def _drop_nowhere_shift(state, ropes, safe_zones, me_cx, me_cy, layer, now) -> b
     shift_dir = None
     if safe_zones:
         try:
-            zone = min(safe_zones,
-                       key=lambda z: abs(float(z.get("x", 0.0))
-                                          + float(z.get("w", 0.0)) / 2.0 - me_cx))
-            zone_cx = (float(zone.get("x", 0.0))
-                       + float(zone.get("w", 0.0)) / 2.0)
-            shift_dir = "left" if zone_cx <= me_cx else "right"
+            zmin, zmax = _safe_zone_x_range(safe_zones, me_cy)
+            if zmin is not None and zmax is not None:
+                zone_cx = 0.5 * (float(zmin) + float(zmax))
+                shift_dir = "left" if zone_cx <= me_cx else "right"
         except (AttributeError, TypeError, ValueError):
             shift_dir = None
     if shift_dir not in ("left", "right"):

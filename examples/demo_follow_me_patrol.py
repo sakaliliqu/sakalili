@@ -3459,7 +3459,7 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                 # 与 extract_drops 统一使用屏幕绝对坐标（screen_center），避免 outer_zoom 与 outer 局部坐标混算
                 _px_p9 = None
                 _py_p9 = None
-                _rc_pref = str(CONFIG.get("realme_class") or "realme").strip().lower()
+                _rc_pref = str(CONFIG.get("realme_name") or REALME or "realme").strip().lower()
                 _best_r_conf = -1.0
                 for _d in (_dets_p9 or ()):
                     _dn = str(getattr(_d, "name", "") or "").strip().lower()

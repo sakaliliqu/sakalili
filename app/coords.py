@@ -34,6 +34,9 @@ def _rect4(value) -> tuple[float, float, float, float] | None:
         left, top, w, h = (float(value[i]) for i in range(4))
     except (TypeError, ValueError):
         return None
+    if not (math.isfinite(left) and math.isfinite(top)
+            and math.isfinite(w) and math.isfinite(h)):
+        return None
     if w <= 0 or h <= 0:
         return None
     return left, top, w, h
@@ -46,6 +49,8 @@ def _pair(value) -> tuple[float, float] | None:
     try:
         w, h = float(value[0]), float(value[1])
     except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(w) and math.isfinite(h)):
         return None
     if w <= 0 or h <= 0:
         return None
@@ -70,7 +75,13 @@ def content_rect(client_rect, frame_size=None
     scale = min(w / fw, h / fh)
     cw = fw * scale
     ch = fh * scale
-    return left + (w - cw) / 2.0, top + (h - ch) / 2.0, cw, ch
+    if not (math.isfinite(cw) and math.isfinite(ch) and cw > 0.0 and ch > 0.0):
+        return None
+    ox = left + (w - cw) / 2.0
+    oy = top + (h - ch) / 2.0
+    if not (math.isfinite(ox) and math.isfinite(oy)):
+        return None
+    return ox, oy, cw, ch
 
 
 def screen_point_to_abs(point, client_rect, frame_size=None
@@ -83,10 +94,20 @@ def screen_point_to_abs(point, client_rect, frame_size=None
     if box is None:
         return None
     left, top, w, h = box
+    if not isinstance(point, (list, tuple)) or len(point) < 2:
+        return None
     try:
         sx, sy = float(point[0]), float(point[1])
     except (TypeError, ValueError, IndexError):
         return None
-    nx = round_half_up((sx - left) / w * ABS_MAX)
-    ny = round_half_up((sy - top) / h * ABS_MAX)
+    if not (math.isfinite(sx) and math.isfinite(sy)):
+        return None
+    right = left + w
+    bottom = top + h
+    u = 0.0 if sx <= left else (1.0 if sx >= right else (sx - left) / w)
+    v = 0.0 if sy <= top else (1.0 if sy >= bottom else (sy - top) / h)
+    if not (math.isfinite(u) and math.isfinite(v)):
+        return None
+    nx = round_half_up(max(0.0, min(1.0, u)) * ABS_MAX)
+    ny = round_half_up(max(0.0, min(1.0, v)) * ABS_MAX)
     return max(0, min(ABS_MAX, nx)), max(0, min(ABS_MAX, ny))

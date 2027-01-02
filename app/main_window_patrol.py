@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 
@@ -105,6 +106,8 @@ class FullmapPatrolMixin:
                     seq, got_data = got
                     if got_data is _shm_ipc.UNCHANGED:
                         data = getattr(self, "_patrol_path_last_data", None)
+                        if data is None:
+                            return
                     elif isinstance(got_data, dict):
                         self._patrol_path_shm_seq = seq
                         self._patrol_path_last_data = got_data
@@ -130,7 +133,7 @@ class FullmapPatrolMixin:
 
     def _on_fullmap_edge_toggle(self, _checked: bool = True) -> None:
         """全图巡路动作类型（跳抓/绳跳/长落）开关变化：保存配置、重检闭环并同步小地图设置。"""
-        self._save_key_config()
+        self._save_key_config_now()
         try:
             self._update_patrol_loop_status()
         except Exception:
@@ -153,12 +156,12 @@ class FullmapPatrolMixin:
         key = (mid, id(ref), None if ref is None else ref.mtime)
         if key == getattr(self, "_canvas_ref_key", None):
             return
-        self._canvas_ref_key = key
         try:
             panel.set_reference(
                 None if ref is None else ref.image_rgb(),
                 None if ref is None else ref.box_size(),
                 None if ref is None else ref.origin)
+            self._canvas_ref_key = key
         except Exception:
             pass
 
@@ -181,9 +184,9 @@ class FullmapPatrolMixin:
         if graph is None:
             key = (mid, None, None)
             if key != getattr(self, "_canvas_topo_key", None):
-                self._canvas_topo_key = key
                 try:
                     panel.set_topology(None)
+                    self._canvas_topo_key = key
                 except Exception:
                     pass
             return
@@ -191,9 +194,9 @@ class FullmapPatrolMixin:
         key = (mid, id(graph), id(meta))
         if key == getattr(self, "_canvas_topo_key", None):
             return
-        self._canvas_topo_key = key
         try:
             panel.set_topology(self._canvas_topology_payload(graph, meta))
+            self._canvas_topo_key = key
         except Exception:
             pass
 
@@ -210,13 +213,17 @@ class FullmapPatrolMixin:
         except Exception:
             mm = None
         try:
-            mag = float(getattr(mm, "magnification", 4.0) or 4.0)
+            raw_mag = getattr(mm, "magnification", 4.0)
+            mag = 4.0 if raw_mag is None else float(raw_mag)
             cx = float(getattr(mm, "center_x", 0.0) or 0.0)
             cy = float(getattr(mm, "center_y", 0.0) or 0.0)
+            if not (math.isfinite(mag) and math.isfinite(cx) and math.isfinite(cy)):
+                mag, cx, cy = 4.0, 0.0, 0.0
         except (TypeError, ValueError):
             mag, cx, cy = 4.0, 0.0, 0.0
+        mag = min(max(0.0, mag), 16.0)
         k = 2.0 ** mag
-        if k <= 0:
+        if not math.isfinite(k) or k <= 0:
             k = 16.0
 
         def conv(x, y):
@@ -224,7 +231,7 @@ class FullmapPatrolMixin:
 
         has_life = bool(getattr(graph, "has_life_data", False))
         nodes = []
-        for nd in getattr(graph, "nodes", {}).values():
+        for nd in (getattr(graph, "nodes", None) or {}).values():
             lines = []
             for ln in getattr(nd, "raw_lines", None) or ():
                 try:
@@ -266,6 +273,8 @@ class FullmapPatrolMixin:
         }
 
     def _reset_canvas_panel(self) -> None:
+        self._patrol_path_last_data = None
+        self._patrol_path_shm_seq = None
         panel = getattr(self, "_canvas_panel", None)
         if panel is not None:
             try:
