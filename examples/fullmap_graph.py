@@ -57,6 +57,7 @@ MAX_RUN_JUMP_DX = 280      # 助跑起跳最大水平距离
 MAX_JUMP_UP_DY = 77        # 小跳最大上跳高度：|v_y0|²/(2g)=555²/4000（文档 04 §4.2）
 MAX_JUMP_DOWN_DY = 120     # 普通侧跳允许的下沉
 DOWN_JUMP_MIN_DY = 35      # 下跳最小高差（文档 04 §4.1）
+WALK_DROP_MIN_DY = 12      # 自然走落最小高差（小落差桥/台阶可直接走下，不必凑满下跳 35px）
 DOWN_JUMP_MAX_DY = 320     # 下跳最大高差
 DOWN_JUMP_MIN_OVERLAP = 50 # 下跳原始重叠区最小宽度
 MERGE_DY = 12              # 同层合并高度容差
@@ -1600,7 +1601,7 @@ class PlatformGraphBuilder:
         src_y = float(a.surface_y_at(edge_x))
         tgt_y = float(b.surface_y_at(landing_x))
         ddy = tgt_y - src_y
-        if ddy < DOWN_JUMP_MIN_DY:
+        if ddy < WALK_DROP_MIN_DY:
             return None
         fall = natural_fall_time(ddy)
         if distance > MOVE_SPEED_PX_S * fall + 16.0:
@@ -2114,7 +2115,8 @@ def _file_signature(path):
 # 6（2026-12-30）：实机耗时秒数标定边权 + sakaliliqu/map 双格式(foothold/ladderRope/portal/life.mobs/forbidFallDown) + 位置感知 Dijkstra
 # 7（2026-12-30）：Boss mobTime 中位数截断 + 严格字符串布尔解析(_as_bool) + 9位/5位 map_id 缓存一致性修复
 # 8（2026-12-31）：梯绳底端绑定改非对称阈值 [-5, +35]，悬空超过 5px 不再直连 CLIMB_UP，改由 JUMP_GRAB 建边
-TOPOLOGY_RULES_VERSION = 8
+# 9（2027-01-02）：自然走落拆出 WALK_DROP_MIN_DY=12，小落差桥/台阶（如 101030101 P20→P25/P26 dy=25）正常生成 WALK_*_DROP 边
+TOPOLOGY_RULES_VERSION = 9
 
 
 def topology_source_signature(map_path, calibration_path=None, wz_signature=None,

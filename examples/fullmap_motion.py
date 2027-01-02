@@ -170,6 +170,7 @@ ROPE_ATTACH_LOCK_S = 0.25  # 连续贴轴至少这么久（125px/s 飞行穿过 
 ROPE_ATTACH_Y_PX = 8.0     # 锁定期内按住上键 y 至少上升这么多（真的往上爬）
 CLIMB_CLIMB_MAX_S = 8.0  # 抓住后持续爬行的最长时长（s）
 CLIMB_STALL_S = 0.4      # 05 §4.4 确认动过后停滞视作到绳端；2026-12-20 1.2→0.4（绳顶不长时间定格）
+CLIMB_MID_STALL_S = 1.2  # 绳中段（远低于目标台面且仍在攀爬态）的停滞容忍，防 16px 量化抖动半路松 Up
 CLIMB_STUCK_S = 1.2      # 优化：抓住后从未产生 Y 进度，1.2s 判卡死（原 2.0s）
 FORCE_DROP_MAX = 4       # 单次恢复最多连续下跳层数（原 8；2026-12-20 降到 4 防连续同动作机械连按）
 CLIMB_POLL_S = 0.04      # 优化：爬行监控每 40ms 读取位置，减少到顶松键滞后（原 100ms）
@@ -568,18 +569,24 @@ class MotionController:
         except Exception:
             return False
 
-    def _unexpected_platform(self) -> bool:
+    def _unexpected_platform(self, on_rope_climb: bool = False) -> bool:
         """V5：执行中掉到非源/目标平台，立即中断，不等动作总超时。
 
         29a（2026-12-17）：加「稳定 + 贴面」门槛——下落/跳跃途中黄点穿过别的平台
         y 容差带（宿主 node_at y_tol=90）会被瞬时归到该平台（实测 P14→P19 下落途中
         world y=186 被归 P13，而 P13 面 y=155 → snapped y=110，差 76px），直接
         触发 V5 导致 18 次误判。现在要求：同一意外 pid 连续 ≥V5_STABLE_S，
-        且黄点 y 真正贴在平台面上（|world_y − snapped_y| ≤ V5_FIT_Y_TOL）才判 V5。
-        get_snapped_pos 未注入（单测/旧调用）时退化为原行为。
+        且黄点 y 真正贴在平台面上（|world_y − expected_y| ≤ V5_FIT_Y_TOL）才判 V5。
+        2027-01-02：在绳上时宿主 snapped_pos[1] 会被覆写成 world_y（差值恒 0，击穿
+        贴面门槛；101030101 R12 贴着 P34/P32 接缝爬升时距顶 74px 就误判 P34 松 Up）。
+        现改：1）爬绳循环内若仍在攀爬态直接不判 V5；2）优先用 graph.nodes[pid] 真实
+        台面 y 算贴面距离，未绑 graph 时再退回 snapped_pos[1]。
         """
         edge = self._active_edge
         if edge is None or self.get_platform_id is None:
+            return False
+        if on_rope_climb and self._external_climbing():
+            self._v5_cand = None
             return False
         try:
             pid = self.get_platform_id()
@@ -597,17 +604,31 @@ class MotionController:
             # 归属到拉黑平台时直接忽略，不判 V5、不打断动作、不触发重算
             self._v5_cand = None
             return False
-        if self.get_snapped_pos is not None:
-            pos = self._pos()
+        pos = self._pos()
+        expected_y = None
+        graph = getattr(self, "graph", None)
+        if pos is not None and graph is not None:
             try:
-                snapped = self.get_snapped_pos()
+                _nd = (getattr(graph, "nodes", None) or {}).get(pid)
+                if _nd is not None:
+                    expected_y = float(_nd.surface_y_at(float(pos[0]))) - 45.0
             except Exception:
-                snapped = None
-            if not pos or not snapped or len(snapped) < 2:
+                expected_y = None
+        if expected_y is not None or self.get_snapped_pos is not None:
+            if expected_y is None:
+                try:
+                    snapped = self.get_snapped_pos()
+                except Exception:
+                    snapped = None
+                if not pos or not snapped or len(snapped) < 2:
+                    self._v5_cand = None
+                    return False
+                expected_y = float(snapped[1])
+            elif not pos:
                 self._v5_cand = None
                 return False
-            # 贴面：黄点 y 真正贴在被归属平台面（snapped_y = 面 y − 45）
-            if abs(float(pos[1]) - float(snapped[1])) > V5_FIT_Y_TOL:
+            # 贴面：黄点 y 真正贴在被归属平台面（面 y − 45）
+            if abs(float(pos[1]) - expected_y) > V5_FIT_Y_TOL:
                 self._v5_cand = None
                 return False
             now = self._clock()
@@ -1184,6 +1205,10 @@ class MotionController:
         fall = (natural_fall_time(float(target_y) - (start[1] + 45.0))
                 if start else 0.0)
         release_after = abs(float(landing_x) - float(exit_x)) / JUMP_VX
+        # 当 landing_x == exit_x（紧贴台沿直接走落）时 release_after=0，但 walk_to_x
+        # 允许 tolerance=6px 提前收尾（人可能还站在台沿内侧），不能第 0 拍就松键；
+        # 至少按到跨过 landing_x（或确认已下落），并用 step_off_max_s 防止走飞。
+        step_off_max_s = max(release_after, 0.25)
         landed = False
         try:
             while self._clock() - t0 < max(0.2, fall + 1.0):
@@ -1196,19 +1221,23 @@ class MotionController:
                 if pos is not None:
                     crossed_landing = ((sign > 0 and pos[0] >= landing_x)
                                        or (sign < 0 and pos[0] <= landing_x))
-                    if crossed_landing or elapsed >= release_after:
-                        self.driver.key_up(d)
                     dropped = start is None or pos[1] - start[1] >= 3.0
+                    if (crossed_landing
+                            or (dropped and elapsed >= release_after)
+                            or elapsed >= step_off_max_s):
+                        self.driver.key_up(d)
                     if (dropped and min(abs(pos[1] - target_y),
                                         abs((pos[1] + 45.0) - target_y)) <= 35.0
                             and abs(pos[0] - landing_x) <= 45.0):
                         landed = True
                         break
-                elif elapsed >= release_after:
+                elif elapsed >= step_off_max_s:
                     self.driver.key_up(d)
                 self._sleep(0.02)
         finally:
             self.driver.key_up(d)
+        if landed:
+            self._mark_evidence("drop_seen")
         return landed or self._pos() is None
 
     # ---------------- 下跳 ----------------
@@ -1460,6 +1489,25 @@ class MotionController:
         except (TypeError, ValueError, AttributeError):
             return False
 
+    def _below_rope_top(self, body_y: float, margin_px: float = 24.0) -> bool:
+        """判断是否仍远低于绳顶/目标台面（> margin_px），用于防 16px 量化中途误判到顶停滞。"""
+        edge = self._active_edge
+        if edge is None:
+            return False
+        feet_y = float(body_y) + 45.0
+        graph = getattr(self, "graph", None)
+        if graph is not None:
+            try:
+                to_node = (getattr(graph, "nodes", None) or {}).get(int(edge.to_id))
+                if to_node is not None:
+                    return feet_y > float(to_node.y) + float(margin_px)
+            except (TypeError, ValueError, AttributeError):
+                pass
+        rb = self._rope_bounds(edge)
+        if rb is not None:
+            return feet_y > float(rb[0]) + float(margin_px)
+        return False
+
     def _climb_until_top(self, vert: str, max_sec: float = CLIMB_CLIMB_MAX_S,
                          target_bounds=None) -> bool:
         """已抓住的梯子上持续按住 vert，直到 y 停滞（到顶/到底）或超时。"""
@@ -1470,7 +1518,7 @@ class MotionController:
         while self._clock() - t0 < max_sec:
             if self._cancel_requested:
                 return False
-            if self._unexpected_platform():
+            if self._unexpected_platform(on_rope_climb=True):
                 return False
             if not moved and last_y is not None and self._clock() - t0 >= CLIMB_STUCK_S:
                 self._mark_evidence("climb_stuck")
@@ -1492,7 +1540,12 @@ class MotionController:
                     # 只在确认动过之后才计时停滞：刚抓住的头 0.6s 读数还是滞后的旧值，
                     # 过早计时会把刚到手的梯子松开。
                     still_since = still_since or self._clock()
-                    if self._clock() - still_since >= CLIMB_STALL_S:
+                    stall_lim = (CLIMB_MID_STALL_S
+                                 if (vert == KEY_UP
+                                     and self._below_rope_top(y)
+                                     and self._external_climbing())
+                                 else CLIMB_STALL_S)
+                    if self._clock() - still_since >= stall_lim:
                         break
                 last_y = y
             self._sleep(CLIMB_POLL_S)
@@ -1513,7 +1566,7 @@ class MotionController:
         while self._clock() - t0 < max_sec:
             if self._cancel_requested:
                 return False
-            if self._unexpected_platform():
+            if self._unexpected_platform(on_rope_climb=True):
                 return False
             pos = self._pos()
             if pos is not None:
@@ -2319,7 +2372,7 @@ class MotionController:
         self._last_takeoff_x = tx
         direction = KEY_RIGHT if rope_x >= tx else KEY_LEFT
         grab_t = _grab_t if _grab_t is not None else abs(rope_x - tx) / JUMP_VX
-        if grab_t > JUMP_GRAB_MAX_AIR_S + JUMP_TAKEOFF_DELAY_S:
+        if grab_t > JUMP_GRAB_MAX_AIR_S + JUMP_TAKEOFF_DELAY_S + 1e-6:
             return False
         # early_takeoff_x 是给「跑跳」提前起跳用的，普通跳抓传它会让走位提前
         # 收尾（实测停在 239、离目标 250 差 11px → 触发窗外放弃）。

@@ -1232,6 +1232,31 @@ class PlatformPatrolFSM:
             ",".join(k for k in ("landing_seen", "drop_seen", "rope_seen") if ev.get(k)) or "none")
         return pid_ok, y_ok, action_ok, detail
 
+    def _is_seam_walk_neighbor(self, target_pid: int, actual_pid: int,
+                               ref_x: Optional[float] = None,
+                               max_dx: float = 24.0) -> bool:
+        """判断 actual_pid 是否与 target_pid 在连续平台接缝处以 WALK_LEFT/RIGHT 直接相连。"""
+        edges = getattr(self.graph, "edges", None) or []
+        for e in edges:
+            act = str(getattr(e, "action", ""))
+            if act not in ("WALK_LEFT", "WALK_RIGHT"):
+                continue
+            try:
+                fid = int(e.from_id)
+                tid = int(e.to_id)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if {fid, tid} != {int(target_pid), int(actual_pid)}:
+                continue
+            if ref_x is not None and getattr(e, "trigger_x", None) is not None:
+                try:
+                    if abs(float(e.trigger_x) - float(ref_x)) > float(max_dx):
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            return True
+        return False
+
     def _verify(self) -> None:
         pending = self.pending or {}
         edge = pending.get("edge")
@@ -1252,14 +1277,58 @@ class PlatformPatrolFSM:
                 and self.current_pid not in _blocked):
             # 29a（2026-12-17）：只有「贴面」的意外平台才算掉层——下落/跳跃途中被 y 容差带
             # 误归时 |world_y − snapped_y| 几十 px（实测 76px），这里直接不算 V5。
+            # 2027-01-02：在绳上时宿主 snapped_pos[1] 会被覆写成 world_y（差值恒 0），
+            # 因此优先用图节点真实表面 y 计算贴面距离，且绳类动作仍在绳上时不判 V5。
             obs = self.observation
             wp = obs.get("world_pos") or obs.get("snapped_pos")
             sp = obs.get("snapped_pos")
-            fit = True
-            if wp is not None and sp is not None:
-                fit = abs(float(wp[1]) - float(sp[1])) <= V5_FIT_Y_TOL
+            _act = str(getattr(edge, "action", ""))
+            if _act in self.ROPE_ACTIONS and bool(obs.get("on_rope")):
+                fit = False
+            else:
+                fit = True
+                if wp is not None:
+                    _exp_y = None
+                    try:
+                        _nd = (getattr(self.graph, "nodes", None) or {}).get(
+                            int(self.current_pid))
+                        if _nd is not None:
+                            _exp_y = float(_nd.surface_y_at(float(wp[0]))) - 45.0
+                    except Exception:
+                        _exp_y = None
+                    if _exp_y is None and sp is not None:
+                        _exp_y = float(sp[1])
+                    if _exp_y is not None:
+                        fit = abs(float(wp[1]) - _exp_y) <= V5_FIT_Y_TOL
             if fit:
                 unexpected = self.current_pid
+        # 绳顶紧贴连续台接缝（如 101030101 R12 距 P34/P32 接缝仅 1px）：爬顶成功后
+        # 16px 量化可能落在相邻 WALK 连通台面上，不算掉层失败，免计边失败直接续寻路。
+        if (unexpected is not None
+                and edge is not None
+                and pending.get("execute_ok")
+                and str(getattr(edge, "action", "")) in self.ROPE_ACTIONS
+                and self.current_pid is not None
+                and int(unexpected) == int(self.current_pid)
+                and self._is_seam_walk_neighbor(
+                    int(edge.to_id), int(self.current_pid),
+                    getattr(edge, "trigger_x", None))):
+            obs = self.observation
+            wp = obs.get("world_pos") or obs.get("snapped_pos")
+            _to_nd = (getattr(self.graph, "nodes", None) or {}).get(int(edge.to_id))
+            _seam_y_ok = (wp is not None and _to_nd is not None
+                          and abs(float(wp[1]) - (float(_to_nd.y) - 45.0))
+                          <= self.verify_y_tol)
+            if _seam_y_ok:
+                self.log("· [校验] 爬绳顶接缝落入相邻连续面 P%d（邻接 P%d），免计失败直接续寻路"
+                         % (int(self.current_pid), int(edge.to_id)))
+                self.pending = None
+                self.recovery_level = 0
+                self.recovery_edge = None
+                self._level3_zero_drops = 0
+                self.recover_immediate = False
+                self._set_phase(PatrolPhase.OBSERVE, "绳顶接缝落入相邻连续面")
+                return
         if unexpected is not None:
             if _combat_exempt:
                 self._combat_interfered_reset()
@@ -1271,6 +1340,7 @@ class PlatformPatrolFSM:
         self.last_verify = {"pid_ok": pid_ok, "y_ok": y_ok, "action_ok": action_ok,
                             "detail": detail, "pid": self.current_pid}
         if pid_ok and y_ok and action_ok:
+            self._level3_zero_drops = 0
             self._set_phase(PatrolPhase.ARRIVED, detail)
             return
         elapsed = self._clock() - float((self.pending or {}).get(
@@ -1477,9 +1547,30 @@ class PlatformPatrolFSM:
                 self.recover_immediate = False
                 return
             if _has_drop is False:
-                self.log("[全图·恢复] 第三级：当前平台 P%s 无下层边，跳过强制下跳"
-                         % self.current_pid)
-                self._level3_zero_drops = 0
+                self._level3_zero_drops = int(
+                    getattr(self, "_level3_zero_drops", 0)) + 1
+                if self._level3_zero_drops >= 2:
+                    self.log("[全图·恢复] 第三级：当前平台 P%s 无下层边且连续 %d 次无进展，"
+                             "改做微动作脱困" % (self.current_pid, self._level3_zero_drops))
+                    _mdir = None
+                    try:
+                        _node = self.graph.nodes.get(self.current_pid)
+                        _wp = (self.observation.get("world_pos")
+                               or self.observation.get("snapped_pos"))
+                        if _node is not None and _wp is not None:
+                            _cx = 0.5 * (float(_node.x_min) + float(_node.x_max))
+                            _mdir = KEY_LEFT if float(_wp[0]) > _cx else KEY_RIGHT
+                    except Exception:
+                        _mdir = None
+                    try:
+                        self.motion.micro_unstuck(_mdir)
+                    except TypeError:
+                        self.motion.micro_unstuck()
+                    self.recovery_level = 0
+                    self._level3_zero_drops = 0
+                else:
+                    self.log("[全图·恢复] 第三级：当前平台 P%s 无下层边，跳过强制下跳"
+                             % self.current_pid)
             else:
                 self.log("[全图·恢复] 第三级：强制下跳到稳定层并清空运行时惩罚")
                 drops = int(self.motion.force_drop_to_bottom())
