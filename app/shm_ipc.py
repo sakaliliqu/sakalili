@@ -79,17 +79,22 @@ class ShmChannelWriter:
         self._shm = None
         self._seq = 0
         self._disabled = not shm_available()
+        self._last_open_fail_at = 0.0
 
     def _ensure_open(self) -> bool:
         if self._disabled:
             return False
         if self._shm is not None:
             return True
+        now = time.monotonic()
+        if self._last_open_fail_at > 0.0 and (now - self._last_open_fail_at) < 0.5:
+            return False
         try:
             self._shm = _shm_mod.SharedMemory(
                 name=self.name, create=True, size=self.size)
             # 清空头部，避免读端误读旧残留
             self._shm.buf[:_HEADER_SIZE] = b"\x00" * _HEADER_SIZE
+            self._last_open_fail_at = 0.0
             return True
         except FileExistsError:
             try:
@@ -103,6 +108,7 @@ class ShmChannelWriter:
                         self._seq = (prev_seq + 2) & 0xFFFFFFFE
                     except Exception:
                         self._seq = 0
+                    self._last_open_fail_at = 0.0
                     return True
                 existing.close()
                 try:
@@ -112,10 +118,18 @@ class ShmChannelWriter:
                 self._shm = _shm_mod.SharedMemory(
                     name=self.name, create=True, size=self.size)
                 self._shm.buf[:_HEADER_SIZE] = b"\x00" * _HEADER_SIZE
+                self._last_open_fail_at = 0.0
                 return True
+            except OSError:
+                # 跨进程并发创建/unlink 竞态可能是瞬时的，限频重试而非永久禁用
+                self._last_open_fail_at = now
+                return False
             except Exception:
                 self._disabled = True
                 return False
+        except OSError:
+            self._last_open_fail_at = now
+            return False
         except Exception:
             self._disabled = True
             return False
@@ -175,6 +189,8 @@ class ShmChannelWriter:
 
     def close(self, unlink: bool = True) -> None:
         with self._lock:
+            # Windows 下读端持句柄时 unlink 无效，先将 seq 置 0 通知读端失效再关闭
+            self._invalidate_locked()
             shm = self._shm
             self._shm = None
         if shm is not None:
@@ -236,20 +252,32 @@ class ShmChannelReader:
                 return None
             buf = shm.buf
             cap = shm.size
-            for _ in range(4):
+            for attempt in range(10):
                 try:
                     magic, seq1, length, crc = struct.unpack_from(
                         _HEADER_FMT, buf, 0)
-                    if (magic != _MAGIC or seq1 == 0 or (seq1 & 1) == 1
-                            or length == 0 or _HEADER_SIZE + length > cap):
+                    if magic != _MAGIC or seq1 == 0 or length == 0 or _HEADER_SIZE + length > cap:
+                        # seq==0 或魔数无效说明写端已失效/尚未就绪，不必空等
+                        if magic == _MAGIC and (seq1 & 1) == 1:
+                            if attempt >= 2:
+                                time.sleep(0.0005)
+                            continue
+                        return None
+                    if (seq1 & 1) == 1:
+                        if attempt >= 2:
+                            time.sleep(0.0005)
                         continue
                     if last_seq is not None and seq1 == last_seq:
                         return seq1, UNCHANGED
                     raw = bytes(buf[_HEADER_SIZE:_HEADER_SIZE + length])
                     (seq2,) = struct.unpack_from("<I", buf, 4)
                     if seq2 != seq1:
+                        if attempt >= 2:
+                            time.sleep(0.0005)
                         continue
                     if (zlib.crc32(raw) & 0xFFFFFFFF) != crc:
+                        if attempt >= 2:
+                            time.sleep(0.0005)
                         continue
                     data = json.loads(
                         raw.decode("utf-8"),
@@ -260,6 +288,8 @@ class ShmChannelReader:
                         return seq1, data
                     return None
                 except (ValueError, UnicodeDecodeError):
+                    if attempt >= 2:
+                        time.sleep(0.0005)
                     continue
                 except Exception:
                     self._close_locked()

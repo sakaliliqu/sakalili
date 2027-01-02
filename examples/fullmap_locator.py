@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 import time
 
 CSV_HEADER = ("t,cx,cy,dir,sat,raw_wx,filt_x,vx,flag,"
@@ -30,6 +31,7 @@ class ShadowLocator:
 
     def __init__(self, cfg: dict | None = None, csv_path: str | None = None) -> None:
         cfg = cfg or {}
+        self._lock = threading.RLock()
         self.enabled = bool(cfg.get("fullmap_shadow", True))
         # 兜底默认值统一按 mm_step = 1.0（小地图口径）配套，与 CONFIG 现值一致；
         # 旧默认 16 / 125 / 1500 / 900 / 520 / 4.0 是"世界像素口径"的配套值，
@@ -130,24 +132,25 @@ class ShadowLocator:
 
     def stats(self) -> dict:
         """阶段2 对照指标：|filt-raw| 分位、各 flag 占比、贴边帧、松键过冲。"""
-        n = self._n
-        dur = 0.0 if self._t0 is None or self._last_ts is None else \
-            float(self._last_ts) - self._t0
-        return {
-            "n": n,
-            "dur": dur,
-            "hz": (n / dur) if dur > 0 else 0.0,
-            "p50": self._pct(0.50),
-            "p90": self._pct(0.90),
-            "p99": self._pct(0.99),
-            "max": self._err_max,
-            "sat": self._sat_n,
-            "reanchor": int(self._flag_n.get("reanchor", 0)),
-            "clamp": int(self._flag_n.get("clamp_lo", 0) + self._flag_n.get("clamp_hi", 0)),
-            "in_interval": int(self._flag_n.get("in_interval", 0)),
-            "overshoot": self._overshoot,
-            "flags": dict(self._flag_n),
-        }
+        with self._lock:
+            n = self._n
+            dur = 0.0 if self._t0 is None or self._last_ts is None else \
+                float(self._last_ts) - self._t0
+            return {
+                "n": n,
+                "dur": dur,
+                "hz": (n / dur) if dur > 0 else 0.0,
+                "p50": self._pct(0.50),
+                "p90": self._pct(0.90),
+                "p99": self._pct(0.99),
+                "max": self._err_max,
+                "sat": self._sat_n,
+                "reanchor": int(self._flag_n.get("reanchor", 0)),
+                "clamp": int(self._flag_n.get("clamp_lo", 0) + self._flag_n.get("clamp_hi", 0)),
+                "in_interval": int(self._flag_n.get("in_interval", 0)),
+                "overshoot": self._overshoot,
+                "flags": dict(self._flag_n),
+            }
 
     @property
     def vmax(self) -> float:
@@ -162,20 +165,22 @@ class ShadowLocator:
         self.p_vv = float(self.vmax) ** 2
 
     def reset(self) -> None:
-        self.x = None
-        self.vx = 0.0
-        self._reset_covariance()
-        self._last_ts = None
-        self._last_raw = None
-        self._raw_stable_since = None
-        self._last_flag = "reset"
+        with self._lock:
+            self.x = None
+            self.vx = 0.0
+            self._reset_covariance()
+            self._last_ts = None
+            self._last_raw = None
+            self._raw_stable_since = None
+            self._last_flag = "reset"
 
     def reset_map_calibration(self) -> None:
         """换图时同时丢弃旧图状态与误差统计，保留 CSV 文件连续记录。"""
-        self.reset()
-        self._reset_stats()
-        self._last_csv_at = 0.0
-        fn = self.cache_reset_fn
+        with self._lock:
+            self.reset()
+            self._reset_stats()
+            self._last_csv_at = 0.0
+            fn = self.cache_reset_fn
         if callable(fn):
             try:
                 fn()
@@ -197,97 +202,98 @@ class ShadowLocator:
         本游戏空中按方向键不改变速度（起飞瞬间冻结），因此空中必须 coast，
         否则卡尔曼会凭空加速（实测多算 31% 位移 → filt_x 偏快 → 提前按 Up）。
         """
-        now = time.monotonic() if now is None else float(now)
-        raw = float(cx) * self.mm_step
-        flag = "ok"
+        with self._lock:
+            now = time.monotonic() if now is None else float(now)
+            raw = float(cx) * self.mm_step
+            flag = "ok"
 
-        if self.x is None:
-            self.x = raw
-            self.vx = 0.0
+            if self.x is None:
+                self.x = raw
+                self.vx = 0.0
+                self._last_ts = now
+                self._last_raw = raw
+                self._raw_stable_since = now
+                self._reset_covariance()
+                self._last_flag = "init"
+                self._record(raw, self.x, "init", saturated, direction, now)
+                return self._result(cx, cy, direction, saturated, raw, "init", now)
+
+            previous_ts = self._last_ts if self._last_ts is not None else now
+            dt = max(0.0, min(0.25, now - previous_ts))
             self._last_ts = now
-            self._last_raw = raw
-            self._raw_stable_since = now
-            self._reset_covariance()
-            self._last_flag = "init"
-            self._record(raw, self.x, "init", saturated, direction, now)
-            return self._result(cx, cy, direction, saturated, raw, "init", now)
 
-        previous_ts = self._last_ts if self._last_ts is not None else now
-        dt = max(0.0, min(0.25, now - previous_ts))
-        self._last_ts = now
-
-        # ---- 预测：方向键作控制输入；加速度噪声进入 [x,vx] 协方差 ----
-        if coast:
-            accel = 0.0     # 无推力阶段（空中）：速度冻结，只匀速推进
-        elif direction != 0:
-            accel = self.push_accel * (1.0 if direction > 0 else -1.0)
-        else:
-            accel = -self.drag_accel * (1.0 if self.vx > 0 else (-1.0 if self.vx < 0 else 0.0))
-        v = self.vx + accel * dt
-        if not coast and direction == 0 and self.vx * v < 0.0:
-            # 阻力只能减速到 0，禁止越零反向造成正负震荡
-            v = 0.0
-        v = max(-self.vmax, min(self.vmax, v))
-        x = float(self.x) + v * dt
-        p00, p01, p11 = self.p_xx, self.p_xv, self.p_vv
-        q = float(self.accel_noise) ** 2
-        self.p_xx = max(0.0, p00 + dt * (2.0 * p01 + dt * p11)
-                        + 0.25 * q * dt ** 4)
-        self.p_xv = p01 + dt * p11 + 0.5 * q * dt ** 3
-        self.p_vv = max(0.0, p11 + q * dt ** 2)
-
-        # ---- 观测：量化区间 ----
-        lo = raw - self.mm_step / 2.0
-        hi = raw + self.mm_step / 2.0
-        # 世界口径 max(60, 16×2.25)=60px；换算到内部域即 step×3.75。
-        reanchor_gate = self.mm_step * 3.75
-
-        if saturated:
-            # 贴边时观测被夹住，不可信：只保留预测，不校正
-            flag = "saturated"
-        elif abs(raw - x) > reanchor_gate:
-            # 传送 / 坠落 / 强制位移：直接以观测重锚，速度清零
-            x = raw
-            v = 0.0
-            self._reset_covariance()
-            flag = "reanchor"
-        elif x < lo or x > hi:
-            # 量化观测落在区间外时，以最近边界做一次标量 Kalman 校正。
-            # 区间内不回拉格心；测量噪声取量化方差与文档 floor 的较大值。
-            below = x < lo
-            bound = lo if below else hi
+            # ---- 预测：方向键作控制输入；加速度噪声进入 [x,vx] 协方差 ----
+            if coast:
+                accel = 0.0     # 无推力阶段（空中）：速度冻结，只匀速推进
+            elif direction != 0:
+                accel = self.push_accel * (1.0 if direction > 0 else -1.0)
+            else:
+                accel = -self.drag_accel * (1.0 if self.vx > 0 else (-1.0 if self.vx < 0 else 0.0))
+            v = self.vx + accel * dt
+            if not coast and direction == 0 and self.vx * v < 0.0:
+                # 阻力只能减速到 0，禁止越零反向造成正负震荡
+                v = 0.0
+            v = max(-self.vmax, min(self.vmax, v))
+            x = float(self.x) + v * dt
             p00, p01, p11 = self.p_xx, self.p_xv, self.p_vv
-            r = max(float(self.meas_floor), float(self.mm_step) ** 2 / 12.0)
-            innovation_var = max(1e-9, p00 + r)
-            kx = p00 / innovation_var
-            kv = p01 / innovation_var
-            innovation = bound - x
-            x += kx * innovation
-            v += kv * innovation
-            self.p_xx = max(0.0, (1.0 - kx) * p00)
-            self.p_xv = (1.0 - kx) * p01
-            self.p_vv = max(0.0, p11 - kv * p01)
-            flag = "clamp_lo" if below else "clamp_hi"
-        else:
-            # 落在同一量化格内：保持连续预测，绝不回拉格心
-            flag = "in_interval"
+            q = float(self.accel_noise) ** 2
+            self.p_xx = max(0.0, p00 + dt * (2.0 * p01 + dt * p11)
+                            + 0.25 * q * dt ** 4)
+            self.p_xv = p01 + dt * p11 + 0.5 * q * dt ** 3
+            self.p_vv = max(0.0, p11 + q * dt ** 2)
 
-        # ---- 松键且观测稳定：速度收敛到 0 ----
-        prev_raw = self._last_raw
-        self._last_raw = raw
-        if prev_raw is None or abs(raw - prev_raw) > 1e-6:
-            self._raw_stable_since = now
-        if direction == 0 and self._raw_stable_since is not None \
-                and now - self._raw_stable_since >= 0.15:
-            v = 0.0
+            # ---- 观测：量化区间 ----
+            lo = raw - self.mm_step / 2.0
+            hi = raw + self.mm_step / 2.0
+            # 世界口径 max(60, 16×2.25)=60px；换算到内部域即 step×3.75。
+            reanchor_gate = self.mm_step * 3.75
 
-        self.x = x
-        self.vx = v
-        self._last_flag = flag
-        self._record(raw, x, flag, saturated, direction, now)
-        if calibrate:
-            self._append_csv(now, cx, cy, direction, saturated, raw, x, v, flag, meta)
-        return self._result(cx, cy, direction, saturated, raw, flag, now)
+            if saturated:
+                # 贴边时观测被夹住，不可信：只保留预测，不校正
+                flag = "saturated"
+            elif abs(raw - x) > reanchor_gate:
+                # 传送 / 坠落 / 强制位移：直接以观测重锚，速度清零
+                x = raw
+                v = 0.0
+                self._reset_covariance()
+                flag = "reanchor"
+            elif x < lo or x > hi:
+                # 量化观测落在区间外时，以最近边界做一次标量 Kalman 校正。
+                # 区间内不回拉格心；测量噪声取量化方差与文档 floor 的较大值。
+                below = x < lo
+                bound = lo if below else hi
+                p00, p01, p11 = self.p_xx, self.p_xv, self.p_vv
+                r = max(float(self.meas_floor), float(self.mm_step) ** 2 / 12.0)
+                innovation_var = max(1e-9, p00 + r)
+                kx = p00 / innovation_var
+                kv = p01 / innovation_var
+                innovation = bound - x
+                x += kx * innovation
+                v += kv * innovation
+                self.p_xx = max(0.0, (1.0 - kx) * p00)
+                self.p_xv = (1.0 - kx) * p01
+                self.p_vv = max(0.0, p11 - kv * p01)
+                flag = "clamp_lo" if below else "clamp_hi"
+            else:
+                # 落在同一量化格内：保持连续预测，绝不回拉格心
+                flag = "in_interval"
+
+            # ---- 松键且观测稳定：速度收敛到 0 ----
+            prev_raw = self._last_raw
+            self._last_raw = raw
+            if prev_raw is None or abs(raw - prev_raw) > 1e-6:
+                self._raw_stable_since = now
+            if direction == 0 and self._raw_stable_since is not None \
+                    and now - self._raw_stable_since >= 0.15:
+                v = 0.0
+
+            self.x = x
+            self.vx = v
+            self._last_flag = flag
+            self._record(raw, x, flag, saturated, direction, now)
+            if calibrate:
+                self._append_csv(now, cx, cy, direction, saturated, raw, x, v, flag, meta)
+            return self._result(cx, cy, direction, saturated, raw, flag, now)
 
     def _result(self, cx, cy, direction, saturated, raw, flag, now) -> dict:
         return {

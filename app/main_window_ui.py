@@ -1896,7 +1896,8 @@ class MainWindowUIMixin:
                 "classes": self._outer_classes(),
                 "imgsz": zone_imgsz("outer", rw, rh),
             }]
-            zoom = self._build_realme_zoom_job(fh, fw, 0, 0)
+            zoom = self._build_realme_zoom_job(
+                rh, rw, rx, ry, src_frame=crop, local_offset=(rx, ry))
         else:
             ox, oy = self._outer_origin_screen()
             outer_frame = self.frame
@@ -1911,12 +1912,15 @@ class MainWindowUIMixin:
                 "classes": self._outer_classes(),
                 "imgsz": zone_imgsz("outer", fw, fh),
             }]
-            zoom = self._build_realme_zoom_job(fh, fw, int(ox), int(oy))
+            zoom = self._build_realme_zoom_job(
+                fh, fw, int(ox), int(oy), src_frame=outer_frame, local_offset=(0, 0))
         if zoom is not None:
             jobs.append(zoom)
         return jobs
 
-    def _build_realme_zoom_job(self, fh: int, fw: int, ox: int, oy: int):
+    def _build_realme_zoom_job(self, fh: int, fw: int, ox: int, oy: int,
+                               src_frame=None,
+                               local_offset: tuple[int, int] = (0, 0)):
         """realme 高分辨率放大区：围绕上一帧主角色框中心裁剪小块单独送检。
 
         outer 整块送检时主角在整图占比小，低分辨率下容易漏检/置信度低。
@@ -1958,9 +1962,15 @@ class MainWindowUIMixin:
             x1, y1, x2, y2 = (float(v) for v in det.get("xyxy") or ())
         except (TypeError, ValueError):
             return None
+        base_frame = self.frame if src_frame is None else src_frame
+        if base_frame is None:
+            return None
+        off_x, off_y = int(local_offset[0]), int(local_offset[1])
         bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
         side = min(480.0, max(96.0, max(bw, bh) * scale))
-        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        cx, cy = (x1 + x2) / 2.0 - off_x, (y1 + y2) / 2.0 - off_y
+        if cx < 0.0 or cy < 0.0 or cx >= fw or cy >= fh:
+            return None
         rx = min(max(cx - side / 2.0, 0.0), max(0.0, fw - side))
         ry = min(max(cy - side / 2.0, 0.0), max(0.0, fh - side))
         rx, ry = int(rx), int(ry)
@@ -1968,7 +1978,7 @@ class MainWindowUIMixin:
         rh = min(int(side), fh - ry)
         if rw < 16 or rh < 16 or rx < 0 or ry < 0:
             return None
-        crop = np.ascontiguousarray(self.frame[ry:ry + rh, rx:rx + rw])
+        crop = np.ascontiguousarray(base_frame[ry:ry + rh, rx:rx + rw])
         realme = str(self.realme_class or "realme").strip().rstrip("*")
         # 放大区按接近原生分辨率送检，放大才有意义；上限 640 与模型训练一致
         imgsz = max(96, min(640, ((max(rw, rh) + 31) // 32) * 32))

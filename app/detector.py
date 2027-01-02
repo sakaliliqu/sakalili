@@ -758,7 +758,7 @@ class YoloDetector:
         st["static_u8"].copy_(torch.from_numpy(canvas).unsqueeze(0))
         st["x"].copy_(st["static_u8"].permute(0, 3, 1, 2))
         st["x"].div_(255.0)
-        torch.cuda.current_stream().synchronize()
+        torch.cuda.current_stream(self._fast_dev).synchronize()
         st["sess"].run_with_iobinding(st["io"])
         st["io"].synchronize_outputs()
         out_t = st["out"].float() if st["out"].dtype == torch.float16 else st["out"]
@@ -798,8 +798,9 @@ class YoloDetector:
         t0 = time.perf_counter()
         canvas, r, left, top, h, w = self._letterbox(image_rgb, target_sz=target_sz)
         if self._fast_graph is not None:
-            self._fast_static_in.copy_(torch.from_numpy(canvas).unsqueeze(0))
-            self._fast_graph.replay()
+            with torch.cuda.device(self._fast_dev):
+                self._fast_static_in.copy_(torch.from_numpy(canvas).unsqueeze(0))
+                self._fast_graph.replay()
             out = self._fast_static_out
         else:
             dtype = torch.float16 if self._fast_half else torch.float32
@@ -831,6 +832,8 @@ class YoloDetector:
                 self._clear_fast_path()
                 self._note = (f"[识别] YOLO 加速预热失败，回退 ultralytics："
                               f"{type(exc).__name__}: {exc}")
+        if fast_done and self.names:
+            return (time.perf_counter() - t0) * 1000.0
         try:
             import numpy as np  # noqa: WPS433  仅预热用，延迟导入
 

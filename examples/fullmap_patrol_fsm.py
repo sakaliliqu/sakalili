@@ -73,7 +73,9 @@ class AsyncMotionRunner:
     def is_running(self) -> bool:
         with self._lock:
             t = self._thread
-            if t is not None and t.is_alive():
+            if t is None:
+                return False
+            if t.is_alive():
                 return True
             return self._running
 
@@ -105,6 +107,8 @@ class AsyncMotionRunner:
                             self._finished = True
                         elif self._thread is t:
                             # 已被 cancel() 作废的旧线程终于退出：释放句柄与占用标记
+                            if err is not None and not isinstance(err, Exception) and self._error is None:
+                                self._error = err
                             self._running = False
                             self._thread = None
 
@@ -122,15 +126,22 @@ class AsyncMotionRunner:
             ok = self._ok
             err = self._error
             self._finished = False
+            self._error = None
             self._thread = None
             return True, ok, err
 
     def cancel(self, motion, timeout_s: float = 0.15) -> bool:
         """请求立即停止当前后台动作并等待收尾；超时未退出时拒绝重复 start。"""
+        pending_fatal = None
         with self._lock:
             t = self._thread
+            if self._error is not None and not isinstance(self._error, Exception):
+                pending_fatal = self._error
+                self._error = None
             running = self._running or (t is not None and t.is_alive())
             if not running and t is None:
+                if pending_fatal is not None:
+                    raise pending_fatal
                 return False
             # 先推进 run_id，作废旧线程任何尚未回写的结果
             self._run_id += 1
@@ -145,13 +156,23 @@ class AsyncMotionRunner:
         if t is not None and t is not threading.current_thread() and t.is_alive():
             t.join(timeout=max(0.01, float(timeout_s)))
         with self._lock:
-            if t is not None and t.is_alive():
+            if self._error is not None and not isinstance(self._error, Exception):
+                pending_fatal = self._error
+                self._error = None
+            # 仅当 _thread 仍指向 t 且 t 仍存活时才保持占用态；
+            # 若 _worker() 的 finally 已清空 _thread=None（仅 OS 线程析构尾声 is_alive 短暂为 True），
+            # 绝不把 _running 反向写死成 True 导致永久死锁！
+            if self._thread is t and t is not None and t.is_alive():
                 # P2-B1: 旧线程仍活着时严禁清空 _thread/_running，防止重复 start 并发抢键
                 self._running = True
+                if pending_fatal is not None:
+                    raise pending_fatal
                 return False
             self._running = False
             self._finished = False
             self._thread = None
+        if pending_fatal is not None:
+            raise pending_fatal
         return True
 
 
@@ -1137,8 +1158,11 @@ class PlatformPatrolFSM:
                     return
                 edge, pid = self._async_edge_ctx
                 self._async_edge_ctx = None
-                if _err is not None and not isinstance(_err, Exception):
-                    raise _err
+                if _err is not None:
+                    if not isinstance(_err, Exception):
+                        raise _err
+                    self.log("⚠️ [巡路·异步] 动作执行异常：%s: %s"
+                             % (type(_err).__name__, _err))
                 self._finish_execute(edge, pid, bool(ok))
                 return
         edge = self.edge
@@ -1637,8 +1661,11 @@ class PlatformPatrolFSM:
                 if not finished:
                     return
                 self._async_pos_ctx = None
-                if _err is not None and not isinstance(_err, Exception):
-                    raise _err
+                if _err is not None:
+                    if not isinstance(_err, Exception):
+                        raise _err
+                    self.log("⚠️ [巡路·异步] 驻留走位异常：%s: %s"
+                             % (type(_err).__name__, _err))
                 self._finish_position(pos_ctx, bool(ok))
                 return
         pid = self.current_pid

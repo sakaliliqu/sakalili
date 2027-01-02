@@ -90,10 +90,10 @@ class BotStateMachine:
             if signals.get("fresh_in_box"):
                 return BotState.ATTACKING
             return BotState.ATTACK_ONLY_WAIT
-        if signals.get("loot_available") and self.state == BotState.ATTACKING:
-            return BotState.LOOTING
         if signals.get("fresh_in_box"):
             return BotState.ATTACKING
+        if signals.get("loot_available") and self.state in (BotState.ATTACKING, BotState.LOOTING):
+            return BotState.LOOTING
         if signals.get("approach_target") and signals.get("patrol_enabled", True):
             return BotState.APPROACHING
         if signals.get("patrol_enabled", True):

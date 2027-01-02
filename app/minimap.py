@@ -211,12 +211,12 @@ def _doc_score(rgb: np.ndarray, hsv: np.ndarray, raw: np.ndarray,
             "square": 0.0, "density": 0.0, "sym": 0.0, "count": 0}
     if cnt <= 0:
         return zero
-    # CoreRatio：S≥235 的像素占整窗比例（抗锯齿边缘/平台线不计入核心）
+    # CoreRatio：黄掩膜内 S≥235 的核心像素占整窗比例（排除非黄色高饱和红/蓝点与抗锯齿边缘）
     s_win = hsv[y:y + h, x:x + w, 1]
-    core = float(np.count_nonzero(s_win >= ME_CORE_S_MIN)) / total
+    core_sel = sel & (s_win >= ME_CORE_S_MIN)
+    core = float(np.count_nonzero(core_sel)) / total
     # 颜色离散度：优先在 S≥235 的核心像素（菱形本体）上算；没有核心像素时
     # 退到全部黄色像素。否则白心/粘连的平台线会把 σ 顶穿，反而不如纯线块稳。
-    core_sel = sel & (s_win >= ME_CORE_S_MIN)
     use = core_sel if int(core_sel.sum()) >= 3 else sel
     px = rgb[y:y + h, x:x + w][use].astype(np.float32).reshape(-1, 3)
     sigma = float(px.std(axis=0).mean())
@@ -526,9 +526,10 @@ def _make_me_template(crop: np.ndarray, cx: float, cy: float) -> dict | None:
 
 
 def _match_me_template(frame: np.ndarray, zone, prev, tpl) -> dict | None:
-    """掩膜模板匹配：上一帧坐标 ±20px 内做 TM_CCORR_NORMED，≥0.92 才锁定。
+    """掩膜模板匹配：上一帧坐标 ±20px 内做零均值 TM_CCOEFF_NORMED，并校验黄点像素。
 
-    颜色判据在形变/半遮挡帧会整条挂掉，模板只看形状与相对亮度，能续上。
+    颜色判据在形变/半遮挡帧会整条挂掉，零均值模板只看相对亮度轮廓（天然拒绝纯色平底），
+    叠加匹配块内至少 3 个黄色像素校验，避免无黄点帧锁死在灰底或红/蓝图标上。
     """
     if cv2 is None or tpl is None or prev is None:
         return None
@@ -545,15 +546,23 @@ def _match_me_template(frame: np.ndarray, zone, prev, tpl) -> dict | None:
     th, tw = tpl["tpl"].shape[:2]
     if search.shape[0] < th or search.shape[1] < tw:
         return None
-    res = cv2.matchTemplate(search, tpl["tpl"], cv2.TM_CCORR_NORMED,
+    res = cv2.matchTemplate(search, tpl["tpl"], cv2.TM_CCOEFF_NORMED,
                             mask=tpl["mask"])
     res = np.nan_to_num(res, nan=0.0, posinf=0.0, neginf=0.0)
     _, max_val, _, max_loc = cv2.minMaxLoc(res)
     score = float(max_val)
     if not np.isfinite(score) or score < ME_TPL_SCORE:
         return None
-    cx = x0 + max_loc[0] + (tw - 1) / 2.0
-    cy = y0 + max_loc[1] + (th - 1) / 2.0
+    mx = x0 + int(max_loc[0])
+    my = y0 + int(max_loc[1])
+    hit_patch = crop[my:my + th, mx:mx + tw]
+    if hit_patch.shape[0] != th or hit_patch.shape[1] != tw:
+        return None
+    hit_yellow = _me_mask(cv2.cvtColor(hit_patch, cv2.COLOR_RGB2HSV))
+    if int(np.count_nonzero(hit_yellow)) < 3:
+        return None
+    cx = mx + (tw - 1) / 2.0
+    cy = my + (th - 1) / 2.0
     return {
         "kind": "me",
         "cx": float(cx), "cy": float(cy),

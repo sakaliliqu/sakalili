@@ -58,15 +58,24 @@ WHEEL_DELTA = 120
 
 _VK = {
     "backspace": 0x08, "tab": 0x09, "enter": 0x0D, "return": 0x0D,
-    "shift": 0x10, "ctrl": 0x11, "control": 0x11, "alt": 0x12,
+    "shift": 0x10, "shift_l": 0xA0, "shift_r": 0xA1,
+    "ctrl": 0x11, "control": 0x11, "ctrl_l": 0xA2, "ctrl_r": 0xA3,
+    "alt": 0x12, "alt_l": 0xA4, "alt_r": 0xA5,
+    "pause": 0x13, "caps_lock": 0x14,
     "esc": 0x1B, "escape": 0x1B, "space": 0x20,
     "pageup": 0x21, "pagedown": 0x22, "end": 0x23, "home": 0x24,
     "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
-    "insert": 0x2D, "delete": 0x2E,
+    "print_screen": 0x2C, "insert": 0x2D, "delete": 0x2E,
+    "win": 0x5B, "cmd": 0x5B, "lwin": 0x5B, "rwin": 0x5C,
+    "num_lock": 0x90, "scroll_lock": 0x91,
     "-": 0xBD, "=": 0xBB, "[": 0xDB, "]": 0xDD, "\\": 0xDC,
     ";": 0xBA, "'": 0xDE, ",": 0xBC, ".": 0xBE, "/": 0xBF, "`": 0xC0,
 }
-_EXTENDED = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E}
+_ALT_VKS = {0x12, 0xA4, 0xA5}
+_EXTENDED = {
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+    0x2C, 0x2D, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5,
+}
 _BUTTONS = {
     "left": (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON, 0),
     "right": (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON, 0),
@@ -116,7 +125,11 @@ class BackgroundInputBackend:
     def set_target(self, hwnd: int = 0, title: str = "") -> None:
         with self._lock:
             if self._held or self._held_buttons:
-                self.release_all()
+                try:
+                    self.release_all()
+                except BackgroundInputError:
+                    self._held.clear()
+                    self._held_buttons.clear()
             self._hwnd = int(hwnd or 0)
             self._title = str(title or "").strip()
             self._publish_held()
@@ -152,7 +165,7 @@ class BackgroundInputBackend:
         with self._lock:
             if name in self._held:
                 return
-            msg = WM_SYSKEYDOWN if vk == 0x12 else WM_KEYDOWN
+            msg = WM_SYSKEYDOWN if vk in _ALT_VKS else WM_KEYDOWN
             self._post(msg, vk, self._key_lparam(vk, True))
             self._held[name] = vk
             self._publish_held()
@@ -161,14 +174,17 @@ class BackgroundInputBackend:
         name = str(key).strip().lower()
         with self._lock:
             vk = int(self._held.get(name) or vk or _vk_of(name))
-            msg = WM_SYSKEYUP if vk == 0x12 else WM_KEYUP
-            self._post(msg, vk, self._key_lparam(vk, False))
-            self._held.pop(name, None)
-            self._publish_held()
+            msg = WM_SYSKEYUP if vk in _ALT_VKS else WM_KEYUP
+            try:
+                self._post(msg, vk, self._key_lparam(vk, False))
+            finally:
+                self._held.pop(name, None)
+                self._publish_held()
 
     def key_click(self, key: str) -> None:
-        self.key_down(key)
-        self.key_up(key)
+        with self._lock:
+            self.key_down(key)
+            self.key_up(key)
 
     def _cursor_client_pos(self) -> tuple[int, int]:
         pt = wintypes.POINT()
@@ -227,44 +243,50 @@ class BackgroundInputBackend:
             raise BackgroundInputError(f"未知鼠标键: {button}")
         with self._lock:
             old = self._held_buttons.get(button)
-            if x is None or y is None:
-                x, y = old or self._cursor_client_pos()
-            _, up, mk, xb = _BUTTONS[button]
-            wp = self._mods() | (xb << 16)
-            self._post(up, wp, _xy_lparam(int(x), int(y)))
-            self._held_buttons.pop(button, None)
-            self._publish_held()
+            try:
+                if x is None or y is None:
+                    x, y = old or self._cursor_client_pos()
+                _, up, mk, xb = _BUTTONS[button]
+                wp = self._mods() | (xb << 16)
+                self._post(up, wp, _xy_lparam(int(x), int(y)))
+            finally:
+                self._held_buttons.pop(button, None)
+                self._publish_held()
 
     def click_client(self, x: int, y: int, button: str = "left") -> None:
-        self.mouse_down(button, x, y)
-        self.mouse_up(button, x, y)
+        with self._lock:
+            self.mouse_down(button, x, y)
+            self.mouse_up(button, x, y)
 
     def wheel_client(self, x: int, y: int, clicks: float,
                      horizontal: bool = False) -> None:
         delta = int(round(float(clicks) * WHEEL_DELTA))
         if not delta:
             return
-        sx, sy = self.client_to_screen(int(x), int(y))
-        wp = ((delta & 0xFFFF) << 16) | self._mods()
-        self._post(WM_MOUSEHWHEEL if horizontal else WM_MOUSEWHEEL,
-                   wp, _xy_lparam(sx, sy))
+        with self._lock:
+            sx, sy = self.client_to_screen(int(x), int(y))
+            wp = ((delta & 0xFFFF) << 16) | self._mods()
+            self._post(WM_MOUSEHWHEEL if horizontal else WM_MOUSEWHEEL,
+                       wp, _xy_lparam(sx, sy))
 
     def wheel(self, clicks: float, horizontal: bool = False) -> None:
-        x, y = self._cursor_client_pos()
-        self.move_client(x, y)
-        self.wheel_client(x, y, clicks, horizontal)
+        with self._lock:
+            x, y = self._cursor_client_pos()
+            self.move_client(x, y)
+            self.wheel_client(x, y, clicks, horizontal)
 
     def type_text(self, text: str) -> None:
-        for ch in str(text):
-            if ch == "\n":
-                self.key_click("enter")
-                continue
-            if ch == "\t":
-                self.key_click("tab")
-                continue
-            raw = ch.encode("utf-16-le")
-            for i in range(0, len(raw), 2):
-                self._post(WM_CHAR, int.from_bytes(raw[i:i + 2], "little"), 1)
+        with self._lock:
+            for ch in str(text):
+                if ch == "\n":
+                    self.key_click("enter")
+                    continue
+                if ch == "\t":
+                    self.key_click("tab")
+                    continue
+                raw = ch.encode("utf-16-le")
+                for i in range(0, len(raw), 2):
+                    self._post(WM_CHAR, int.from_bytes(raw[i:i + 2], "little"), 1)
 
     def release_all(self) -> None:
         with self._lock:
@@ -292,7 +314,7 @@ class BackgroundInputBackend:
         payload = {"backend": "background", "keys": list(self._held),
                    "buttons": list(self._held_buttons), "hwnd": int(self._hwnd),
                    "title": self._title, "updated": time.time()}
-        tmp = path + ".tmp"
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, ensure_ascii=False)
@@ -300,4 +322,8 @@ class BackgroundInputBackend:
                 os.fsync(fh.fileno())
             os.replace(tmp, path)
         except OSError:
-            pass
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass

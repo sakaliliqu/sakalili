@@ -261,6 +261,7 @@ class MotionController:
         self._raw_sleep = sleep
         self._clock = clock
         self._cancel_event = threading.Event()
+        self._fine_lock = threading.RLock()
         self.get_is_climbing = get_is_climbing
         self.get_visual_climbing: Optional[Callable[[], Optional[bool]]] = None
         self.humanize_hold = humanize_hold
@@ -332,9 +333,10 @@ class MotionController:
 
     def reset_motion_cache(self) -> None:
         """P2-H7: 瞬移/切图后清空速度与精细位置锚点，避免旧帧外推拉回。"""
-        self._fine_anchor = None
-        self._fine_v = 0.0
-        self._fine_last = None
+        with self._fine_lock:
+            self._fine_anchor = None
+            self._fine_v = 0.0
+            self._fine_last = None
         self._v5_cand = None
 
     def _blocked_pids(self) -> set:
@@ -364,9 +366,18 @@ class MotionController:
             return 0.0
         return q if q > 0.0 and q == q else 0.0
 
+    def _safe_key_up(self, *keys: str) -> None:
+        """逐键释放：单键抛错不阻断其余按键松开。"""
+        for k in keys:
+            if not k:
+                continue
+            try:
+                self.driver.key_up(k)
+            except Exception:
+                pass
+
     def stop(self) -> None:
-        for k in (KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN, self.jump_key):
-            self.driver.key_up(k)
+        self._safe_key_up(KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN, self.jump_key)
 
     def _sleep_hold(self, seconds: float) -> float:
         """键鼠动作时长统一走宿主采样；反馈轮询/安全松键不经过这里。"""
@@ -495,34 +506,36 @@ class MotionController:
             except Exception:
                 scale = None
         if fine is not None and scale and scale > 1e-6:
-            self._fine_is_continuous = True
-            # 视频 1:00~1:29「绿色 16px 区间内，绝不回拉格心」：连续值直接换算成
-            # 世界坐标，不再以量化值为基准逐档对齐——旧写法每次 world_x 跳档就把
-            # fine 拽回新格心（delta 归零），等于每 16px 抹掉一次亚格精度。
-            anchor = self._fine_anchor
-            if anchor is None:
-                # 首次标定「连续值 → 世界」的固定偏移
-                self._fine_anchor = (wx, fine, wx - fine / scale)
+            with self._fine_lock:
+                self._fine_is_continuous = True
+                # 视频 1:00~1:29「绿色 16px 区间内，绝不回拉格心」：连续值直接换算成
+                # 世界坐标，不再以量化值为基准逐档对齐——旧写法每次 world_x 跳档就把
+                # fine 拽回新格心（delta 归零），等于每 16px 抹掉一次亚格精度。
                 anchor = self._fine_anchor
-            est = fine / scale + anchor[2]
-            # 越界/击退/传送：连续估计与量化读数彻底脱节才重锚
-            # （对应视频「被击退越界则瞬间重锚」）
-            if abs(est - wx) > 24.0:
-                self._fine_anchor = (wx, fine, wx - fine / scale)
-                return wx
-            return est
+                if anchor is None:
+                    # 首次标定「连续值 → 世界」的固定偏移
+                    self._fine_anchor = (wx, fine, wx - fine / scale)
+                    anchor = self._fine_anchor
+                est = fine / scale + anchor[2]
+                # 越界/击退/传送：连续估计与量化读数彻底脱节才重锚
+                # （对应视频「被击退越界则瞬间重锚」）
+                if abs(est - wx) > 24.0:
+                    self._fine_anchor = (wx, fine, wx - fine / scale)
+                    return wx
+                return est
         # 回退：相邻帧世界坐标差分估速 + 滞后外推
-        self._fine_is_continuous = False
         now = self._clock()
-        last = getattr(self, "_fine_last", None)
-        if last is not None:
-            dt = now - last[1]
-            if 1e-3 < dt <= 0.5:
-                v = (wx - last[0]) / dt
-                if abs(v) <= 220.0:
-                    self._fine_v = v
-        self._fine_last = (wx, now)
-        return wx + self._fine_v * FINEX_LAG_COMP_S
+        with self._fine_lock:
+            self._fine_is_continuous = False
+            last = getattr(self, "_fine_last", None)
+            if last is not None:
+                dt = now - last[1]
+                if 1e-3 < dt <= 0.5:
+                    v = (wx - last[0]) / dt
+                    if abs(v) <= 220.0:
+                        self._fine_v = v
+            self._fine_last = (wx, now)
+            return wx + self._fine_v * FINEX_LAG_COMP_S
 
     def _rope_bounds(self, edge):
         """方案-1：取绳的竖直界 [y_top, y_bot]；老缓存没有该字段时回退查 graph.ladders。"""
@@ -702,6 +715,9 @@ class MotionController:
                 speed_scale=speed_scale, arrive_jitter_px=arrive_jitter_px,
                 early_takeoff_x=early_takeoff_x,
                 _restore_rope_critical=_prev_rope_critical)
+        except BaseException:
+            self.stop()
+            raise
         finally:
             self.rope_critical = _prev_rope_critical
 
@@ -1134,6 +1150,8 @@ class MotionController:
         if self._wait_for_landing(edge, timeout_sec=max(0.45, air + 0.25),
                                   to_bounds=to_bounds):
             return True
+        if self._cancel_requested:
+            return False
         current = self._pos()
         near_source = bool(
             self.run_jump_fallback_enabled and before and current
@@ -1235,6 +1253,8 @@ class MotionController:
                 _lag_wait = min(0.14, cfg["post_down_hold_ms"] / 1000.0)
                 _t_lag = self._clock()
                 while self._clock() - _t_lag < _lag_wait:
+                    if self._cancel_requested:
+                        return False
                     if self._unexpected_platform():
                         return False
                     drop = raw_drop()
@@ -1243,6 +1263,8 @@ class MotionController:
                         break
                     self._sleep(0.02)
             # 4. 滞后窗后仍无 raw Y 下落证据时，保持 DOWN 补按一次。
+            if self._cancel_requested:
+                return False
             if retry_enabled and not confirmed:
                 self.driver.key_down(self.jump_key)
                 self._sleep_hold(cfg["retry_jump_hold_ms"] / 1000.0)
@@ -1261,8 +1283,7 @@ class MotionController:
                     break
                 self._sleep(0.02)
         finally:
-            self.driver.key_up(self.jump_key)
-            self.driver.key_up(KEY_DOWN)
+            self._safe_key_up(self.jump_key, KEY_DOWN)
         self._sleep_hold(cfg["post_neutral_ms"] / 1000.0)
         # 6. 等待着陆；调用方 wait_land_sec 优先于 timings。
         wait_land = (float(wait_land_sec) if wait_land_sec is not None
@@ -1293,8 +1314,10 @@ class MotionController:
         react=False 时（driver 支持）跳过「从静止起步」的反应延迟（#12 连续脉冲续按）。
         """
         self._key_down(key, react=react)
-        self._sleep_hold(max(0.02, float(seconds)))
-        self.driver.key_up(key)
+        try:
+            self._sleep_hold(max(0.02, float(seconds)))
+        finally:
+            self._safe_key_up(key)
 
     def _wait_x_update(self, base_x: float, timeout_sec: float = 0.15) -> None:
         """短脉冲后等位置读数更新：20ms 轮询，读数变化、取消或超时即返回（替代固定 0.15s）。(#12)"""
@@ -1410,10 +1433,16 @@ class MotionController:
         if abs(mid - x) < 8.0:
             return                              # 已经在平台中间，无需翻越
         self._tap_dir(KEY_RIGHT if mid > x else KEY_LEFT, CLIMB_TOP_TAP_S)
+        if self._cancel_requested:
+            return
         self._sleep_hold(0.05)
+        if self._cancel_requested:
+            return
         self.driver.key_down(self.jump_key)
-        self._sleep_hold(CLIMB_TOP_JUMP_S)
-        self.driver.key_up(self.jump_key)
+        try:
+            self._sleep_hold(CLIMB_TOP_JUMP_S)
+        finally:
+            self._safe_key_up(self.jump_key)
         self._wait_rope_release(0.20)
 
     def _climbed_to_target_surface(self, body_y: float) -> bool:
@@ -1951,6 +1980,8 @@ class MotionController:
         # 只有确认未上目标平台且仍处于攀爬状态（is_climbing=True）时，
         # 才用「方向键 + 跳」同时按住脱离（在绳子上单独按跳无效，必须带方向键）。
         for _try in range(2):
+            if self._cancel_requested:
+                return False
             if (self._reached_rope_target(target_bounds, up=up)
                     or not self._external_climbing()):
                 return True
@@ -1976,9 +2007,7 @@ class MotionController:
             except Exception:
                 pass
             finally:
-                self.driver.key_up(vert)
-                self.driver.key_up(exit_dir)
-                self.driver.key_up(self.jump_key)
+                self._safe_key_up(vert, exit_dir, self.jump_key)
         if self._reached_rope_target(target_bounds, up=up):
             return True
         if self._external_climbing():
@@ -2399,14 +2428,16 @@ class MotionController:
                 self.log("· [跳抓] 已吸附（攀爬证据确认），继续爬向绳顶")
                 return self._finish_attached_rope(to_bounds)
         finally:
-            self.driver.key_up(self.jump_key)
-            self.driver.key_up(direction)
-            self.driver.key_up(KEY_UP)
+            self._safe_key_up(self.jump_key, direction, KEY_UP)
+        if self._cancel_requested:
+            return False
         if self.last_execution.get("unexpected_platform"):
             # 已掉到第三方平台，不得用旧平台边界继续原地抓兜底
             return False
         # #14：固定 0.20s 改轮询落地（位置稳定 ≥0.10s 才继续），避免还在空中就发下一跳连蹦
         self._wait_rope_fall_landing(timeout_sec=0.6)
+        if self._cancel_requested:
+            return False
         if self.run_jump_grab_fallback_enabled:
             _land_pos = self._pos()
             if _land_pos is not None and abs(float(_land_pos[0]) - rope_x) > 120.0:
@@ -2448,9 +2479,7 @@ class MotionController:
                 return False
             return self._finish_attached_rope(to_bounds)
         finally:
-            self.driver.key_up(self.jump_key)
-            self.driver.key_up(direction)
-            self.driver.key_up(KEY_UP)
+            self._safe_key_up(self.jump_key, direction, KEY_UP)
 
     def use_portal(self, edge) -> bool:
         if edge.trigger_x is None:

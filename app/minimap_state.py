@@ -47,6 +47,18 @@ def _reject_json_constant(const: str):
     raise ValueError(f"非法 JSON 浮点常量: {const}")
 
 
+_WRITE_LOCK = threading.Lock()
+
+
+def _raw_ts(raw: dict | None) -> float:
+    if not isinstance(raw, dict):
+        return -1.0
+    try:
+        return float(raw.get("updated_at") or raw.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        return -1.0
+
+
 def _read_demand_raw(default_hz: float = 25.0) -> dict:
     """读需求状态原始 dict（优先 SHM，0.2s 缓存，SHM 不可用时回退 JSON）；缺失/损坏返回空 dict。"""
     now = time.monotonic()
@@ -70,13 +82,22 @@ def _read_demand_raw(default_hz: float = 25.0) -> dict:
     except Exception:
         shm_hit = False
     if not shm_hit:
+        disk_raw: dict | None = None
         try:
             with open(dpath, "r", encoding="utf-8") as fh:
                 got = json.load(fh, parse_constant=_reject_json_constant)
             if isinstance(got, dict):
-                raw = got
+                disk_raw = got
         except (OSError, ValueError, TypeError):
-            raw = {}
+            disk_raw = None
+        if isinstance(cached, dict) and _DEMAND_CACHE.get("shm_seq") is not None:
+            # SHM 已附着过：瞬时撞写时优先保留缓存，仅当磁盘文件更新时才采用
+            if disk_raw is not None and _raw_ts(disk_raw) > _raw_ts(cached):
+                raw = disk_raw
+            else:
+                raw = cached
+        else:
+            raw = disk_raw if disk_raw is not None else {}
     _DEMAND_CACHE["at"] = now
     _DEMAND_CACHE["raw"] = raw
     try:
@@ -112,8 +133,8 @@ def read_realme_gate():
 
 
 def _atomic_write(payload: dict, path: str) -> None:
-    """先写 .tmp 再 os.replace，保证脚本永远读不到半截 JSON（并禁止 NaN/Infinity）。"""
-    tmp = path + ".tmp"
+    """先写独立 .tmp 再 os.replace，保证脚本永远读不到半截 JSON（并禁止 NaN/Infinity）。"""
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, allow_nan=False)
@@ -128,7 +149,7 @@ def _atomic_write(payload: dict, path: str) -> None:
         raise
 
 
-def _flush_path(path: str) -> None:
+def _flush_path_locked(path: str) -> None:
     """把某个路径的待写 payload 真正落盘。"""
     payload = _pending.pop(path, None)
     if payload is None:
@@ -140,13 +161,20 @@ def _flush_path(path: str) -> None:
     _last_flush_at[path] = time.monotonic()
 
 
+def _flush_path(path: str) -> None:
+    """线程安全地把某个路径的待写 payload 真正落盘。"""
+    with _WRITE_LOCK:
+        _flush_path_locked(path)
+
+
 def flush_now(path: str | None = None) -> None:
     """强制把内存缓存落盘。主程序退出 / 脚本停止时必须调用，避免最后一帧丢失。"""
-    if path is None:
-        for p in list(_pending.keys()):
-            _flush_path(p)
-    else:
-        _flush_path(path)
+    with _WRITE_LOCK:
+        if path is None:
+            for p in list(_pending.keys()):
+                _flush_path_locked(p)
+        else:
+            _flush_path_locked(path)
 
 
 def publish(zone, image_size, markers, seq: int, settings: dict | None = None,
@@ -179,16 +207,17 @@ def publish(zone, image_size, markers, seq: int, settings: dict | None = None,
         payload["locator"] = dict(locator)
 
     target = path or state_path()
-    shm_ok = _shm_ipc.write_channel(target, payload)
-    _pending[target] = payload
-    if shm_ok and not _JSON_BACKUP_ENABLED:
-        return payload
+    with _WRITE_LOCK:
+        shm_ok = _shm_ipc.write_channel(target, payload)
+        _pending[target] = payload
+        if shm_ok and not _JSON_BACKUP_ENABLED:
+            return payload
 
-    now = now_mono
-    last = _last_flush_at.get(target, 0.0)
-    interval = _JSON_BACKUP_INTERVAL_S if shm_ok else _DIRTY_INTERVAL_S
-    if now - last >= interval:
-        _flush_path(target)
+        now = now_mono
+        last = _last_flush_at.get(target, 0.0)
+        interval = _JSON_BACKUP_INTERVAL_S if shm_ok else _DIRTY_INTERVAL_S
+        if now - last >= interval:
+            _flush_path_locked(target)
 
     return payload
 
@@ -217,7 +246,11 @@ class MinimapSnapshot:
     @property
     def age_ms(self) -> float:
         if self.mono_ts is not None:
-            return max(0.0, (time.monotonic() - self.mono_ts) * 1000.0)
+            delta = time.monotonic() - self.mono_ts
+            # 跨系统重启残留的磁盘 JSON 可能出现 updated_mono > 当前 monotonic，
+            # 此时回退墙钟时间避免把历史残留文件误判成 0ms 新鲜帧。
+            if delta >= -1.0:
+                return max(0.0, delta * 1000.0)
         return (time.time() - self.ts) * 1000.0
 
     @property
@@ -265,6 +298,7 @@ class MinimapAPI:
 
     def snapshot(self) -> MinimapSnapshot | None:
         path = self._path or state_path()
+        cached_raw: dict | None = None
         with self._lock:
             got = _shm_ipc.read_channel(path, last_seq=self._shm_seq)
             if got is not None:
@@ -275,12 +309,21 @@ class MinimapAPI:
                     self._shm_seq = seq
                     self._shm_raw = data
                     return MinimapSnapshot(data)
+            cached_raw = self._shm_raw
+        disk_raw: dict | None = None
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 raw = json.load(fh, parse_constant=_reject_json_constant)
+            if isinstance(raw, dict):
+                disk_raw = raw
         except (OSError, ValueError):
-            return None
-        return MinimapSnapshot(raw) if isinstance(raw, dict) else None
+            disk_raw = None
+        if isinstance(cached_raw, dict):
+            # 曾成功读过 SHM：瞬时撞写时不让更旧的磁盘冷备覆盖热缓存
+            if disk_raw is not None and _raw_ts(disk_raw) > _raw_ts(cached_raw):
+                return MinimapSnapshot(disk_raw)
+            return MinimapSnapshot(cached_raw)
+        return MinimapSnapshot(disk_raw) if disk_raw is not None else None
 
     def latest(self, max_age_ms: float | None = 600) -> MinimapSnapshot | None:
         snap = self.snapshot()

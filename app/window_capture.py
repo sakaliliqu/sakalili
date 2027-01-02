@@ -452,6 +452,7 @@ class WindowCapturer:
     def __init__(self, hwnd: int = 0, title: str | None = None) -> None:
         enable_dpi_awareness()
         _ensure_thread_dpi()
+        self._lock = threading.RLock()
         self.hwnd = int(hwnd or 0)
         self.title = str(title or "")
         self.backend = ""
@@ -461,10 +462,11 @@ class WindowCapturer:
     # ------------------------------------------------------------------ #
     def resolve(self) -> int:
         """返回有效句柄；句柄失效且给了标题时重新按标题查找。"""
-        if self.hwnd and user32.IsWindow(self.hwnd):
+        with self._lock:
+            if self.hwnd and user32.IsWindow(self.hwnd):
+                return self.hwnd
+            self.hwnd = find_window(title=self.title or None, hwnd=self.hwnd)
             return self.hwnd
-        self.hwnd = find_window(title=self.title or None, hwnd=self.hwnd)
-        return self.hwnd
 
     def rect(self) -> tuple[int, int, int, int]:
         """客户区屏幕矩形（物理像素）；最小化时报错。"""
@@ -487,36 +489,37 @@ class WindowCapturer:
 
     # ------------------------------------------------------------------ #
     def _grab_with_rect(self):
-        hwnd = self.resolve()
-        if is_minimized(hwnd):
-            raise WindowError("窗口已最小化：最小化窗口不支持按窗口抓取")
-        rect = window_client_rect(hwnd)
-        w, h = rect[2], rect[3]
-        order = ["printwindow", "bitblt"]
-        if self._preferred in order:
-            order.remove(self._preferred)
-            order.insert(0, self._preferred)
-        errors: list[str] = []
-        for name in order:
-            try:
-                img, ok = _capture_gdi(hwnd, w, h, name == "printwindow",
-                                       cache=self._gdi_cache)
-            except WindowError as exc:
-                errors.append(f"{name}: {exc}")
-                continue
-            if not ok:
-                errors.append(f"{name}: 调用返回失败")
-                continue
-            if _is_black(img):
-                errors.append(f"{name}: 黑图")
-                continue
-            self._preferred = name
-            self.backend = name
-            return img, rect
-        raise WindowError(
-            "窗口抓取失败（" + "；".join(errors) + "）。"
-            "常见原因：D3D/独占全屏或受保护内容无法用 GDI 取画面，"
-            "或窗口已最小化。")
+        with self._lock:
+            hwnd = self.resolve()
+            if is_minimized(hwnd):
+                raise WindowError("窗口已最小化：最小化窗口不支持按窗口抓取")
+            rect = window_client_rect(hwnd)
+            w, h = rect[2], rect[3]
+            order = ["printwindow", "bitblt"]
+            if self._preferred in order:
+                order.remove(self._preferred)
+                order.insert(0, self._preferred)
+            errors: list[str] = []
+            for name in order:
+                try:
+                    img, ok = _capture_gdi(hwnd, w, h, name == "printwindow",
+                                           cache=self._gdi_cache)
+                except WindowError as exc:
+                    errors.append(f"{name}: {exc}")
+                    continue
+                if not ok:
+                    errors.append(f"{name}: 调用返回失败")
+                    continue
+                if _is_black(img):
+                    errors.append(f"{name}: 黑图")
+                    continue
+                self._preferred = name
+                self.backend = name
+                return img, rect
+            raise WindowError(
+                "窗口抓取失败（" + "；".join(errors) + "）。"
+                "常见原因：D3D/独占全屏或受保护内容无法用 GDI 取画面，"
+                "或窗口已最小化。")
 
     def grab(self) -> np.ndarray:
         """抓客户区整幅，返回 RGB (h, w, 3)。"""
@@ -534,12 +537,13 @@ class WindowCapturer:
 
     def close(self) -> None:
         """释放复用的 GDI 内存 DC / 位图句柄。"""
-        _release_gdi_cache(getattr(self, "_gdi_cache", None))
-        self.hwnd = 0
+        with self._lock:
+            _release_gdi_cache(getattr(self, "_gdi_cache", None))
+            self.hwnd = 0
 
     def __del__(self) -> None:
         try:
-            _release_gdi_cache(getattr(self, "_gdi_cache", None))
+            self.close()
         except Exception:
             pass
 
@@ -554,6 +558,11 @@ def capture_config_path() -> str:
 
 def _coerce_config(data) -> dict:
     out = dict(DEFAULT_CAPTURE_CONFIG)
+    for k, v in list(out.items()):
+        if isinstance(v, dict):
+            out[k] = dict(v)
+        elif isinstance(v, list):
+            out[k] = list(v)
     if not isinstance(data, dict):
         return out
     mode = str(data.get("mode") or "screen").strip().lower()

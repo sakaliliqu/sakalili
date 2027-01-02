@@ -38,6 +38,30 @@ class MainWindowCaptureMixin:
                     int(self._window_client[1] + self.region[1]))
         return (int(self.region[0]), int(self.region[1]))
 
+    def _zone_origin_screen(self) -> tuple[int, int]:
+        """命名子区域（self.zones / _autoframe_box）的坐标系原点。
+
+        camera/lkvm 模式下 self.frame 是整帧且 zones/autoframe 本身就是整帧像素坐标，
+        原点恒为 (0, 0)，避免叠加裁剪识别区 (rx, ry) 造成双重偏移。
+        """
+        if self.capture_source in ("camera", "lkvm"):
+            return (0, 0)
+        return self._outer_origin_screen()
+
+    def _ensure_screen_capturer(self) -> bool:
+        """按需初始化 ScreenCapturer（屏幕恢复 / 切回屏幕 / 窗口失败回退共用）。"""
+        if self.capturer is not None:
+            return True
+        try:
+            self.capturer = ScreenCapturer()
+            self._screen_capturer_err_logged = False
+            return True
+        except Exception as exc:
+            if not getattr(self, "_screen_capturer_err_logged", False):
+                self._screen_capturer_err_logged = True
+                self._log_script(f"[抓屏] ScreenCapturer 初始化失败：{exc}")
+            return False
+
     def _outer_screen_rect(self) -> tuple[int, int, int, int] | None:
         """外层区域的屏幕矩形（脚本 / 抓屏 / 子区域发布统一用这个）。"""
         if self.region is None:
@@ -314,6 +338,7 @@ class MainWindowCaptureMixin:
         self._publish_region_state("已恢复上次区域")
         self._log_script(
             f"[区域] 已恢复上次的识别区域：x={x}, y={y}, {w}×{h}（物理像素）")
+        self._ensure_screen_capturer()
         # 等主窗口显示后再抓第一帧，避免把自身界面截进去
         QTimer.singleShot(500, self._update_timer)
 
@@ -321,7 +346,7 @@ class MainWindowCaptureMixin:
     def _zone_screen_rects(self) -> dict:
         if not self.region:
             return {}
-        ox, oy = self._outer_origin_screen()
+        ox, oy = self._zone_origin_screen()
         return {name: (ox + rect[0], oy + rect[1], rect[2], rect[3])
                 for name, rect in self.zones.items() if rect}
 
@@ -1086,13 +1111,19 @@ class MainWindowCaptureMixin:
         else:
             # 没有预览帧时兜底读 LKVM 共享内存（保持旧行为）
             got = None
+            reader = None
             try:
                 reader = LkvmShmReader("LocalKVM_Frame_v1")
                 reader.probe()
                 got = reader.read_bgr(wait_new=False, timeout=0.8)
-                reader.close()
             except Exception:
                 got = None
+            finally:
+                if reader is not None:
+                    try:
+                        reader.close()
+                    except Exception:
+                        pass
             if got:
                 bgr = got[3]
         if bgr is None or getattr(bgr, "size", 0) == 0:
@@ -1231,7 +1262,7 @@ class MainWindowCaptureMixin:
             return
         if self.region is None:
             return
-        ox, oy = self._outer_origin_screen()
+        ox, oy = self._zone_origin_screen()
         self._apply_zone(name, (rect.x(), rect.y(), rect.width(), rect.height()))
         if name == "me":
             self._refresh_platform_marker()
@@ -1389,10 +1420,11 @@ class MainWindowCaptureMixin:
                     self, "窗口不可用",
                     f"当前窗口不可用（可能已最小化）：{exc}\n请先还原窗口再试。")
                 return
-            self._apply_window_subregion(bounds, bounds)
+            self._apply_window_subregion((0, 0, bounds[2], bounds[3]), bounds)
             self._log_script("[区域] 「全图」→ 整块窗口客户区")
             return
         # screen 模式
+        self._stop_lkvm_reader()
         if self.window_capturer is not None:
             self.window_capturer.close()
             self.window_capturer = None
@@ -1470,7 +1502,8 @@ class MainWindowCaptureMixin:
             self._apply_window_subregion(region, bounds)
             return
         x, y, w, h = region
-        # 手动框选屏幕 = 切回屏幕抓取（窗口抓取就此关闭，配置落盘给脚本用）
+        # 手动框选屏幕 = 切回屏幕抓取（窗口抓取/LKVM 就此关闭，配置落盘给脚本用）
+        self._stop_lkvm_reader()
         if self.window_capturer is not None:
             self.window_capturer.close()
             self.window_capturer = None
@@ -1813,6 +1846,7 @@ class MainWindowCaptureMixin:
                     f"区域：x={outer[0]}, y={outer[1]}, 宽={outer[2]}, 高={outer[3]}"
                     "（屏幕物理像素）")
                 self._publish_region_state("已切回屏幕抓取")
+            self._ensure_screen_capturer()
         self._save_capture_config()
         self._refresh_capture_label()
 
@@ -1860,6 +1894,8 @@ class MainWindowCaptureMixin:
             return
         info = self.camera_capturer.info()
         h, w = frame.shape[:2]
+        # 先快照旧配置：避免后续默认整帧写入覆盖掉用户上次保存的 camera_rect / camera_zones
+        saved_cfg = dict(self.capture_config or {})
         self.capture_source = "camera"
         self._apply_draw_target("recognition", log=True)
         self._camera_fail_at = 0.0
@@ -1877,16 +1913,16 @@ class MainWindowCaptureMixin:
             self.cam_region_row.setVisible(True)
         self.window_width_spin.setEnabled(False)
         self.window_height_spin.setEnabled(False)
-        self._reset_camera_region()
+        self._apply_camera_region(0, 0, int(w), int(h), sync_spins=True)
         self._refresh_capture_label()
         self._update_timer()
         # 运行时切换到采集卡：恢复上次的采集卡/LKVM 识别区域与子区域（夹到当前帧范围）。
         # 启动恢复流程 _restore_last_session 会在外部显式调 _apply_camera_restore，
         # 这里只处理纯运行时切换，避免重复调用把已正确恢复的区域再重置。
         if not getattr(self, "_restoring_session", False):
-            prev_rect = self.capture_config.get("camera_rect")
+            prev_rect = saved_cfg.get("camera_rect")
             if isinstance(prev_rect, (list, tuple)) and len(prev_rect) >= 4:
-                self._apply_camera_restore(self.capture_config)
+                self._apply_camera_restore(saved_cfg)
         # 记住本次选择了采集卡（下次启动按 source 恢复）
         self._save_capture_config()
         self._log_script(
@@ -2100,12 +2136,22 @@ class MainWindowCaptureMixin:
                 data = getattr(self, "_um_gate_last", None)
         try:
             if isinstance(data, dict):
+                _ts_val = float(data.get("ts") or 0.0)
+                _dt = now - _ts_val
+                _wall = data.get("wall")
+                _wall_ok = True
+                if _wall is not None:
+                    try:
+                        _wall_ok = abs(time.time() - float(_wall)) <= 10.0
+                    except (TypeError, ValueError):
+                        _wall_ok = True
                 active = (bool(data.get("connected"))
                           and bool(data.get("running"))
                           and bool(data.get("in_minigame"))
                           and str(data.get("game_type") or "").strip().lower()
                           == "shapes"
-                          and now - float(data.get("ts") or 0.0) <= 3.0)
+                          and -1.0 <= _dt <= 3.0
+                          and _wall_ok)
         except (TypeError, ValueError):
             active = False
         if active != bool(getattr(self, "_um_pause_active", False)):
@@ -2198,6 +2244,7 @@ class MainWindowCaptureMixin:
 
     def _clear_region(self) -> None:
         """清空外层与所有子区域并删除 zones.json（完全重置）。"""
+        self._stop_lkvm_reader()
         if self.window_capturer is not None:
             self.window_capturer.close()
             self.window_capturer = None
@@ -2308,6 +2355,11 @@ class MainWindowCaptureMixin:
                 reader = LkvmShmReader(name)
                 info = reader.probe()
             except Exception as exc:
+                if reader is not None:
+                    try:
+                        reader.close()
+                    except Exception:
+                        pass
                 self._log_script(f"[LKVM] 打开 {name!r} 失败：{exc}")
                 self._fallback_to_screen()
                 return
@@ -2389,9 +2441,14 @@ class MainWindowCaptureMixin:
             t0 = time.monotonic()
             while (not stop_event.is_set()
                    and stop_event is getattr(self, "_lkvm_stop", None)):
+                new_reader = None
                 try:
                     new_reader = LkvmShmReader(name)
                     info = new_reader.probe()
+                    if (stop_event.is_set()
+                            or stop_event is not getattr(self, "_lkvm_stop", None)):
+                        new_reader.close()
+                        return None
                     self._log_script(
                         f"[LKVM] 已重新接入 {name}：{info.get('width')}×"
                         f"{info.get('height')} {info.get('fmt')} "
@@ -2399,6 +2456,11 @@ class MainWindowCaptureMixin:
                         f"耗时 {time.monotonic() - t0:.1f}s）")
                     return new_reader
                 except Exception:
+                    if new_reader is not None:
+                        try:
+                            new_reader.close()
+                        except Exception:
+                            pass
                     if time.monotonic() - t0 > 8.0:
                         return None
                     time.sleep(0.25)
@@ -2430,6 +2492,10 @@ class MainWindowCaptureMixin:
                                 and stop_event is getattr(self, "_lkvm_stop", None)):
                             self._lkvm_error = str(exc)
                         return
+                    if (stop_event.is_set()
+                            or stop_event is not getattr(self, "_lkvm_stop", None)):
+                        new_reader.close()
+                        return
                     reader = new_reader
                     self._lkvm_reader = reader
                     last_seq = 0
@@ -2450,6 +2516,10 @@ class MainWindowCaptureMixin:
                                 self._lkvm_error = (
                                     f"seq 停滞超过 2 秒（seq={last_seq}，"
                                     "独立发布端可能已停止/卡住，或采集卡无信号）")
+                            return
+                        if (stop_event.is_set()
+                                or stop_event is not getattr(self, "_lkvm_stop", None)):
+                            new_reader.close()
                             return
                         reader = new_reader
                         self._lkvm_reader = reader
@@ -2765,11 +2835,12 @@ class MainWindowCaptureMixin:
                                           "或采集卡是否被其它程序占用")
                             self._set_lkvm_pub_stats(dict(st))
                             zero_since = None
-                    elif st.get("note"):
-                        st["note"] = ""
-                        self._set_lkvm_pub_stats(dict(st))
+                    else:
                         zero_since = None
                         reopened = False
+                        if st.get("note"):
+                            st["note"] = ""
+                            self._set_lkvm_pub_stats(dict(st))
                 # 限帧：相机实际帧率仍高于目标帧率时，只发布目标帧率的帧
                 if target_fps > 0 and last_pub_at:
                     if now_mono - last_pub_at < 0.8 / float(target_fps):
@@ -2820,7 +2891,9 @@ class MainWindowCaptureMixin:
                     cap.close()
                 except Exception:
                     pass
-            st.update(state="stopped")
+            # 若因异常退出，保留 state="error" 供界面定时刷新记录并提示，不被 stopped 覆盖
+            if st.get("state") != "error":
+                st.update(state="stopped")
             self._set_lkvm_pub_stats(dict(st))
 
     def _refresh_lkvm_publish_status(self) -> None:
@@ -2889,10 +2962,19 @@ class MainWindowCaptureMixin:
         self._lkvm_pub_stop.set()
         t = self._lkvm_pub_thread
         if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=2.0)
-        self._lkvm_pub_thread = None
+            t.join(timeout=0.4)
         self._lkvm_pub_latest = None
         self._lkvm_pub_pending_attach = False
+        if t is not None and t.is_alive():
+            # 采集卡阻塞尚未完全退出：先保持按钮禁用与定时器轮询，防止并发开启第二个发布端
+            if hasattr(self, "btn_lkvm_pub_start"):
+                self.btn_lkvm_pub_start.setEnabled(False)
+                self.btn_lkvm_pub_stop.setEnabled(False)
+                self.lkvm_pub_state_label.setText("状态：正在停止…")
+            if hasattr(self, "_lkvm_pub_timer") and not self._lkvm_pub_timer.isActive():
+                self._lkvm_pub_timer.start(300)
+            return
+        self._lkvm_pub_thread = None
         if hasattr(self, "_lkvm_pub_timer"):
             self._lkvm_pub_timer.stop()
         if hasattr(self, "lkvm_pub_name_edit"):

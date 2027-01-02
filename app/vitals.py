@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 
 from PySide6.QtCore import QObject, Signal
@@ -37,16 +38,15 @@ def parse_bar_text(text):
     """从 OCR 文本解析 (当前值, 最大值, 百分比)；解析失败返回 None。
 
     支持 ``HP [444/444]``、``MP [113/113]``、``444/444`` 等；
-    兼容 OCR 常见混淆：O/o→0，数字之间的 l/I/| 当斜杠。
+    兼容 OCR 常见混淆：O/o→0，数字之间的 l/I/|/\\ 当斜杠。
     """
     if not text:
         return None
-    s = str(text).strip().replace(" ", "")
+    # 先统一把 O/o 归成 0，避免 "4O4/444" 被提前错配成 "4/444" 或 "444/4O4" 错配成 "444/4"
+    s = str(text).strip().replace(" ", "").replace("O", "0").replace("o", "0")
     m = re.search(r"(\d{1,7})\s*/\s*(\d{1,7})", s)
     if m is None:
-        s2 = s.replace("O", "0").replace("o", "0")
-        s2 = re.sub(r"(?<=[0-9])[lI|](?=[0-9])", "/", s2)
-        s2 = re.sub(r"(?<=[0-9])\\\\(?=[0-9])", "/", s2)
+        s2 = re.sub(r"(?<=[0-9])[lI|\\](?=[0-9])", "/", s)
         m = re.search(r"(\d{1,7})/(\d{1,7})", s2)
     if m is None:
         return None
@@ -95,6 +95,9 @@ def measure_color_bar(crop, kind: str = "hp", color_order: str = "RGB") -> dict:
     min_rows = max(1, int(round(h * 0.20)))
     valid = col_hits >= min_rows
     idxs = np.flatnonzero(valid)
+    # 孤立 1px 远离左端的噪点（如空条右端杂点）视为无有效色条，防止空条误判为 100%
+    if w >= 8 and idxs.size == 1 and int(idxs[0]) > 2:
+        idxs = idxs[:0]
     if idxs.size == 0:
         # 黑屏/切图/纯色遮挡时既无血蓝条像素也无白字与边框对比度，返回 ok=False 避免 0% 误喝药；
         # 真实 0% 空条仍保留白色数字或边框亮灰轮廓，照常返回 pct=0.0。
@@ -112,6 +115,13 @@ def measure_color_bar(crop, kind: str = "hp", color_order: str = "RGB") -> dict:
                 right_x = x
                 break
         else:
+            # 全部为分散孤立单列噪点时，仅保留靠近左端的有效像素，否则视为空条
+            if int(idxs[0]) > 2:
+                rgb = arr[:, :, :3]
+                if int(rgb.max()) < 35 or float(rgb.std()) < 6.0:
+                    return _empty_bar()
+                return {"ok": True, "cur": None, "max": None, "pct": 0.0,
+                        "text": "color:0.0%"}
             right_x = int(idxs[0])
     pct = max(0.0, min(100.0, (right_x + 1) * 100.0 / float(w)))
     return {"ok": True, "cur": None, "max": None,
@@ -176,6 +186,8 @@ class VitalWorker(QObject):
 
     def __init__(self) -> None:
         super().__init__()
+        self._pending_lock = threading.Lock()
+        self._pending_ev = threading.Event()
         self._pending: dict | None = None
         self._stop = False
         self._reader = None
@@ -184,10 +196,13 @@ class VitalWorker(QObject):
         self._ocr_cache: dict[str, dict] = {}
 
     def submit(self, payload: dict) -> None:
-        self._pending = payload
+        with self._pending_lock:
+            self._pending = payload
+        self._pending_ev.set()
 
     def shutdown(self) -> None:
         self._stop = True
+        self._pending_ev.set()
 
     def _warn_once(self, text: str) -> None:
         if text not in self._warned:
@@ -327,10 +342,13 @@ class VitalWorker(QObject):
         except Exception:
             pass
         while not self._stop:
-            payload = self._pending
-            self._pending = None
+            with self._pending_lock:
+                payload = self._pending
+                self._pending = None
+                if payload is None:
+                    self._pending_ev.clear()
             if payload is None:
-                time.sleep(0.02)
+                self._pending_ev.wait(timeout=0.05)
                 continue
             hp_crop = payload.get("hp_crop")
             mp_crop = payload.get("mp_crop")

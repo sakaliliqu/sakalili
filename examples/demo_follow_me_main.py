@@ -135,21 +135,38 @@ def main():
              "attack_stall_alerted": False}
     # 定时槽位整组关闭时，poll() 立即返回，行为和以前完全一致
     timed = _TimedKeys(CONFIG["timed_keys"], ATTACK_KEY)
+    state["_timed_keys"] = timed
     try:
         while True:
             # 优雅停止：F12 / 停止按钮后置位，尽快跳出主循环，让 finally 释放键鼠并关 COM4
             _api = globals().get("api")
             if _api is not None and _api.stop_requested():
                 raise SystemExit(0)
-            # H7: 人工抢权（F10 暂停切换）同步到 combat_external_hold，立即让出控制权并松键清锁
+            # H7: 人工抢权（F10 暂停切换）同步到 combat_external_hold，立即让出控制权并松键清锁；
+            # 仅在首次进入暂停或后台异步巡路线程尚未完全退出时释放按键，避免 F10 期间 12~25Hz 刷松键干扰人工操作。
             _ext_hold = bool(_api is not None and hasattr(_api, "is_paused")
                              and _api.is_paused())
             state["combat_external_hold"] = _ext_hold
             if _ext_hold:
-                timed.release_due(state, force=True)
-                _release_inputs(state, "F10 人工抢权暂停")
-                _hard_release_move_keys(state, "F10 人工抢权暂停")
-                _reset_transient_combat_and_motion_state(state)
+                _fsm_hold = state.get("fullmap_fsm")
+                _async_busy = bool(
+                    _fsm_hold is not None
+                    and hasattr(_fsm_hold, "is_executing_async")
+                    and _fsm_hold.is_executing_async()
+                )
+                if not state.get("_ext_hold_released") or _async_busy:
+                    _first_hold = not state.get("_ext_hold_released")
+                    timed.release_due(state, force=True)
+                    _release_inputs(state, "F10 人工抢权暂停", force_jump=_first_hold)
+                    _hard_release_move_keys(state, "F10 人工抢权暂停")
+                    _reset_transient_combat_and_motion_state(state)
+                    _still_busy = bool(
+                        _fsm_hold is not None
+                        and hasattr(_fsm_hold, "is_executing_async")
+                        and _fsm_hold.is_executing_async()
+                    )
+                    if not _still_busy:
+                        state["_ext_hold_released"] = True
                 state.pop("realme_still_since", None)
                 state.pop("realme_still_pos", None)
                 state.pop("ml_still_deadline", None)
@@ -160,6 +177,7 @@ def main():
                         pass
                 _poll_sleep()
                 continue
+            state["_ext_hold_released"] = False
             # S1: 物理串口正在自动重连/链路暂不可用时暂停挂机并同步清空软件侧按键持有态，
             # 防止重连成功后底层下发全零帧而软件状态仍误以为键按着。
             if _api is not None and hasattr(_api, "link_ok") and not _api.link_ok():
@@ -167,21 +185,37 @@ def main():
                 if _now_lk - float(state.get("_serial_link_warn_at") or 0.0) >= 3.0:
                     state["_serial_link_warn_at"] = _now_lk
                     log("⚠️ [串口] 物理输出链路重连中/暂不可用，暂停挂机并清空按键状态")
-                try:
-                    timed.release_due(state, force=True)
-                except Exception:
-                    pass
-                try:
-                    _release_inputs(state, "物理串口重连中暂停")
-                    _hard_release_move_keys(state, "物理串口重连中暂停")
-                except Exception:
-                    pass
-                _reset_transient_combat_and_motion_state(state)
+                _fsm_lk = state.get("fullmap_fsm")
+                _lk_busy = bool(
+                    _fsm_lk is not None
+                    and hasattr(_fsm_lk, "is_executing_async")
+                    and _fsm_lk.is_executing_async()
+                )
+                if not state.get("_serial_link_released") or _lk_busy:
+                    _first_lk = not state.get("_serial_link_released")
+                    try:
+                        timed.release_due(state, force=True)
+                    except Exception:
+                        pass
+                    try:
+                        _release_inputs(state, "物理串口重连中暂停", force_jump=_first_lk)
+                        _hard_release_move_keys(state, "物理串口重连中暂停")
+                    except Exception:
+                        pass
+                    _reset_transient_combat_and_motion_state(state)
+                    _still_lk = bool(
+                        _fsm_lk is not None
+                        and hasattr(_fsm_lk, "is_executing_async")
+                        and _fsm_lk.is_executing_async()
+                    )
+                    if not _still_lk:
+                        state["_serial_link_released"] = True
                 state.pop("realme_still_since", None)
                 state.pop("realme_still_pos", None)
                 state.pop("ml_still_deadline", None)
                 _poll_sleep()
                 continue
+            state["_serial_link_released"] = False
             # jc 完全由 UnifiedMonitor 驱动：先判测谎状态，测谎期间不抓快照、不做识别
             _um_jc_tick(state)
             # UM 鼠标目标：只取最新一帧，脚本自己用物理输出发送（桥接不发串口）
@@ -195,10 +229,25 @@ def main():
             # 不抓快照、不做卷轴提醒、不跑休息点/攻击/移动/瞬移；
             # shapes 结束按完 ESC 后抑制解除，下一帧自动恢复识别与挂机。
             if state.get("jc_suppress"):
-                timed.release_due(state, force=True)
-                _release_inputs(state, "UM 测谎中，识别与挂机暂停")
-                _reset_jump_state(state, "UM 测谎中")
-                _reset_transient_combat_and_motion_state(state, reset_attack_stall=False)
+                _fsm_jc = state.get("fullmap_fsm")
+                _jc_busy = bool(
+                    _fsm_jc is not None
+                    and hasattr(_fsm_jc, "is_executing_async")
+                    and _fsm_jc.is_executing_async()
+                )
+                if not state.get("_jc_suppress_released") or _jc_busy:
+                    _first_jc = not state.get("_jc_suppress_released")
+                    timed.release_due(state, force=True)
+                    _release_inputs(state, "UM 测谎中，识别与挂机暂停", force_jump=_first_jc)
+                    _reset_jump_state(state, "UM 测谎中")
+                    _reset_transient_combat_and_motion_state(state, reset_attack_stall=False)
+                    _still_jc = bool(
+                        _fsm_jc is not None
+                        and hasattr(_fsm_jc, "is_executing_async")
+                        and _fsm_jc.is_executing_async()
+                    )
+                    if not _still_jc:
+                        state["_jc_suppress_released"] = True
                 state.pop("realme_still_since", None)
                 state.pop("realme_still_pos", None)
                 state.pop("ml_still_deadline", None)
@@ -210,6 +259,7 @@ def main():
                 _attack_stall_tick(state, None, None, state.get("active_mode"))
                 _poll_sleep()
                 continue
+            state["_jc_suppress_released"] = False
 
             snap = _snapshot()
             mm = _minimap_snapshot()
@@ -229,17 +279,30 @@ def main():
             _jz_alert_scan(snap, state)
 
             # normal_enable=False 时只保留上面的 jc / 提醒 / 录像：
-            # 首次切到关闭时立即释放全部按键并清空瞬态，避免热重载关闭后卡键。
+            # 首次切到关闭（以及后台巡路线程尚未完全退出期间）持续释放全部按键并清空瞬态，避免热重载关闭后卡键。
             if not CONFIG["normal_enable"]:
-                if not state.get("_normal_disabled_released"):
-                    state["_normal_disabled_released"] = True
+                _fsm_off = state.get("fullmap_fsm")
+                _off_busy = bool(
+                    _fsm_off is not None
+                    and hasattr(_fsm_off, "is_executing_async")
+                    and _fsm_off.is_executing_async()
+                )
+                if not state.get("_normal_disabled_released") or _off_busy:
+                    _first_off = not state.get("_normal_disabled_released")
                     timed.release_due(state, force=True)
-                    _release_inputs(state, "挂机总开关关闭")
+                    _release_inputs(state, "挂机总开关关闭", force_jump=_first_off)
                     _reset_transient_combat_and_motion_state(state)
                     try:
                         kb.release_all_keys()
                     except Exception:
                         pass
+                    _still_off = bool(
+                        _fsm_off is not None
+                        and hasattr(_fsm_off, "is_executing_async")
+                        and _fsm_off.is_executing_async()
+                    )
+                    if not _still_off:
+                        state["_normal_disabled_released"] = True
                 state.pop("realme_still_since", None)
                 state.pop("realme_still_pos", None)
                 state.pop("ml_still_deadline", None)
@@ -576,7 +639,7 @@ def main():
         # 正常退出/异常退出统一兜底：Z 与可能还按着的方向键都要抬起；
         # H2/B1: 串口已断线时释放可能再抛 PhysicalOutputLost，不能打断收尾和外层告警
         try:
-            _release_inputs(state, "脚本退出")
+            _release_inputs(state, "脚本退出", force_jump=True)
         except BaseException:
             pass
         try:

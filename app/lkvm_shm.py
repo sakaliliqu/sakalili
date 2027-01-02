@@ -126,7 +126,12 @@ def to_bgr(raw, width: int, height: int, fmt_code: int) -> np.ndarray:
 # Win32 shared memory
 # --------------------------------------------------------------------------- #
 _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_k32.CreateFileMappingW.argtypes = (
+    wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+    wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR,
+)
 _k32.CreateFileMappingW.restype = wintypes.HANDLE
+_k32.OpenFileMappingW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
 _k32.OpenFileMappingW.restype = wintypes.HANDLE
 _k32.MapViewOfFile.restype = ctypes.c_void_p
 _k32.MapViewOfFile.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
@@ -135,7 +140,10 @@ _k32.UnmapViewOfFile.argtypes = (ctypes.c_void_p,)
 _k32.UnmapViewOfFile.restype = wintypes.BOOL
 _k32.CloseHandle.argtypes = (wintypes.HANDLE,)
 _k32.CloseHandle.restype = wintypes.BOOL
+_k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
 _k32.OpenProcess.restype = wintypes.HANDLE
+_k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+_k32.GetExitCodeProcess.restype = wintypes.BOOL
 
 
 class _MEMORY_BASIC_INFORMATION(ctypes.Structure):
@@ -207,6 +215,8 @@ class LkvmShmWriter:
 
     def __init__(self, name: str = "LocalKVM_Frame_v1",
                  max_width: int = 1920, max_height: int = 1080) -> None:
+        self._h = None
+        self._view = None
         self.name = normalize_name(name)
         # 同名已有活跃写入端时拒绝，避免两个进程互相覆盖
         existing = None
@@ -231,12 +241,15 @@ class LkvmShmWriter:
         self.active_slot = 1
         self._h = _create_mapping(self.name, self.total_size)
         if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
-            # 段已存在（可能是上次退出留下的）：尺寸必须一致，否则拒绝覆盖
+            # 段已存在（可能是上次退出留下的）：尺寸与实际区域容量都必须足够，否则拒绝覆盖
             ok_size = False
             try:
                 old = LkvmShmReader(self.name)
                 try:
-                    ok_size = old._parse(old._raw(0, HEADER_SIZE))["slot_size"] == self.slot_size
+                    ok_size = (
+                        old._region_size >= self.total_size
+                        and old._parse(old._raw(0, HEADER_SIZE))["slot_size"] == self.slot_size
+                    )
                 finally:
                     old.close()
             except LkvmError:
@@ -248,8 +261,10 @@ class LkvmShmWriter:
                                 f"请换一个名称")
         view = _k32.MapViewOfFile(self._h, FILE_MAP_WRITE, 0, 0, 0)
         if not view:
+            err = _winerr("映射共享内存失败")
             _k32.CloseHandle(self._h)
-            raise _winerr("映射共享内存失败")
+            self._h = None
+            raise err
         self._view = view
         self._buf = (ctypes.c_ubyte * self.total_size).from_address(view)
         self._write_header(0, 0, 0, FMT_BGR, 0, 0, 0, self.pid)
@@ -292,25 +307,36 @@ class LkvmShmWriter:
             _k32.CloseHandle(self._h)
             self._h = None
 
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
 
 class LkvmShmReader:
     """读取 LKVM v1 共享内存，双读校验后按格式转 BGR。"""
 
     def __init__(self, name: str) -> None:
+        self._h = None
+        self._view = None
         self.name = normalize_name(name)
         # 读/关互斥：close() 会等正在进行的 memcpy 读完再卸载，避免访问已卸载内存
         self._lock = threading.RLock()
         self._h = _open_mapping(self.name)
         view = _k32.MapViewOfFile(self._h, FILE_MAP_READ, 0, 0, 0)
         if not view:
+            err = _winerr("映射共享内存失败")
             _k32.CloseHandle(self._h)
-            raise _winerr("映射共享内存失败")
+            self._h = None
+            raise err
         # 防止把非 LKVM 的小 Section 当成 64 字节头读取（扫描时会遇到很多这种段）
         mbi = _MEMORY_BASIC_INFORMATION()
         if not _k32.VirtualQuery(view, ctypes.byref(mbi), ctypes.sizeof(mbi)) \
                 or mbi.RegionSize < HEADER_SIZE:
             _k32.UnmapViewOfFile(view)
             _k32.CloseHandle(self._h)
+            self._h = None
             raise LkvmError(f"共享内存 {self.name!r} 小于 64 字节，不是 LKVM v1")
         self._view = view
         self._region_size = int(mbi.RegionSize)
@@ -464,6 +490,12 @@ class LkvmShmReader:
             if getattr(self, "_h", None):
                 _k32.CloseHandle(self._h)
                 self._h = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 # --------------------------------------------------------------------------- #

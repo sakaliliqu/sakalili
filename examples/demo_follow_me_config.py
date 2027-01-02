@@ -1784,12 +1784,18 @@ def _release_teleport_key(state, reason=""):
         state["tp_g_held"] = False
 
 
-def _release_inputs(state, reason=""):
+def _release_inputs(state, reason="", force_jump: bool = False):
     """停机/接管兜底（T7 零拟人延迟）：先取消非阻塞后台巡路线程，再立即释放全图驱动键、攻击/方向/跳跃/瞬移/定时/吃药键。"""
     _fsm = state.get("fullmap_fsm") if isinstance(state, dict) else None
     if _fsm is not None and hasattr(_fsm, "cancel_async"):
         try:
             _fsm.cancel_async()
+        except Exception:
+            pass
+    _tk_mgr = state.get("_timed_keys") if isinstance(state, dict) else None
+    if _tk_mgr is not None and hasattr(_tk_mgr, "release_due"):
+        try:
+            _tk_mgr.release_due(state, force=True)
         except Exception:
             pass
     for _tk in list((state.get("timed_held") or {}).keys()):
@@ -1804,17 +1810,26 @@ def _release_inputs(state, reason=""):
     _release_rest_jump(state, reason)
     _release_teleport_key(state, reason)
     _release_potion(state, reason)
-    # P1-B3: 同步释放全图 MotionDriver 持键及跳跃键，防止全图巡路期间被接管/退出漏松键
+    # P1-B3: 同步释放全图 MotionDriver 持键；跳跃键仅在已知被按住或显式强松（停机/首次接管）时补发 up，
+    # 避免待机/F10 暂停/测谎抑制期间按 12~25Hz 持续空发 kb.up(jump_key) 干扰人工操作。
     _motion = globals().get("_FULLMAP_MOTION")
     _driver = getattr(_motion, "driver", None)
-    if _driver is not None and hasattr(_driver, "release_held"):
-        try:
-            _driver.release_held()
-        except Exception:
-            pass
     _jkey = str(getattr(_motion, "jump_key", None)
                 or CONFIG.get("jump_key") or "alt").strip().lower()
-    if _jkey:
+    _jkey_in_driver = False
+    if _driver is not None and hasattr(_driver, "held_keys"):
+        try:
+            _jkey_in_driver = _jkey in {str(k).strip().lower() for k in _driver.held_keys()}
+        except Exception:
+            _jkey_in_driver = False
+    _released_driver = []
+    if _driver is not None and hasattr(_driver, "release_held"):
+        try:
+            _released_driver = _driver.release_held() or []
+        except Exception:
+            pass
+    _jkey_already_up = _jkey in {str(k).strip().lower() for k in _released_driver}
+    if _jkey and (force_jump or (_jkey_in_driver and not _jkey_already_up)):
         try:
             kb.up(_jkey)
         except Exception:
@@ -2079,37 +2094,43 @@ class _FullmapKbDriver:
             return default
         return _rand_ms(pair)
 
-    def _turn(self, new_key, react: bool = True) -> None:
-        """方向反转的拟人过渡：惯性走一点 → 收脚 →（偶尔反点）→ 枢轴间隔。"""
+    def _turn(self, new_key, react: bool = True) -> bool:
+        """方向反转的拟人过渡：惯性走一点 → 收脚 →（偶尔反点）→ 枢轴间隔。
+
+        返回 True 表示可以安全按下 new_key；若旧方向释放失败或被中断则返回 False，
+        防止新旧方向键同时按下。
+        """
         with self._lock:
             old = self._held
         if old == new_key or new_key not in ("left", "right"):
-            return
+            return True
         if self._should_abort_input():
-            return
+            return False
         if not self._human:
             # 拟人化关闭：换向仍要先松旧方向键，不能左右同按
             if old in ("left", "right"):
                 with self._lock:
-                    if self._held == old:
+                    if self._held == old or old in self._down:
                         try:
                             kb.up(old)
-                            self._down.discard(old)
-                            self._span_close()
-                        finally:
+                        except Exception:
+                            return False
+                        self._down.discard(old)
+                        self._span_close()
+                        if self._held == old:
                             self._held = None
-            return
+            return not self._should_abort_input()
         if old is None:
             if not react:
-                return          # #11 占空比续按/连续脉冲：跳过起步反应延迟
+                return True          # #11 占空比续按/连续脉冲：跳过起步反应延迟
             # 落地/到台续跑窗口内（arm_resume）用短反应延迟；新任务起步仍用完整起步延迟
             if time.monotonic() < float(getattr(self, "_resume_until", 0.0)):
                 _interruptible_sleep(self._ms("fullmap_resume_start_ms", 0.05), abort_on_pause=True)
             else:
                 _interruptible_sleep(self._ms("human_move_start_ms", 0.16), abort_on_pause=True)
-            return
+            return not self._should_abort_input()
         if old not in ("left", "right"):
-            return
+            return True
         try:
             _interruptible_sleep(self._ms("human_turn_follow_ms", 0.10), abort_on_pause=True)   # 人还在往前走
             with self._lock:
@@ -2120,22 +2141,40 @@ class _FullmapKbDriver:
                         self._held = None
                     self._span_close()
             if self._should_abort_input():
-                return
+                return False
             if random.random() < float(CONFIG.get("human_turn_overshoot_prob", 0.0)):
-                ovs = float(CONFIG.get("human_turn_overshoot_tap_ms", 45))
-                _tap_key(old, f"全图换向反按 {old.upper()}", ovs)
+                ovs_s = max(0.0, float(CONFIG.get("human_turn_overshoot_tap_ms", 45)) / 1000.0)
+                if ovs_s > 0.0 and not self._should_abort_input():
+                    _ovs_down = False
+                    try:
+                        with self._lock:
+                            if not self._should_abort_input():
+                                kb.down(old)
+                                self._down.add(old)
+                                _ovs_down = True
+                        if _ovs_down:
+                            _interruptible_sleep(ovs_s, abort_on_pause=True)
+                    finally:
+                        if _ovs_down:
+                            with self._lock:
+                                try:
+                                    kb.up(old)
+                                finally:
+                                    self._down.discard(old)
             if self._should_abort_input():
-                return
+                return False
             _interruptible_sleep(self._ms("human_turn_windup_ms", 0.05), abort_on_pause=True)   # 收脚到转向的间隔
+            return not self._should_abort_input()
         except Exception:
-            pass
+            return False
 
     def key_down(self, key, react: bool = True):
         self._sync_config()
         if self._should_abort_input():
             return
         try:
-            self._turn(key, react=react)
+            if not self._turn(key, react=react):
+                return
             with self._lock:
                 if self._should_abort_input():
                     return
@@ -2151,8 +2190,10 @@ class _FullmapKbDriver:
         with self._lock:
             try:
                 kb.up(key)
-                self._down.discard(key)
+            except Exception:
+                pass
             finally:
+                self._down.discard(key)
                 if key in ("left", "right"):
                     self._span_close()
                 if self._held == key:
@@ -2168,7 +2209,8 @@ class _FullmapKbDriver:
             dur, min_s=self._min_press() if self._human else 0.0)
         pressed = False
         try:
-            self._turn(key)
+            if not self._turn(key):
+                return
             with self._lock:
                 if self._should_abort_input():
                     return
@@ -2188,9 +2230,10 @@ class _FullmapKbDriver:
                         self._held = None
                     try:
                         kb.up(key)
-                        self._down.discard(key)
                     except Exception:
                         pass
+                    finally:
+                        self._down.discard(key)
 
 
 def _fullmap_filter_action_types(graph, allow_jump_grab: bool,

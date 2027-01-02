@@ -502,7 +502,7 @@ def _um_jc_tick(state) -> None:
     _end_at = float(state.get("um_jc_end_at") or 0.0)
     if state.get("um_jc_active") and online and _end_at > 0.0:
         _delay = float(state.get("um_jc_esc_delay") or 0.0)
-        if _delay > 0.0 and now - _end_at >= _delay:
+        if _delay >= 0.0 and now - _end_at >= _delay:
             _um_finish_shapes(state, key, now)
             return
 
@@ -568,9 +568,11 @@ def _um_jc_tick(state) -> None:
                 tag = f"{key[0]}/{key[1]}" if key else "未知"
                 log(f"[jc] shapes 结束（局 {tag}）→ 等待 {delay:g}s 后按 "
                     f"{str(CONFIG.get('jc_result_esc_key') or 'esc').upper()}")
+                if delay <= 0.0:
+                    _um_finish_shapes(state, key, now)
             else:
                 delay = float(state.get("um_jc_esc_delay") or 0.0)
-                if delay > 0.0 and now - end_at >= delay:
+                if delay >= 0.0 and now - end_at >= delay:
                     _um_finish_shapes(state, key, now)
         else:
             # 断线不等于测谎结束：先保持抑制等重连，超过宽限才放开挂机，

@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 
 DEFAULT_INDEX = 0
@@ -59,6 +61,7 @@ class CameraCapturer:
                  backend: int | None = None) -> None:
         import cv2  # 延迟导入，便于给出友好报错
 
+        self._lock = threading.Lock()
         self._cv2 = cv2
         self.index = int(index)
         api = cv2.CAP_DSHOW if backend is None else int(backend)
@@ -68,25 +71,33 @@ class CameraCapturer:
             raise CameraError(
                 f"打不开采集卡（index={self.index}）。"
                 "请确认设备已插好、没有被其它程序占用，或换一个 USB 口后重试")
-        # DirectShow 下 MJPG 必须显式指定，否则默认可能协商成 YUY2
-        self._cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
-        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
-        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
-        self._cap.set(cv2.CAP_PROP_FPS, int(fps))
-        # 部分驱动首帧较慢，先丢弃几帧让格式真正生效
-        for _ in range(3):
-            self._cap.read()
-        self._info = {
-            "index": self.index,
-            "width": int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0),
-            "height": int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0),
-            "fps": float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0),
-            "fourcc": _fourcc_text(self._cap.get(cv2.CAP_PROP_FOURCC)),
-        }
+        try:
+            # DirectShow 下 MJPG 必须显式指定，否则默认可能协商成 YUY2
+            self._cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
+            self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+            self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+            self._cap.set(cv2.CAP_PROP_FPS, int(fps))
+            # 部分驱动首帧较慢，先丢弃几帧让格式真正生效
+            for _ in range(3):
+                self._cap.read()
+            self._info = {
+                "index": self.index,
+                "width": int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0),
+                "height": int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0),
+                "fps": float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0),
+                "fourcc": _fourcc_text(self._cap.get(cv2.CAP_PROP_FOURCC)),
+            }
+        except Exception:
+            try:
+                self._cap.release()
+            except Exception:
+                pass
+            raise
 
     def info(self) -> dict:
         """实际协商到的分辨率 / 帧率 / 像素格式（不是申请值）。"""
-        return dict(self._info)
+        with self._lock:
+            return dict(self._info)
 
     def set_fps(self, fps: int) -> float:
         """运行时请求切换采集帧率（DirectShow 重新协商）；返回切换后上报的实际帧率。
@@ -95,19 +106,20 @@ class CameraCapturer:
         调用方可据此 close 后按新 fps 重开采集卡。
         """
         target = int(fps)
-        if target <= 0:
-            return float(self._info.get("fps") or 0.0)
-        try:
-            self._cap.set(self._cv2.CAP_PROP_FPS, target)
-        except Exception:
-            pass
-        try:
-            got = float(self._cap.get(self._cv2.CAP_PROP_FPS) or 0.0)
-        except Exception:
-            got = 0.0
-        if got > 0:
-            self._info["fps"] = got
-        return got
+        with self._lock:
+            if target <= 0:
+                return float(self._info.get("fps") or 0.0)
+            try:
+                self._cap.set(self._cv2.CAP_PROP_FPS, target)
+            except Exception:
+                pass
+            try:
+                got = float(self._cap.get(self._cv2.CAP_PROP_FPS) or 0.0)
+            except Exception:
+                got = 0.0
+            if got > 0:
+                self._info["fps"] = got
+            return got
 
     def grab(self) -> np.ndarray:
         return self._read(bgr=False)
@@ -120,7 +132,8 @@ class CameraCapturer:
         return self._read(bgr=True)
 
     def _read(self, bgr: bool) -> np.ndarray:
-        ok, frame = self._cap.read()
+        with self._lock:
+            ok, frame = self._cap.read()
         if not ok or frame is None or getattr(frame, "size", 0) == 0:
             raise CameraError("采集卡读帧失败（可能没有输入信号或设备被占用）")
         if bgr:
@@ -131,7 +144,8 @@ class CameraCapturer:
         return self._cv2.cvtColor(frame, self._cv2.COLOR_BGR2RGB)
 
     def close(self) -> None:
-        try:
-            self._cap.release()
-        except Exception:
-            pass
+        with self._lock:
+            try:
+                self._cap.release()
+            except Exception:
+                pass

@@ -19,13 +19,18 @@ def _minimap_snapshot():
     if api is None:
         return None
     now = time.monotonic()
-    if now - float(_MM_SNAPSHOT_CACHE.get("at") or 0.0) < _MM_SNAPSHOT_TTL_S:
+    entry = _MM_SNAPSHOT_CACHE.get("entry")
+    if isinstance(entry, tuple) and len(entry) == 2:
+        if now - float(entry[0]) < _MM_SNAPSHOT_TTL_S:
+            return entry[1]
+    elif now - float(_MM_SNAPSHOT_CACHE.get("at") or 0.0) < _MM_SNAPSHOT_TTL_S:
         return _MM_SNAPSHOT_CACHE.get("snap")
     try:
         snap = api.latest(CONFIG["max_age_ms"])
     except Exception as exc:
         _log_once_platform("minimap_error", f"读取小地图状态失败（忽略）：{exc}")
         snap = None
+    _MM_SNAPSHOT_CACHE["entry"] = (now, snap)
     _MM_SNAPSHOT_CACHE["at"] = now
     _MM_SNAPSHOT_CACHE["snap"] = snap
     return snap

@@ -1044,6 +1044,7 @@ def _reset_transient_combat_and_motion_state(state, *, reset_attack_stall: bool 
             pass
     _mm_cache = globals().get("_MM_SNAPSHOT_CACHE")
     if isinstance(_mm_cache, dict):
+        _mm_cache["entry"] = (0.0, None)
         _mm_cache["at"] = 0.0
         _mm_cache["snap"] = None
     _v_cache = globals().get("_VITAL_CACHE")
@@ -1758,23 +1759,35 @@ def _upjump_try(state, snap, mm, settings) -> bool:
     # 屏幕 X 同向：目标在左（dx<0）→ 按 left
     dir_key = "left" if dx < 0 else "right"
     jump_key = str(CONFIG.get("jump_key", "c"))
+    _jump_down = False
+    _dir_pressed = False
     try:
         # 先按住方向键走一小段，再在方向键保持按下的状态下按跳；
         # 跳起后方向键继续按住，落地后再松，避免半空松键跳不上平台。
         _press_dir(state, dir_key, "向上补跳")
+        _dir_pressed = True
         sleep(_rand_ms(CONFIG.get("upjump_dir_hold_ms", (80, 160))))
         kb.down(jump_key)
+        _jump_down = True
         sleep(_rand_ms(CONFIG["platform_jump_hold_ms"]))
         kb.up(jump_key)
+        _jump_down = False
         sleep(_rand_ms(CONFIG.get("upjump_dir_keep_ms", (220, 380))))
         _release_dir(state, "向上补跳收尾")
+        _dir_pressed = False
     except Exception:
-        try:
-            kb.up(jump_key)
-            _release_dir(state, "向上补跳异常收尾")
-        except Exception:
-            pass
         return False
+    finally:
+        if _jump_down:
+            try:
+                kb.up(jump_key)
+            except Exception:
+                pass
+        if _dir_pressed:
+            try:
+                _release_dir(state, "向上补跳异常收尾")
+            except Exception:
+                pass
     state["upjump_tries"] = tries + 1
     state["upjump_last_at"] = time.monotonic()
     state["upjump_cooldown_until"] = (time.monotonic()
@@ -2574,7 +2587,37 @@ def _fullmap_combat_motion(state, snap, mm, settings, decided) -> bool:
     _scale_cm = max(1e-6, float(state.get("combat_scale_used")
                                 or CONFIG.get("combat_screen_to_world", 1.0)))
 
+    _svc_last = [0.0]
+
     def _combat_walk_interrupt():
+        _api_cm = globals().get("api")
+        if _api_cm is not None and callable(getattr(_api_cm, "is_paused", None)):
+            try:
+                if _api_cm.is_paused():
+                    return True
+            except Exception:
+                pass
+        _now_cm = time.monotonic()
+        if _now_cm - _svc_last[0] >= 0.05:
+            _svc_last[0] = _now_cm
+            try:
+                _tk_cm = state.get("_timed_keys")
+                if _tk_cm is not None:
+                    _tk_cm.release_due(state)
+            except Exception:
+                pass
+            try:
+                _um_jc_fn = globals().get("_um_jc_tick")
+                if callable(_um_jc_fn):
+                    _um_jc_fn(state, _now_cm)
+            except Exception:
+                pass
+            try:
+                _pot_fn = globals().get("_potion_tick")
+                if callable(_pot_fn):
+                    _pot_fn(state, _now_cm)
+            except Exception:
+                pass
         if state.get("jc_suppress") or state.get("combat_external_hold"):
             return True
         if not _allow_hit_interrupt:

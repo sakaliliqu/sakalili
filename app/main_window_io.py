@@ -609,6 +609,7 @@ class MainWindowIOMixin:
             if not silent:
                 QMessageBox.warning(self, "窗口抓取不可用", str(exc))
             return False
+        self._stop_lkvm_reader()
         if self.window_capturer is not None:
             self.window_capturer.close()
         if self.camera_capturer is not None:
@@ -700,7 +701,7 @@ class MainWindowIOMixin:
             if self._window_client is None:
                 return
             # 窗口抓取失败且已知上次客户区坐标：真正回退到外层区域的全屏裁切
-            if self.region is None or self.capturer is None:
+            if self.region is None or not self._ensure_screen_capturer():
                 return
             outer = self._outer_screen_rect()
             if outer is None:
@@ -714,7 +715,7 @@ class MainWindowIOMixin:
                 return
             self._push_frame(frame)
         else:
-            if self.region is None or self.capturer is None:
+            if self.region is None or not self._ensure_screen_capturer():
                 return
             outer = self._outer_screen_rect()
             if outer is None:

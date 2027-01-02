@@ -35,6 +35,7 @@ _JSON_BACKUP_INTERVAL_S = 1.0
 _JSON_BACKUP_ENABLED = os.environ.get("YSD_JSON_BACKUP", "").strip().lower() in ("1", "true", "yes", "on")
 _last_flush_at: dict[str, float] = {}
 _pending: dict[str, dict] = {}
+_WRITE_LOCK = threading.Lock()
 
 
 def result_path() -> str:
@@ -46,8 +47,8 @@ def _reject_json_constant(const: str):
 
 
 def _atomic_write(payload: dict, path: str) -> None:
-    """先写 .tmp 再 os.replace，保证脚本永远读不到半截 JSON（并禁止 NaN/Infinity）。"""
-    tmp = path + ".tmp"
+    """先写进程+线程独立 .tmp 再 os.replace，保证脚本永远读不到半截 JSON（并禁止 NaN/Infinity）。"""
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"),
@@ -63,7 +64,7 @@ def _atomic_write(payload: dict, path: str) -> None:
         raise
 
 
-def _flush_path(path: str) -> None:
+def _flush_path_locked(path: str) -> None:
     payload = _pending.pop(path, None)
     if payload is None:
         return
@@ -74,13 +75,19 @@ def _flush_path(path: str) -> None:
     _last_flush_at[path] = time.monotonic()
 
 
+def _flush_path(path: str) -> None:
+    with _WRITE_LOCK:
+        _flush_path_locked(path)
+
+
 def flush_now(path: str | None = None) -> None:
     """强制把内存缓存落盘。主程序退出时调用，确保最后一帧不丢。"""
-    if path is None:
-        for p in list(_pending.keys()):
-            _flush_path(p)
-    else:
-        _flush_path(path)
+    with _WRITE_LOCK:
+        if path is None:
+            for p in list(_pending.keys()):
+                _flush_path_locked(p)
+        else:
+            _flush_path_locked(path)
 
 
 # --------------------------------------------------------------------------- #
@@ -90,15 +97,16 @@ def publish(payload: dict, path: str | None = None) -> None:
     """优先零延迟写入共享内存（SHM 正常时零写盘，避免高频 .tmp 触发资源管理器刷新）；
     仅 SHM 不可用或显式开启 YSD_JSON_BACKUP=1 时回退原子写盘。"""
     target = path or result_path()
-    shm_ok = _shm_ipc.write_channel(target, payload)
-    _pending[target] = payload
-    if shm_ok and not _JSON_BACKUP_ENABLED:
-        return
-    now = time.monotonic()
-    last = _last_flush_at.get(target, 0.0)
-    interval = _JSON_BACKUP_INTERVAL_S if shm_ok else _DIRTY_INTERVAL_S
-    if now - last >= interval:
-        _flush_path(target)
+    with _WRITE_LOCK:
+        shm_ok = _shm_ipc.write_channel(target, payload)
+        _pending[target] = payload
+        if shm_ok and not _JSON_BACKUP_ENABLED:
+            return
+        now = time.monotonic()
+        last = _last_flush_at.get(target, 0.0)
+        interval = _JSON_BACKUP_INTERVAL_S if shm_ok else _DIRTY_INTERVAL_S
+        if now - last >= interval:
+            _flush_path_locked(target)
 
 
 def publish_empty(reason: str = "", path: str | None = None) -> None:
@@ -308,6 +316,7 @@ class LiveResults:
         self.path = path or result_path()
         self._poll = poll
         self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
         self._raw: dict = {}
         self._mtime = -1
         self._size = -1
@@ -316,37 +325,58 @@ class LiveResults:
         self._thread = threading.Thread(target=self._loop, daemon=True, name="detect-snapshot")
         self._thread.start()
 
+    @staticmethod
+    def _payload_ts(raw: dict | None) -> float:
+        if not isinstance(raw, dict):
+            return -1.0
+        try:
+            return float(raw.get("ts") or raw.get("updated_at") or 0.0)
+        except (TypeError, ValueError):
+            return -1.0
+
     def _loop(self) -> None:
         while not self._stop:
-            self._refresh()
+            try:
+                self._refresh()
+            except Exception:
+                pass
             time.sleep(self._poll)
 
     def _refresh(self) -> None:
-        got = _shm_ipc.read_channel(self.path, last_seq=self._shm_seq)
-        if got is not None:
-            seq, data = got
-            if data is _shm_ipc.UNCHANGED:
+        with self._refresh_lock:
+            got = _shm_ipc.read_channel(self.path, last_seq=self._shm_seq)
+            if got is not None:
+                seq, data = got
+                if data is _shm_ipc.UNCHANGED:
+                    return
+                if isinstance(data, dict):
+                    with self._lock:
+                        self._raw = data
+                        self._shm_seq = seq
+                    return
+            try:
+                st = os.stat(self.path)
+            except OSError:
                 return
-            if isinstance(data, dict):
-                with self._lock:
-                    self._raw = data
-                    self._shm_seq = seq
+            if st.st_mtime_ns == self._mtime and st.st_size == self._size:
                 return
-        try:
-            st = os.stat(self.path)
-        except OSError:
-            return
-        if st.st_mtime_ns == self._mtime and st.st_size == self._size:
-            return
-        try:
-            with open(self.path, "r", encoding="utf-8") as fh:
-                raw = json.load(fh, parse_constant=_reject_json_constant)
-        except (OSError, ValueError):
-            return  # 正在替换的瞬间读失败或含非法浮点常量，下次轮询再来
-        with self._lock:
-            self._raw = raw
-            self._mtime = st.st_mtime_ns
-            self._size = st.st_size
+            try:
+                with open(self.path, "r", encoding="utf-8") as fh:
+                    raw = json.load(fh, parse_constant=_reject_json_constant)
+            except (OSError, ValueError):
+                return  # 正在替换的瞬间读失败或含非法浮点常量，下次轮询再来
+            if not isinstance(raw, dict):
+                return
+            with self._lock:
+                # 若已通过 SHM 读到过更新的快照，瞬时撞写绝不用更旧的磁盘冷备覆盖
+                if self._shm_seq is not None and self._raw:
+                    if self._payload_ts(raw) <= self._payload_ts(self._raw):
+                        self._mtime = st.st_mtime_ns
+                        self._size = st.st_size
+                        return
+                self._raw = raw
+                self._mtime = st.st_mtime_ns
+                self._size = st.st_size
 
     def snapshot(self) -> Snapshot | None:
         with self._lock:

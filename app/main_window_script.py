@@ -263,8 +263,12 @@ class MainWindowScriptMixin:
     # —— 画布视图（全图巡路累积小地图 + 黄点，内嵌在「画布视图」标签页顶部） —— #
     # 全图巡路画布面板、平台/绳多选、闭环校验与拉黑方法已拆至 app/main_window_patrol.py (FullmapPatrolMixin)
 
+    def _bump_vital_min_seq(self) -> None:
+        self._vital_min_seq = int(getattr(self, "_vital_seq", 0)) + 1
+
     def _on_vital_mode_changed(self, _index: int = -1) -> None:
         self._save_key_config_now()
+        self._bump_vital_min_seq()
         self._vital_result = {"hp": None, "mp": None, "ts": 0.0}
         self._vital_ocr_at = 0.0
         self._refresh_vital_label()
@@ -387,6 +391,7 @@ class MainWindowScriptMixin:
     def _sync_potion_enabled_state(self, log: bool = False) -> None:
         """总开关切换/导入后：清空旧 OCR 值并重写状态文件，立即刷新界面。"""
         enabled = self._potion_enabled()
+        self._bump_vital_min_seq()
         self._vital_result = {"hp": None, "mp": None, "ts": 0.0}
         self._vital_ocr_at = 0.0
         self._publish_vital_state()
@@ -630,6 +635,14 @@ class MainWindowScriptMixin:
             return
         if not self._potion_enabled():
             return
+        min_seq = int(getattr(self, "_vital_min_seq", 0))
+        res_seq = result.get("seq")
+        if res_seq is not None:
+            try:
+                if int(res_seq) < min_seq:
+                    return
+            except (TypeError, ValueError):
+                pass
         prev = (self._vital_result
                 if isinstance(getattr(self, "_vital_result", None), dict) else {})
         hp = result.get("hp") if self.zones.get("hp_bar") is not None else None
@@ -728,6 +741,7 @@ class MainWindowScriptMixin:
         """血条/蓝条区域被拖框设置或清除：清空旧 OCR 值并立即发布状态。"""
         if name not in ("hp_bar", "mp_bar"):
             return
+        self._bump_vital_min_seq()
         key = "hp" if name == "hp_bar" else "mp"
         res = getattr(self, "_vital_result", None)
         if not isinstance(res, dict):
@@ -752,6 +766,7 @@ class MainWindowScriptMixin:
             self._log_script(f"[吃药] {title}区域已清除")
 
     def _reset_vital_all(self) -> None:
+        self._bump_vital_min_seq()
         self._vital_result = {"hp": None, "mp": None, "ts": 0.0}
         self._publish_vital_state()
         self._refresh_vital_label()

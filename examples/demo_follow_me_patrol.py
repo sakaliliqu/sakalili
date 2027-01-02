@@ -1062,10 +1062,11 @@ def _tap_dir_once(state, key: str, hold_ms: float | None = None,
                 release=_release_reverse)
         else:
             _release_reverse()
+    _pressed = False
     try:
         kb.down(key)
+        _pressed = True
         sleep(ms / 1000.0)
-        kb.up(key)
         state["dir_tap"] = key
         # 方向点按后角色已转向该侧：先记下朝向，下一帧模型后缀会再校正。
         state["realme_facing"] = key
@@ -1073,6 +1074,12 @@ def _tap_dir_once(state, key: str, hold_ms: float | None = None,
         state["facing_cmd_at"] = time.monotonic()
     except Exception as exc:
         log(f"按方向键 {key.upper()} 失败（忽略）：{exc}")
+    finally:
+        if _pressed:
+            try:
+                kb.up(key)
+            except Exception as exc:
+                log(f"松开方向键 {key.upper()} 失败（忽略）：{exc}")
     return ms
 
 
@@ -2306,14 +2313,15 @@ def _fullmap_get_motion(mm, state=None):
             now = time.monotonic()
             lx.update(pos[0], pos[1], int(direction), _fullmap_dot_saturated(snap),
                       now, meta=_fullmap_csv_meta(getattr(snap, "locator", None)))
-            if state is not None:
+            _hs = getattr(_FULLMAP_MOTION, "_host_state", state)
+            if isinstance(_hs, dict):
                 # 主 tick 的 dir 区间以上一次采样点为起点，补样后同步推进，
                 # 避免同一段移动被重复打标。
-                state["fullmap_loc_prev_t"] = now
+                _hs["fullmap_loc_prev_t"] = now
 
         _FULLMAP_MOTION = _fm.MotionController(
             _FullmapKbDriver(), _wp, log=_fullmap_log,
-            sleep=_interruptible_sleep,
+            sleep=lambda s: _interruptible_sleep(s, abort_on_pause=True),
             jump_key=str(CONFIG.get("jump_key") or "c"),
             get_is_climbing=_is_climbing,
             humanize_hold=_human_hold_s,
@@ -2666,7 +2674,12 @@ def _fullmap_autopilot_step(state, mm, now):
             or state.get("fullmap_graph_blk") != _blk_sig):
         _old_fsm = state.get("fullmap_fsm")
         if _old_fsm is not None and hasattr(_old_fsm, "cancel_async"):
-            _old_fsm.cancel_async()
+            _old_fsm.cancel_async(timeout_s=0.30)
+            if (hasattr(_old_fsm, "is_executing_async")
+                    and _old_fsm.is_executing_async()):
+                # 旧后台动作线程尚未彻底退出：本拍先返回等待下一拍再切换 FSM，
+                # 绝不创建第二个 AsyncMotionRunner 与旧线程并发抢 _FULLMAP_MOTION / 键盘！
+                return
         state["fullmap_graph_mid"] = mid
         state["fullmap_graph_blk"] = _blk_sig
         state["fullmap_fsm"] = None
@@ -2690,6 +2703,11 @@ def _fullmap_autopilot_step(state, mm, now):
     mc = _fullmap_get_motion(mm, state)
     fsm = state.get("fullmap_fsm")
     if fsm is None or fsm.graph is not graph:
+        if fsm is not None and hasattr(fsm, "cancel_async"):
+            fsm.cancel_async(timeout_s=0.30)
+            if (hasattr(fsm, "is_executing_async")
+                    and fsm.is_executing_async()):
+                return
         try:
             mc.graph = graph      # motion 侧同步过滤后的拓扑（绳界/脱困用）
         except Exception:
@@ -2887,7 +2905,19 @@ def _patrol_tick(state, snap, mm, settings) -> None:
     sat = _fullmap_dot_saturated(mm)
     # 伪代码 §12：把宿主定位诊断一起写进 CSV（缺字段留空，不臆造 0）。
     _meta = _fullmap_csv_meta(loc)
-    res = _FULLMAP_LOCATOR.update(pos[0], pos[1], direction, sat, now, meta=_meta)
+    _mc_air = globals().get("_FULLMAP_MOTION")
+    _fsm_air = state.get("fullmap_fsm")
+    _air_async = bool(
+        _mc_air is not None
+        and getattr(_mc_air, "rope_critical", False)
+        and _fsm_air is not None
+        and hasattr(_fsm_air, "is_executing_async")
+        and _fsm_air.is_executing_async())
+    if _air_async:
+        res = _FULLMAP_LOCATOR.update(
+            pos[0], pos[1], 0, sat, now, meta=_meta, calibrate=False, coast=True)
+    else:
+        res = _FULLMAP_LOCATOR.update(pos[0], pos[1], direction, sat, now, meta=_meta)
 
     # 标定有效性自检：记录本轮横向极差，走完判一次（净位移会被往返抵消，
     # 所以用 max-min 而不是首尾差）
@@ -3297,25 +3327,52 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                     )
                 )
                 if decision is not None and decision.layer == "external":
+                    _fsm_ext = state.get("fullmap_fsm")
+                    if _fsm_ext is not None and hasattr(_fsm_ext, "cancel_async"):
+                        _fsm_ext.cancel_async(timeout_s=0.3)
                     mc = _fullmap_get_motion(mm, state)
                     mc.stop()
                     _release_inputs(state, "P8 人工/外部接管优先")
                     _combat_takeover = True
                 elif _has_ready and (decision is None or decision.action != "engage" or _transit_engage_blocked or not _defer_for_aoe):
                     mc = _fullmap_get_motion(mm, state)
-                    mc.stop()
-                    if not state.get("fullmap_combat_yield"):
-                        _diag("[全图·五步] 特殊接管：攻击优先，暂停巡路")
-                        state["combat_yield_since"] = float(now)
-                        try:
-                            _fsm = state.get("fullmap_fsm")
-                            if _fsm is not None:
-                                _fsm.note_combat_start()
-                        except Exception:
-                            pass
-                    state["fullmap_combat_yield"] = True
-                    _attack_cycle(state, why, snap, mbox, rbox)
-                    _combat_takeover = True
+                    # TOCTOU 复检：决策计算耗时期间后台线程可能刚进入跳抓/挂绳/落地保护关键期
+                    _blocked_now_fn = getattr(mc, "is_combat_blocked", None)
+                    _still_blocked = bool(
+                        (callable(_blocked_now_fn) and _blocked_now_fn())
+                        or _fullmap_on_rope_now(state, mm))
+                    if _still_blocked:
+                        _z_release(state, "复检命中绳上/跳抓关键期")
+                    else:
+                        _fsm_atk = state.get("fullmap_fsm")
+                        _atk_async_alive = False
+                        if _fsm_atk is not None and hasattr(_fsm_atk, "cancel_async"):
+                            _fsm_atk.cancel_async(timeout_s=0.3)
+                            _atk_async_alive = bool(
+                                hasattr(_fsm_atk, "is_executing_async")
+                                and _fsm_atk.is_executing_async())
+                        if _atk_async_alive:
+                            # 后台巡路线程尚未彻底退出：本拍先让出，绝不与巡路线程并发抢键
+                            _combat_takeover = True
+                        else:
+                            _drv = getattr(mc, "driver", None)
+                            _held_mv = (_drv.held_keys() if hasattr(_drv, "held_keys") else None)
+                            if (not state.get("fullmap_combat_yield")) or _held_mv:
+                                if hasattr(_drv, "release_held"):
+                                    _drv.release_held()
+                                else:
+                                    mc.stop()
+                            if not state.get("fullmap_combat_yield"):
+                                _diag("[全图·五步] 特殊接管：攻击优先，暂停巡路")
+                                state["combat_yield_since"] = float(now)
+                                try:
+                                    if _fsm_atk is not None:
+                                        _fsm_atk.note_combat_start()
+                                except Exception:
+                                    pass
+                            state["fullmap_combat_yield"] = True
+                            _attack_cycle(state, why, snap, mbox, rbox)
+                            _combat_takeover = True
                 # 只有真正需要战斗移动（engage/return/camp）且未处冷却时才取消巡路并走 _fullmap_combat_motion；
                 # decision.action == "patrol" 绝不可调用 cancel_async() 误杀后台巡路线程！
                 elif (decided and decision is not None
@@ -3323,43 +3380,51 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                       and not _idle_no_target
                       and not _transit_engage_blocked
                       and float(now) >= float(state.get("combat_motion_cooldown_until") or 0.0)):
-                    _z_release(state, "战斗走位先松攻击键")
-                    _fsm_pre = state.get("fullmap_fsm")
-                    _async_still_alive = False
-                    if _fsm_pre is not None and hasattr(_fsm_pre, "cancel_async"):
-                        _fsm_pre.cancel_async(timeout_s=0.3)
-                        _async_still_alive = bool(
-                            hasattr(_fsm_pre, "is_executing_async")
-                            and _fsm_pre.is_executing_async())
-                    if _async_still_alive:
-                        _combat_takeover = True
-                    elif _fullmap_combat_motion(state, snap, mm, settings, decided):
-                        if not state.get("fullmap_combat_yield"):
-                            state["combat_yield_since"] = float(now)
-                            try:
-                                _fsm = state.get("fullmap_fsm")
-                                if _fsm is not None:
-                                    _fsm.note_combat_start()
-                            except Exception:
-                                pass
-                        state["fullmap_combat_yield"] = True
-                        _combat_takeover = True
+                    mc = _fullmap_get_motion(mm, state)
+                    _blocked_now_fn = getattr(mc, "is_combat_blocked", None)
+                    _still_blocked = bool(
+                        (callable(_blocked_now_fn) and _blocked_now_fn())
+                        or _fullmap_on_rope_now(state, mm))
+                    if _still_blocked:
+                        _z_release(state, "战斗走位前复检命中绳上/跳抓关键期")
                     else:
-                        if _clear_for < _clear_s - 1e-9:
-                            _combat_takeover = bool(state.get("fullmap_combat_yield"))
-                        else:
-                            if state.get("fullmap_combat_yield"):
-                                _diag("[全图·五步] 攻击/聚怪接管结束：按最新黄点重算")
+                        _z_release(state, "战斗走位先松攻击键")
+                        _fsm_pre = state.get("fullmap_fsm")
+                        _async_still_alive = False
+                        if _fsm_pre is not None and hasattr(_fsm_pre, "cancel_async"):
+                            _fsm_pre.cancel_async(timeout_s=0.3)
+                            _async_still_alive = bool(
+                                hasattr(_fsm_pre, "is_executing_async")
+                                and _fsm_pre.is_executing_async())
+                        if _async_still_alive:
+                            _combat_takeover = True
+                        elif _fullmap_combat_motion(state, snap, mm, settings, decided):
+                            if not state.get("fullmap_combat_yield"):
+                                state["combat_yield_since"] = float(now)
                                 try:
                                     _fsm = state.get("fullmap_fsm")
                                     if _fsm is not None:
-                                        _fsm.note_combat_end()
+                                        _fsm.note_combat_start()
                                 except Exception:
                                     pass
-                            state["fullmap_combat_yield"] = False
-                            state["combat_yield_since"] = None
-                            state["atk_mouse_seeded"] = False
-                            state["atk_mouse_target"] = None
+                            state["fullmap_combat_yield"] = True
+                            _combat_takeover = True
+                        else:
+                            if _clear_for < _clear_s - 1e-9:
+                                _combat_takeover = bool(state.get("fullmap_combat_yield"))
+                            else:
+                                if state.get("fullmap_combat_yield"):
+                                    _diag("[全图·五步] 攻击/聚怪接管结束：按最新黄点重算")
+                                    try:
+                                        _fsm = state.get("fullmap_fsm")
+                                        if _fsm is not None:
+                                            _fsm.note_combat_end()
+                                    except Exception:
+                                        pass
+                                state["fullmap_combat_yield"] = False
+                                state["combat_yield_since"] = None
+                                state["atk_mouse_seeded"] = False
+                                state["atk_mouse_target"] = None
                 else:
                     # 攻击范围无怪：立刻松开攻击键（绝不带着按住的攻击键原地空挥）
                     _z_release(state, "攻击范围无怪")
@@ -3447,18 +3512,26 @@ def _patrol_tick(state, snap, mm, settings) -> None:
                         if _dr.get("cy") is None
                         or abs(float(_dr["cy"]) - _py_p9) <= _max_drop_dy
                     ]
+                # 战斗清场滞后期内（_combat_takeover 且非贴脸）保持 ATTACKING 而非提前跳 APPROACHING，
+                # 待滞后结束那一拍再允许 ATTACKING→LOOTING 真正执行拾取。
+                _in_combat_hysteresis = bool(_combat_takeover and not state.get("combat_interrupt_ok"))
                 _p9_res = _p9.arbitrate(
                     stuck=(state.get("fullmap_phase") == "RECOVER"),
                     patrol_enabled=bool(CONFIG.get("fullmap_autopilot", False)),
-                    fresh_in_box=bool(_combat_takeover and state.get("combat_interrupt_ok")),
-                    approach_target=bool(_combat_takeover and not state.get("combat_interrupt_ok")),
+                    fresh_in_box=bool(_combat_takeover and (state.get("combat_interrupt_ok") or _in_combat_hysteresis)),
+                    approach_target=False,
                     drops=_drops_p9,
                     player_x=_px_p9,
-                    loot_enabled=_loot_on,
+                    loot_enabled=bool(_loot_on and not _combat_takeover),
                     now=now,
                 )
                 state["fullmap_bot_state"] = _p9_res["state_name"]
-                _loot_blocked = bool(_rope_or_grabbing)
+                _mc_loot = globals().get("_FULLMAP_MOTION")
+                _loot_blocked = bool(
+                    _rope_or_grabbing
+                    or _fullmap_on_rope_now(state, mm)
+                    or (callable(getattr(_mc_loot, "is_combat_blocked", None))
+                        and _mc_loot.is_combat_blocked()))
                 if (not _combat_takeover and not _loot_blocked and _loot_on
                         and _p9_res["state_name"] == "拾取物品"):
                     _lp = _p9_res["loot_plan"]
@@ -3775,13 +3848,20 @@ def _dl_jump(state, grab=False):
     # 不再用"外层姿态=中间"无条件禁跳——贴绳抓绳时模型常报中间，
     # 会把抓绳必需的那一跳吞掉，表现为站在绳下不跳。
     key = str(CONFIG.get("jump_key", "c"))
+    _pressed = False
     try:
         kb.down(key)
+        _pressed = True
         # _rand_ms 已返回秒，不能再除 1000（否则跳键按住时长≈0）
         sleep(_rand_ms(CONFIG["platform_jump_hold_ms"]))
-        kb.up(key)
     except Exception:
         pass
+    finally:
+        if _pressed:
+            try:
+                kb.up(key)
+            except Exception:
+                pass
 
 
 def _dl_rope_region(me_cx, me_cy, me_h, rope_x, top_y, bot_y, x_tol):

@@ -630,7 +630,7 @@ class MainWindowMinimapMixin:
         frame = self.frame if frame is None else frame
         if frame is None:
             return
-        ox, oy = self._outer_origin_screen()
+        ox, oy = self._zone_origin_screen()
         # 全图巡路不再退回手画框：自动框尚未算出时本帧只发布空标记，
         # 下方 _fullmap_locator 算出的框会从下一帧开始用于黄点检测。
         if fullmap:
