@@ -673,6 +673,8 @@ class MainWindowMinimapMixin:
             # #51：小地图比窗口大（卷轴图）时，「自己」恒在视窗中心附近，
             # 把中心当先验传给跟踪器，避免锁到四周静止/其他玩家的黄点。
             center_hint = None
+            _meta = None
+            _k_for_bg = 0.0
             try:
                 _meta = self._load_map_meta(None, 0.0, 0.0, None)
                 if _meta:
@@ -684,6 +686,7 @@ class MainWindowMinimapMixin:
                     _mm = _fs.MinimapMeta.from_dict(_meta)
                     if _mm is not None:
                         _k = self._panel_to_canvas_scale(_mm)
+                        _k_for_bg = float(_k)
                         _cw, _ch = _mm.canvas_size
                         _need_sx = _k > 0.0 and _cw > float(zw) * _k + 2.0
                         # 仅明显纵向卷轴（超过 max(8px, 15% 面板高)）才计为纵卷，避免纵微卷图误禁用横向中心先验
@@ -711,9 +714,19 @@ class MainWindowMinimapMixin:
                                 center_hint = (float(zw) / 2.0, float(zh) / 2.0)
             except Exception:
                 center_hint = None
+            _bg_ymask = None
+            if fullmap:
+                try:
+                    _bg_ymask = self._slice_bg_yellow_mask(
+                        detect_zone, _meta, _k_for_bg,
+                        getattr(self, "_last_scroll_off", None))
+                except Exception:
+                    _bg_ymask = None
             try:
-                result = self._minimap_tracker.detect(frame, detect_zone,
-                                                      center_hint=center_hint)
+                result = self._minimap_tracker.detect(
+                    frame, detect_zone,
+                    center_hint=center_hint,
+                    bg_yellow_mask=_bg_ymask)
             except Exception as exc:      # 保护主线程，CV 失败不影响 YOLO
                 if not self._minimap_error_logged:
                     self._minimap_error_logged = True
@@ -800,11 +813,14 @@ class MainWindowMinimapMixin:
             self._autoframe_miss = 0
             self._autoframe_at = 0.0
             self._autoframe_pending = None
-            # 换图：平台归属迟滞与卷轴偏移缓存作废（旧图 pid / scroll_off 不可沿用）
+            # 换图：平台归属迟滞、卷轴偏移、静态底图黄掩膜与黄点跟踪器全部作废
             self._platform_id_cand = None
             self._platform_id_run = 0
             self._last_platform_id = None
             self._last_scroll_off = None
+            self._bg_yellow_cache = None
+            if getattr(self, "_minimap_tracker", None) is not None:
+                self._minimap_tracker.reset()
         has_manual = zone is not None
         if has_manual:
             zx, zy, zw, zh = (int(v) for v in zone)
@@ -1391,12 +1407,118 @@ class MainWindowMinimapMixin:
         if not isinstance(mm, dict):
             return None
         mm = dict(mm)
+        mm["_source_json_path"] = target
         if "footholds" not in mm:
             fhs = j.get("footholds") if isinstance(j.get("footholds"), list) else j.get("foothold")
             if isinstance(fhs, list):
                 mm["footholds"] = fhs
         self._map_meta_cache = mm
         return mm
+
+    def _load_static_minimap_yellow_mask(self, mid: str, meta: dict | None):
+        """缓存当前地图静态底图的高饱和亮黄掩膜（仅标出底图自带的亮黄图标/灯饰）。
+
+        返回 dict {"mask": uint8 2D, "space": "panel"|"canvas", "ox": float, "oy": float} 或 None。
+        """
+        if cv2 is None:
+            return None
+        src_path = str((meta or {}).get("_source_json_path") or "")
+        png_rel = str((meta or {}).get("png_file") or "")
+        cache_key = (str(mid or ""), src_path, png_rel)
+        cached = getattr(self, "_bg_yellow_cache", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
+            return cached[1]
+        from . import minimap as _mm_cv
+        entry = None
+        # 1) 优先用参考图（已是面板像素坐标，带 origin 偏移）
+        try:
+            ref = minimap_reference.get_reference(mid) if mid else None
+            if ref is not None and getattr(ref, "rgb", None) is not None and ref.rgb.size > 0:
+                hsv = cv2.cvtColor(ref.rgb, cv2.COLOR_RGB2HSV)
+                m = _mm_cv._me_core_mask(hsv)
+                if cv2.countNonZero(m) > 0:
+                    m = cv2.dilate(m, np.ones((3, 3), np.uint8))
+                    entry = {
+                        "mask": m,
+                        "space": "panel",
+                        "ox": float(ref.origin_x()),
+                        "oy": float(ref.origin_y()),
+                    }
+        except Exception:
+            entry = None
+        # 2) 回退：读取地图 JSON 的 miniMap.png_file（如 minimaps/101030101.png，支持中文路径）
+        if entry is None and png_rel:
+            cand_paths = []
+            if os.path.isabs(png_rel):
+                cand_paths.append(png_rel)
+            elif src_path:
+                d1 = os.path.dirname(os.path.abspath(src_path))
+                d2 = os.path.dirname(d1)
+                cand_paths.append(os.path.join(d1, png_rel))
+                cand_paths.append(os.path.join(d2, png_rel))
+            for p in cand_paths:
+                if not (p and os.path.isfile(p)):
+                    continue
+                try:
+                    raw = cv2.imdecode(np.fromfile(p, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if raw is None or raw.size == 0:
+                        continue
+                    rgb = cv2.cvtColor(raw, cv2.COLOR_BGR2RGB)
+                    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+                    m = _mm_cv._me_core_mask(hsv)
+                    if cv2.countNonZero(m) > 0:
+                        m = cv2.dilate(m, np.ones((3, 3), np.uint8))
+                        entry = {
+                            "mask": m,
+                            "space": "canvas",
+                            "ox": 0.0,
+                            "oy": 0.0,
+                        }
+                    break
+                except Exception:
+                    continue
+        self._bg_yellow_cache = (cache_key, entry)
+        return entry
+
+    def _slice_bg_yellow_mask(self, detect_zone, meta: dict | None,
+                              k: float, scroll_off):
+        """把当前地图静态亮黄底图掩膜切到 detect_zone 的局部 (zh, zw) 窗口。"""
+        if cv2 is None or detect_zone is None:
+            return None
+        zw, zh = int(detect_zone[2]), int(detect_zone[3])
+        if zw < 8 or zh < 8:
+            return None
+        mid = str((self.key_config.get("fullmap_map_id") or "")).strip()
+        entry = self._load_static_minimap_yellow_mask(mid, meta)
+        if not entry:
+            return None
+        full_m = entry["mask"]
+        mh, mw = full_m.shape[:2]
+        if entry["space"] == "panel":
+            ox = float(scroll_off[0]) if scroll_off else 0.0
+            oy = float(scroll_off[1]) if scroll_off else 0.0
+            x0 = int(round(ox + float(entry["ox"])))
+            y0 = int(round(oy + float(entry["oy"])))
+            if x0 < 0 or y0 < 0 or x0 + zw > mw or y0 + zh > mh:
+                return None
+            return full_m[y0:y0 + zh, x0:x0 + zw]
+        # canvas 空间：全图可见时直接缩放到面板尺寸；卷轴图按 scroll_off*k 裁窗口再缩放
+        kk = float(k) if k and k > 0.0 else (0.5 * (mw / float(zw) + mh / float(zh)))
+        win_cw = max(1, int(round(zw * kk)))
+        win_ch = max(1, int(round(zh * kk)))
+        if abs(mw - win_cw) <= 4 and abs(mh - win_ch) <= 4:
+            sub = full_m
+        elif scroll_off is not None:
+            cx0 = int(round(float(scroll_off[0]) * kk))
+            cy0 = int(round(float(scroll_off[1]) * kk))
+            if cx0 < 0 or cy0 < 0 or cx0 + win_cw > mw or cy0 + win_ch > mh:
+                return None
+            sub = full_m[cy0:cy0 + win_ch, cx0:cx0 + win_cw]
+        else:
+            return None
+        if sub.shape[0] == zh and sub.shape[1] == zw:
+            return sub
+        return cv2.resize(sub, (zw, zh), interpolation=cv2.INTER_NEAREST)
 
     def _log_minimap_diag(self, diag: dict, frame, zone) -> None:
         """黄菱形丢失时输出一次「哪条判据没过」的取证日志 + 截图（10s 限频）。"""

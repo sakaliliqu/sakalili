@@ -77,12 +77,17 @@ ME_W_SQUARE = 0.35             #          方形贴合
 ME_W_DENSITY = 0.45            #          密度贴合
 ME_W_SYM = 0.55                #          镜像对称
 
+# ---- 高饱和亮黄外圈硬校验（排除砂岩/浅棕等暗黄底图误判为玩家黄菱形）----
+ME_YELLOW_CORE_S_MIN = 165     # 玩家黄菱形外圈饱和度下限（真点 S≈235~255，砂岩底图 S≈80~135）
+ME_YELLOW_CORE_V_MIN = 200     # 玩家黄菱形外圈亮度下限（真点 V≈213~255）
+ME_YELLOW_CORE_MIN_PX = 3      # 连通域内至少含 3 个高饱和亮黄像素
+
 # ---- 掩膜模板动态追踪（只在已有上帧位置时启用） ----
 ME_TPL_ENABLE = True           # 是否启用模板追踪
 ME_TPL_SIZE = 7                # 模板边长（px）
 ME_TPL_RADIUS = 20             # 只在上一帧坐标半径 20px 内匹配
-ME_TPL_SCORE = 0.92            # TM_CCORR_NORMED 得分门限（达到才锁定）
-ME_TPL_REFRESH = 0.97          # 得分高于它时刷新模板（动态追踪）
+ME_TPL_SCORE = 0.78            # TM_CCOEFF_NORMED 得分门限（零均值比 CCORR 严，叠加亮黄核心校验防误锁）
+ME_TPL_REFRESH = 0.90          # 得分高于它时刷新模板（动态追踪）
 ME_TPL_MIN_CONF = 0.50         # 只有高分确认过的黄点才写入模板
 
 # ---- 红点（其他玩家）/ 蓝圈（传送门）：随检测结果一并返回 ----
@@ -97,6 +102,24 @@ def _is_small_me(w: int, h: int, area: int) -> bool:
     return area <= ME_SMALL_AREA or max(w, h) <= ME_SMALL_SIDE
 
 
+def _has_yellow_core(hsv: np.ndarray, x: int, y: int, w: int, h: int) -> bool:
+    """校验连通域内存在高饱和亮黄外圈像素（排除低饱和砂岩/土黄底图）。"""
+    if w <= 0 or h <= 0:
+        return False
+    y0, y1 = max(0, int(y)), min(hsv.shape[0], int(y + h))
+    x0, x1 = max(0, int(x)), min(hsv.shape[1], int(x + w))
+    patch = hsv[y0:y1, x0:x1]
+    if patch.size == 0:
+        return False
+    (h_lo, _, _), (h_hi, _, _) = _HSV_RANGES["me"][0]
+    core = (
+        (patch[:, :, 0] >= h_lo) & (patch[:, :, 0] <= h_hi)
+        & (patch[:, :, 1] >= ME_YELLOW_CORE_S_MIN)
+        & (patch[:, :, 2] >= ME_YELLOW_CORE_V_MIN)
+    )
+    return int(np.count_nonzero(core)) >= ME_YELLOW_CORE_MIN_PX
+
+
 def _me_criteria_ok(hsv: np.ndarray, x: int, y: int, w: int, h: int, area: int,
                     vertices: int, extent: float, aspect: float) -> bool:
     """黄菱形的硬判据（正常路径与颜色兜底共用，保证两处不漂移）。"""
@@ -105,12 +128,13 @@ def _me_criteria_ok(hsv: np.ndarray, x: int, y: int, w: int, h: int, area: int,
     e_lo, e_hi = ME_SMALL_EXTENT if small else (0.45, 0.80)
     return (v_lo <= vertices <= v_hi and e_lo <= extent <= e_hi
             and 0.65 <= aspect <= 1.55
+            and _has_yellow_core(hsv, x, y, w, h)
             and _has_white_core(hsv, x, y, w, h, small))
 
 
 def _me_score(hsv: np.ndarray, mask: np.ndarray, x: int, y: int, w: int,
               h: int, extent: float) -> float:
-    """黄菱形连续打分：填充率为主，叠加连通域内 V/S 均值（0~0.99）。
+    """黄菱形连续打分：以高饱和亮黄核心占比与 S/V 为主，叠加菱形填充贴合度（0~0.99）。
 
     正常/放宽/颜色兜底三条路径共用；只在多候选排序时起作用，不参与硬判据。
     """
@@ -121,8 +145,17 @@ def _me_score(hsv: np.ndarray, mask: np.ndarray, x: int, y: int, w: int,
     patch = hsv[y:y + h, x:x + w]
     v_mean = float(patch[:, :, 2][sel].mean()) / 255.0
     s_mean = float(patch[:, :, 1][sel].mean()) / 255.0
-    return round(min(0.99, max(0.0, 0.55 * extent + 0.25 * v_mean
-                                + 0.20 * s_mean)), 3)
+    (h_lo, _, _), (h_hi, _, _) = _HSV_RANGES["me"][0]
+    core = (
+        sel
+        & (patch[:, :, 0] >= h_lo) & (patch[:, :, 0] <= h_hi)
+        & (patch[:, :, 1] >= ME_YELLOW_CORE_S_MIN)
+        & (patch[:, :, 2] >= ME_YELLOW_CORE_V_MIN)
+    )
+    core_ratio = float(np.count_nonzero(core)) / float(max(1, int(sel.sum())))
+    extent_fit = max(0.0, 1.0 - abs(float(extent) - ME_REF_DENSITY) / 0.50)
+    return round(min(0.99, max(0.0, 0.35 * core_ratio + 0.25 * s_mean
+                                + 0.20 * v_mean + 0.20 * extent_fit)), 3)
 
 
 def _has_white_core(hsv: np.ndarray, x: int, y: int, w: int, h: int,
@@ -320,6 +353,8 @@ def _detect_me_stuck(rgb: np.ndarray, hsv: np.ndarray,
                 continue
             # 2026-12-18 #39：必须有白心（真黄菱形中心白、纯黄线/边框没有），
             # 否则大图小地图缩小时同色黄线滑窗会被误认成黄点（30000 实测）。
+            if not _has_yellow_core(hsv, wx, wy, ww, wh):
+                continue
             if not _has_white_core(hsv, wx, wy, ww, wh, small=True):
                 continue
             det = _doc_score(rgb, hsv, raw, wx, wy, ww, wh)
@@ -381,6 +416,7 @@ def detect(frame: np.ndarray, zone) -> dict:
 
     me_mask = None
     me_found = False
+    me_had_oversized = False
     for kind, ranges in _HSV_RANGES.items():
         mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
         for lo, hi in ranges:
@@ -390,7 +426,11 @@ def detect(frame: np.ndarray, zone) -> dict:
         if kind == "me":
             me_mask = mask
         for (x, y, w, h, area, cx, cy) in _components(mask):
-            if area < area_min or area > area_max:
+            if area > area_max:
+                if kind == "me":
+                    me_had_oversized = True
+                continue
+            if area < area_min:
                 continue
             if w < 3 or h < 3:
                 continue
@@ -401,7 +441,7 @@ def detect(frame: np.ndarray, zone) -> dict:
             score = 0.0
             if kind == "me":
                 # 菱形：硬判据见 _me_criteria_ok（大目标 4 顶点 / 小目标 3~6，
-                # 加填充率、长宽比、白心）；分数用连续打分，供多候选排序
+                # 加填充率、长宽比、亮黄外圈、白心）；分数用连续打分，供多候选排序
                 if _me_criteria_ok(hsv, x, y, w, h, area,
                                    vertices, extent, aspect):
                     ok = True
@@ -424,6 +464,34 @@ def detect(frame: np.ndarray, zone) -> dict:
                 "vertices": int(vertices),
                 "extent": round(float(extent), 3),
             })
+    # 高饱和核心剥离：黄点落在浅黄/砂岩底图上时，S≥80 掩膜会把黄点与砂岩粘成超大连通域；
+    # 用 S≥165/V≥200 剥离低饱和底图后重跑一次常规判据，可干净分离出独立黄菱形。
+    if (not me_found) or me_had_oversized:
+        core_mask = _me_core_mask(hsv)
+        existing_me = [(float(m["cx"]), float(m["cy"]))
+                       for m in out["markers"] if m.get("kind") == "me"]
+        for (x, y, w, h, area, cx, cy) in _components(core_mask):
+            if area < area_min or area > area_max or w < 3 or h < 3:
+                continue
+            if any(abs(cx - ex) <= 3.0 and abs(cy - ey) <= 3.0
+                   for ex, ey in existing_me):
+                continue
+            extent = area / float(max(1, w * h))
+            aspect = w / float(max(1, h))
+            vertices, _circ = _shape_of(core_mask, x, y, w, h)
+            if _me_criteria_ok(hsv, x, y, w, h, area, vertices, extent, aspect):
+                score = _me_score(hsv, core_mask, x, y, w, h, extent)
+                me_found = True
+                existing_me.append((float(cx), float(cy)))
+                out["markers"].append({
+                    "kind": "me",
+                    "cx": float(cx), "cy": float(cy),
+                    "screen_x": float(zx + cx), "screen_y": float(zy + cy),
+                    "w": int(w), "h": int(h), "area": int(area),
+                    "conf": round(float(min(0.99, score)), 3),
+                    "vertices": int(vertices),
+                    "extent": round(float(extent), 3),
+                })
     # 文档 §4.1 粘连滑窗：黄点被同色平台线粘成长条时，常规判据必然不过
     # （面积/长宽比爆表）。仅在常规判据一个 me 都没找到时补搜，不覆盖已有结果。
     if ME_DOC_ENABLE and not me_found and me_mask is not None:
@@ -463,6 +531,7 @@ def _relaxed_me_best(hsv: np.ndarray, mask: np.ndarray, area_min: int,
         vertices, _circ = _shape_of(mask, x, y, w, h)
         if not (3 <= vertices <= 6 and 0.35 <= extent <= 1.00
                 and 0.50 <= aspect <= 2.00
+                and _has_yellow_core(hsv, x, y, w, h)
                 and _has_white_core(hsv, x, y, w, h, small=True)):
             continue
         gx, gy = off_x + cx, off_y + cy
@@ -493,6 +562,16 @@ def _me_mask(hsv: np.ndarray) -> np.ndarray:
     return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
 
 
+def _me_core_mask(hsv: np.ndarray) -> np.ndarray:
+    """高饱和亮黄掩膜 + 3×3 闭运算：剥离浅黄/砂岩底图，保留玩家黄菱形本体。"""
+    (h_lo, _, _), (h_hi, _, _) = _HSV_RANGES["me"][0]
+    mask = cv2.inRange(
+        hsv,
+        np.array((h_lo, ME_YELLOW_CORE_S_MIN, ME_YELLOW_CORE_V_MIN), np.uint8),
+        np.array((h_hi, 255, 255), np.uint8))
+    return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+
+
 def _zone_crop(frame: np.ndarray, zone):
     """zone 内的 RGB 裁剪；区域过小时返回 None。"""
     if frame is None or zone is None:
@@ -517,7 +596,10 @@ def _make_me_template(crop: np.ndarray, cx: float, cy: float) -> dict | None:
     if x0 < 0 or y0 < 0 or x0 + ME_TPL_SIZE > w or y0 + ME_TPL_SIZE > h:
         return None
     patch = crop[y0:y0 + ME_TPL_SIZE, x0:x0 + ME_TPL_SIZE]
-    m = _me_mask(cv2.cvtColor(patch, cv2.COLOR_RGB2HSV))
+    patch_hsv = cv2.cvtColor(patch, cv2.COLOR_RGB2HSV)
+    if not _has_yellow_core(patch_hsv, 0, 0, ME_TPL_SIZE, ME_TPL_SIZE):
+        return None
+    m = _me_mask(patch_hsv)
     if int(np.count_nonzero(m)) < 4:
         return None
     mask = cv2.dilate(m, np.ones((3, 3), np.uint8))
@@ -526,10 +608,10 @@ def _make_me_template(crop: np.ndarray, cx: float, cy: float) -> dict | None:
 
 
 def _match_me_template(frame: np.ndarray, zone, prev, tpl) -> dict | None:
-    """掩膜模板匹配：上一帧坐标 ±20px 内做零均值 TM_CCOEFF_NORMED，并校验黄点像素。
+    """掩膜模板匹配：上一帧坐标 ±20px 内做零均值 TM_CCOEFF_NORMED，并校验亮黄核心。
 
     颜色判据在形变/半遮挡帧会整条挂掉，零均值模板只看相对亮度轮廓（天然拒绝纯色平底），
-    叠加匹配块内至少 3 个黄色像素校验，避免无黄点帧锁死在灰底或红/蓝图标上。
+    叠加匹配块内至少 3 个高饱和亮黄像素校验，避免无黄点帧锁死在灰底、砂岩或红/蓝图标上。
     """
     if cv2 is None or tpl is None or prev is None:
         return None
@@ -560,6 +642,8 @@ def _match_me_template(frame: np.ndarray, zone, prev, tpl) -> dict | None:
         return None
     hit_yellow = _me_mask(cv2.cvtColor(hit_patch, cv2.COLOR_RGB2HSV))
     if int(np.count_nonzero(hit_yellow)) < 3:
+        return None
+    if not _has_yellow_core(cv2.cvtColor(hit_patch, cv2.COLOR_RGB2HSV), 0, 0, tw, th):
         return None
     cx = mx + (tw - 1) / 2.0
     cy = my + (th - 1) / 2.0
@@ -604,9 +688,13 @@ def _detect_me_relaxed(frame: np.ndarray, zone, prev, area_min: int,
         return None
     crop, x0, y0 = got
     hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
-    mask = _me_mask(hsv)
-    return _relaxed_me_best(hsv, mask, area_min, area_max,
-                            off_x=x0, off_y=y0, prefer=(float(prev[0]), float(prev[1])))
+    prefer = (float(prev[0]), float(prev[1]))
+    res = _relaxed_me_best(hsv, _me_mask(hsv), area_min, area_max,
+                           off_x=x0, off_y=y0, prefer=prefer)
+    if res is not None:
+        return res
+    return _relaxed_me_best(hsv, _me_core_mask(hsv), area_min, area_max,
+                            off_x=x0, off_y=y0, prefer=prefer)
 
 
 def _me_mask_color(hsv: np.ndarray) -> np.ndarray:
@@ -676,8 +764,10 @@ def _detect_me_global_relaxed(frame: np.ndarray, zone, area_min: int,
         return None
     crop = frame[zy:zy + zh, zx:zx + zw]
     hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
-    mask = _me_mask(hsv)
-    return _relaxed_me_best(hsv, mask, area_min, area_max, prefer=prefer)
+    res = _relaxed_me_best(hsv, _me_mask(hsv), area_min, area_max, prefer=prefer)
+    if res is not None:
+        return res
+    return _relaxed_me_best(hsv, _me_core_mask(hsv), area_min, area_max, prefer=prefer)
 
 
 def diagnose(frame: np.ndarray, zone, area_min: int,
@@ -709,6 +799,7 @@ def diagnose(frame: np.ndarray, zone, area_min: int,
         aspect = w / float(max(1, h))
         vertices, _circ = _shape_of(relax, x, y, w, h)
         small = _is_small_me(w, h, area)
+        yellow = _has_yellow_core(hsv, x, y, w, h)
         white = _has_white_core(hsv, x, y, w, h, small)
         v_lo, v_hi = ME_SMALL_VERTICES if small else (4, 4)
         e_lo, e_hi = ME_SMALL_EXTENT if small else (0.45, 0.80)
@@ -723,12 +814,15 @@ def diagnose(frame: np.ndarray, zone, area_min: int,
             fails.append(f"填充率{extent:.2f}∉{e_lo:g}~{e_hi:g}")
         if not (0.65 <= aspect <= 1.55):
             fails.append(f"长宽比{aspect:.2f}")
+        if not yellow:
+            fails.append("无亮黄核心")
         if not white:
             fails.append("无白心")
         cands.append({
             "x": int(x), "y": int(y), "w": int(w), "h": int(h),
             "area": int(area), "extent": round(float(extent), 3),
             "aspect": round(float(aspect), 3), "vertices": int(vertices),
+            "yellow_core": bool(yellow),
             "white_core": bool(white), "small": bool(small),
             "fails": fails,
         })
@@ -800,22 +894,25 @@ class MinimapTracker:
         fh, fw = frame.shape[:2]
         zx, zy, zw, zh = z
         zw, zh = min(zw, fw - max(0, zx)), min(zh, fh - max(0, zy))
-        # P2-H4: 若提供底图静态黄色掩膜（来自 MinimapReference / canvas 对齐窗口），
-        # 先滤除落在静态黄色地形/装饰上的假黄点候选（若全被滤掉则保留原列表作兜底）。
-        if bg_yellow_mask is not None and me_candidates:
+        def _on_bg(m: dict | None) -> bool:
+            if m is None or bg_yellow_mask is None:
+                return False
             try:
                 mh, mw = bg_yellow_mask.shape[:2]
-                filtered = []
-                for m in me_candidates:
-                    lx = int(round(float(m.get("cx", 0.0))))
-                    ly = int(round(float(m.get("cy", 0.0))))
-                    if 0 <= lx < mw and 0 <= ly < mh and bool(bg_yellow_mask[ly, lx]):
-                        continue
-                    filtered.append(m)
-                if filtered:
-                    me_candidates = filtered
+                lx = int(round(float(m.get("cx", 0.0))))
+                ly = int(round(float(m.get("cy", 0.0))))
+                return 0 <= lx < mw and 0 <= ly < mh and bool(bg_yellow_mask[ly, lx])
             except Exception:
-                pass
+                return False
+
+        # P2-H4: 若提供底图静态黄色掩膜（来自 MinimapReference / canvas 对齐窗口），
+        # 先滤除落在静态黄色地形/装饰上的假黄点候选（若全被滤掉则保留原列表作兜底）。
+        _has_non_bg_cand = False
+        if bg_yellow_mask is not None and me_candidates:
+            filtered = [m for m in me_candidates if not _on_bg(m)]
+            if filtered:
+                me_candidates = filtered
+                _has_non_bg_cand = True
         area_min = max(8, int(round(zw * zh * 0.00045)))
         area_max = max(60, int(round(zw * zh * 0.004)))
         me = None
@@ -866,23 +963,31 @@ class MinimapTracker:
                 me = _near
 
         if me is None and pred is not None:
-            # 掩膜模板动态追踪：预测位置附近匹配，≥0.92 才锁定。
+            # 掩膜模板动态追踪：预测位置附近匹配，≥ME_TPL_SCORE 才锁定。
             # 形变/半遮挡帧由它接住，颜色判据继续作为下一层兜底。
             me = None
             if ME_TPL_ENABLE:
-                me = _match_me_template(frame, z, pred, self._tpl)
+                cand_tpl = _match_me_template(frame, z, pred, self._tpl)
+                if cand_tpl is not None and not (_has_non_bg_cand and _on_bg(cand_tpl)):
+                    me = cand_tpl
             # 局部优先：正常阈值找不到时，先在上帧附近放宽条件找；
             # 仍找不到才接受全图正常结果，避免被远处同色块带偏。
             if me is None:
-                me = _detect_me_relaxed(frame, z, pred, area_min, area_max)
+                cand_rx = _detect_me_relaxed(frame, z, pred, area_min, area_max)
+                if cand_rx is not None and not (_has_non_bg_cand and _on_bg(cand_rx)):
+                    me = cand_rx
             if me is None:
                 # 颜色兜底与主路径共用 01 §4.1 阈值；形状/白心判据不放宽。
-                me = _detect_me_color_relaxed(frame, z, pred,
-                                              area_min, area_max)
+                cand_crx = _detect_me_color_relaxed(frame, z, pred,
+                                                    area_min, area_max)
+                if cand_crx is not None and not (_has_non_bg_cand and _on_bg(cand_crx)):
+                    me = cand_crx
             if me is None and self._misses >= ME_MAX_MISSES:
                 # 已确认丢失（上帧位置不可靠）：整块小地图放宽条件重捕获。
-                me = _detect_me_global_relaxed(frame, z, area_min, area_max,
-                                               prefer=pred)
+                cand_grx = _detect_me_global_relaxed(frame, z, area_min, area_max,
+                                                     prefer=pred)
+                if cand_grx is not None and not (_has_non_bg_cand and _on_bg(cand_grx)):
+                    me = cand_grx
             if me is None and me_candidates:
                 _non_decoy = [
                     m for m in me_candidates
