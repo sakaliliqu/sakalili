@@ -852,11 +852,11 @@ class MainWindowScriptMixin:
             return bool(chk.isChecked())
         return bool(self.key_config.get("bridge_auto_connect", False))
 
-    def _prepare_link(self) -> bool:
-        """「运行」= 只做链路准备：启动桥接监听 + 主程序执行插件指令。
+    def _prepare_link(self, *, main_forward: bool = True) -> bool:
+        """「运行」= 只做链路准备：启动桥接监听 + 按归属决定由主程序或脚本执行插件指令。
 
         不启动挂机脚本、不触发识别；串口只在真正收到 move_px/click 时才懒打开。
-        转发归属切到主程序，脚本运行时会再切回脚本。
+        脚本启动时直接传 main_forward=False，杜绝启动瞬间短暂抢占主程序转发窗口。
         """
         self._stop_all_active = False     # 用户重新开始：允许转发回调恢复
         if not self._bridge_enabled():
@@ -867,11 +867,12 @@ class MainWindowScriptMixin:
                 and not self.ugp1_mouse_output_check.isChecked():
             self.ugp1_mouse_output_check.setChecked(True)
             self._log_script("[链路] 已自动勾选「鼠标输出」以执行插件指令")
-        self._auto_connect_ugp1()
+        self._auto_connect_ugp1(main_forward=main_forward)
         if hasattr(self, "ugp1"):
-            self.ugp1.set_mouse_forward(True)
-        self._log_script(
-            "[链路] 已准备：桥接监听中，插件 move_px/click 由主程序执行（脚本未运行）")
+            self.ugp1.set_mouse_forward(bool(main_forward))
+        if main_forward:
+            self._log_script(
+                "[链路] 已准备：桥接监听中，插件 move_px/click 由主程序执行（脚本未运行）")
         return True
 
     def _run_link(self) -> None:
@@ -902,10 +903,18 @@ class MainWindowScriptMixin:
             f"{self._backend_label(str(self.key_config.get('input_backend') or 'serial'))}")
         # 手动转发必须先停：同一根串口只能有一个整帧写者
         self._stop_forward("脚本启动")
-        bridge_on = self._prepare_link()
-        # 转发交给脚本：先关主程序转发，等上一次停机/急停后台补发彻底结束，再主动释放串口，避免与脚本抢 COM 口
-        if bridge_on and hasattr(self, "ugp1"):
+        # 先撤销主程序转发并等在途 OBS/ESC 动作收尾，避免 close_serial 后主进程反向懒打开 COM 口
+        if hasattr(self, "ugp1"):
             self.ugp1.set_mouse_forward(False)
+            wait_bridge = getattr(self.ugp1, "wait_input_idle", None)
+            if callable(wait_bridge):
+                wait_bridge(timeout=2.0)
+        self._prepare_link(main_forward=False)
+        if hasattr(self, "ugp1"):
+            self.ugp1.set_mouse_forward(False)
+            wait_bridge = getattr(self.ugp1, "wait_input_idle", None)
+            if callable(wait_bridge):
+                wait_bridge(timeout=1.0)
         if hasattr(self, "_wait_release_done"):
             self._wait_release_done(timeout=3.0, cancel_pending=True)
         elif hasattr(self.script_runner, "wait_release_idle"):

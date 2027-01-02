@@ -197,6 +197,7 @@ class MainWindow(MainWindowUIMixin, MainWindowCaptureMixin, MainWindowMinimapMix
         self.monitor = get_monitor()
         self.script_runner = ScriptRunner(self.core, self.monitor, self._log_script)
         self.script_runner.on_finished = lambda p, ok, m: self.bridge.script_done.emit(p, ok, m)
+        self.bridge.toggle_pause.connect(self.script_runner.toggle_pause)
 
         # 「开始挂机」勾选框的自动回弹保护：程序化 setChecked 不再触发启停
         self._auto_sync = False

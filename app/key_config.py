@@ -559,7 +559,10 @@ def _coerce(data) -> dict:
         if str(data.get("input_backend") or "").strip().lower() == "foreground":
             data = dict(data, input_backend="serial")
     backend = str(data.get("input_backend") or "").strip().lower()
-    if backend in ("serial", "foreground", "background", "moonlight"):
+    if backend == "moonlight":
+        # 已移除 Moonlight SDL 注入后端，旧配置自动迁回物理输出
+        out["input_backend"] = "serial"
+    elif backend in ("serial", "foreground", "background"):
         out["input_backend"] = backend
     out["serial_port"] = str(data.get("serial_port") or "").strip()[:32]
     try:

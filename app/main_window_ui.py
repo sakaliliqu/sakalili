@@ -692,7 +692,6 @@ class MainWindowUIMixin:
         self.backend_combo.addItem("物理输出（串口 ESP32-S3，默认）", "serial")
         self.backend_combo.addItem("前台 SendInput", "foreground")
         self.backend_combo.addItem("窗口后台 PostMessage（失焦可用）", "background")
-        self.backend_combo.addItem("Moonlight 后台注入（失焦可用）", "moonlight")
         idx = self.backend_combo.findData(
             str(self.key_config.get("input_backend", "serial")))
         self.backend_combo.setCurrentIndex(max(0, idx))
@@ -701,8 +700,6 @@ class MainWindowUIMixin:
             "前台：按键/鼠标发给当前前台窗口。\n"
             "窗口后台：PostMessage 发给「窗口抓取」当前选定的窗口，支持客户区点击、"
             "滚轮与 Unicode 文本；请先应用窗口抓取。\n"
-            "Moonlight 后台：把 SDL 键盘/鼠标事件投进 Moonlight 进程，"
-            "串流窗口失焦也能操作远端（相对鼠标）。\n"
             "串口打不开时会记日志并回退前台；改动在下次启动脚本时生效。")
         self.backend_combo.currentIndexChanged.connect(self._on_backend_changed)
         self._wheel_safe(self.backend_combo)

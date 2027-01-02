@@ -3560,7 +3560,7 @@ class MainWindowCaptureMixin:
             pass
         return region
 
-    def _connect_ugp1(self) -> None:
+    def _connect_ugp1(self, *, main_forward: bool | None = None) -> None:
         if not self._bridge_enabled():
             self._log_script("[桥接] 未勾选「启用脚本桥接」，不启动监听")
             self._update_ugp1_buttons()
@@ -3571,9 +3571,11 @@ class MainWindowCaptureMixin:
         self.ugp1.set_gain(self.ugp1_gain_spin.value(), log=False)
         host = self.ugp1_host_edit.text().strip() or BRIDGE_DEFAULT_HOST
         port = int(self.ugp1_port_spin.value())
+        use_main_fwd = ((not self.script_runner.running)
+                        if main_forward is None else bool(main_forward))
         self._ugp1_mute_notify = True         # 重启监听内部的 stop 不是断线
         try:
-            ok = self.ugp1.start(host, port)
+            ok = self.ugp1.start(host, port, main_forward=use_main_fwd)
         finally:
             self._ugp1_mute_notify = False
         if ok:
@@ -3582,7 +3584,7 @@ class MainWindowCaptureMixin:
                 "OBS 插件 Script Bridge Host/Port 指到这里即可")
         self._update_ugp1_buttons()
 
-    def _auto_connect_ugp1(self) -> None:
+    def _auto_connect_ugp1(self, *, main_forward: bool | None = None) -> None:
         """运行脚本时自动开始监听：复用「启动监听」按钮的同一套逻辑。
 
         已在监听时跳过；任何异常只记日志，绝不阻断脚本启动。
@@ -3591,7 +3593,7 @@ class MainWindowCaptureMixin:
             self._log_script("[桥接] 自动监听：已在监听，跳过重复启动")
             return
         try:
-            self._connect_ugp1()
+            self._connect_ugp1(main_forward=main_forward)
         except Exception as exc:
             self._log_script(
                 f"[桥接] 自动监听失败：{type(exc).__name__}: {exc}（不影响脚本启动）")

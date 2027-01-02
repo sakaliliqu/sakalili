@@ -1343,8 +1343,10 @@ def _remember_realme(state, realme, mm, at_center: bool) -> None:
     # 配置成爬绳动作，双层爬绳直接用它做“已上绳”的判据。按键写 realme_facing
     # 会把模型值盖成 left/right，所以这里另存一份。
     if facing:
+        _fm_ts = time.monotonic()
         state["realme_facing_model"] = facing
-        state["realme_facing_model_at"] = time.monotonic()
+        state["realme_facing_model_at"] = _fm_ts
+        state["realme_facing_model_sample"] = (facing, _fm_ts, None)
     # 原始模型姿态单独供爬绳使用；攻击朝向由带双门限/攻击锁的仲裁器输出，
     # 不在这里被单帧后缀直接覆盖。
     rec = {

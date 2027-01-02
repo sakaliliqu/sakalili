@@ -421,6 +421,8 @@ def _register_console_ctrl_handler(on_stop) -> None:
         return
     try:
         handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+        _kernel32.SetConsoleCtrlHandler.argtypes = (handler_type, wintypes.BOOL)
+        _kernel32.SetConsoleCtrlHandler.restype = wintypes.BOOL
 
         def _handler(_ctrl_type: int) -> bool:
             try:
@@ -472,41 +474,73 @@ def main(argv: list[str]) -> int:
     if not monitor.start():
         _out(f"[host] 键鼠监听不可用（input_state 只能读到空状态）: {monitor.error}")
 
-    # 优雅停止：F12 或主程序 stdin STOP 管道置位 → 立即释放键鼠 + 置停止标志，
-    # 主循环下一次 api 调用抛 ScriptStopped unwind，finally 里 release_all+close
-    # 主动释放 COM4，主程序补发就不会和子进程抢串口（PermissionError/补发延迟）。
+    # 优雅停止：F12 / 信号 / stdin STOP 仅置位事件，由独立异步释放线程执行
+    # core.release_all() 与日志输出，绝不在 WH_KEYBOARD_LL 钩子或信号处理器内
+    # 同步阻塞或抢锁（防超 300ms 被 Windows 静默脱钩或信号重入死锁）。
+    from collections import deque
+
     stop_event = threading.Event()
     pause_event = threading.Event()
     pause_lock = threading.Lock()
     pause_toggle_at = [0.0]
+    release_wake = threading.Event()
+    release_need = threading.Event()
+    release_stop = threading.Event()
+    async_logs: deque[str] = deque(maxlen=64)
+
+    def _async_release_worker() -> None:
+        while not release_stop.is_set():
+            release_wake.wait(0.2)
+            release_wake.clear()
+            if release_stop.is_set():
+                break
+            if release_need.is_set():
+                release_need.clear()
+                try:
+                    core.release_all()
+                except (Exception, PhysicalOutputLost):
+                    pass
+            while async_logs:
+                try:
+                    msg = async_logs.popleft()
+                except IndexError:
+                    break
+                try:
+                    _out(msg)
+                except Exception:
+                    pass
+
+    threading.Thread(
+        target=_async_release_worker, daemon=True, name="host-async-release",
+    ).start()
 
     def _on_panic_stop() -> None:
         if stop_event.is_set():
             return
         stop_event.set()
-        try:
-            core.release_all()
-        except (Exception, PhysicalOutputLost):
-            pass
-        try:
-            _out("[脚本] 收到停止信号，已释放键鼠，正在退出")
-        except Exception:
-            pass
+        release_need.set()
+        async_logs.append("[脚本] 收到停止信号，正在异步释放键鼠并退出")
+        release_wake.set()
 
     def _set_pause(paused: bool) -> None:
+        changed = False
         with pause_lock:
             if paused:
                 if not pause_event.is_set():
                     pause_event.set()
-                    try:
-                        core.release_all()
-                    except (Exception, PhysicalOutputLost):
-                        pass
-                    _out("[脚本] 人工抢权暂停（F10）：已释放键鼠，再按 F10 恢复挂机")
+                    changed = True
             else:
                 if pause_event.is_set():
                     pause_event.clear()
-                    _out("[脚本] 人工抢权解除（F10）：恢复挂机")
+                    changed = True
+        if not changed:
+            return
+        if paused:
+            release_need.set()
+            async_logs.append("[脚本] 人工抢权暂停（F10）：已释放键鼠，再按 F10 恢复挂机")
+        else:
+            async_logs.append("[脚本] 人工抢权解除（F10）：恢复挂机")
+        release_wake.set()
 
     def _on_pause_toggle() -> None:
         now_m = time.monotonic()
@@ -523,8 +557,8 @@ def main(argv: list[str]) -> int:
     _register_console_ctrl_handler(_on_panic_stop)
     _in_finally = [False]
     _term_raised = [False]
-    # P1-H2: 注册 SIGINT/SIGTERM（及 Windows SIGBREAK）信号处理，确保进程被终止时
-    # 立刻释放全部键鼠并走主循环 finally 关口；已进入 finally 时不再二次抛 SystemExit 腰斩收尾。
+    # P1-H2: 注册 SIGINT/SIGTERM（及 Windows SIGBREAK）信号处理；信号帧内只置位无锁事件，
+    # 不做任何同步锁/串口 I/O，交由异步线程与主线程 finally 安全收尾。
     try:
         import signal as _sig
 
@@ -579,6 +613,13 @@ def main(argv: list[str]) -> int:
         code = 1
     finally:
         _in_finally[0] = True
+        release_stop.set()
+        release_wake.set()
+        while async_logs:
+            try:
+                _out(async_logs.popleft())
+            except Exception:
+                break
         try:
             core.release_all()
         except (Exception, PhysicalOutputLost):

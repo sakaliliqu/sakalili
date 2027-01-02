@@ -2202,6 +2202,8 @@ def _test_three_tier_patrol_upgrade() -> None:
             _qtg = types.ModuleType("PySide6.QtGui")
             _qtw = types.ModuleType("PySide6.QtWidgets")
             _qtc.Qt = type("Qt", (), {})
+            _qtg.QBrush = object
+            _qtg.QColor = object
             _qtg.QStandardItem = object
             _qtw.QGroupBox = object
             _qtw.QVBoxLayout = object

@@ -20,6 +20,7 @@ USB HID 桥发到目标机。
 
 from __future__ import annotations
 
+from collections import deque
 import ctypes
 import ctypes.wintypes as wt
 import json
@@ -78,8 +79,8 @@ MIN_PRESS_S = 0.040
 # 只有持续不活跃超过这个时长才真正暂停。
 GATE_GRACE_S = 0.15
 
-# 不转发：本机的启动/急停热键
-_IGNORED_KEYS = {(0x57, False), (0x58, False)}  # F11 / F12
+# 不转发：本机的暂停/启动/急停热键（F10 / F11 / F12）
+_IGNORED_KEYS = {(0x44, False), (0x57, False), (0x58, False)}  # F10 / F11 / F12
 
 
 # --------------------------------------------------------------------------- #
@@ -205,6 +206,9 @@ class ManualForwarder:
         self._on_fault = on_fault
         self._lock = threading.RLock()
         self._seen_logs: set[str] = set()
+        # 钩子回调（WH_KEYBOARD_LL / WH_MOUSE_LL）绝不持锁直接触发 Qt 信号或 I/O，
+        # 统一写入无锁有界队列，由发送线程或 stop() 在锁外排出。
+        self._pending_logs: deque[tuple[str, object]] = deque(maxlen=256)
 
         # 采集状态
         self._keys: dict[tuple[int, bool], int] = {}
@@ -243,6 +247,18 @@ class ManualForwarder:
         self._inactive_since = 0.0  # 门控宽限期起点（0 表示未进入宽限）
         self._state_text = "未启用"
 
+    def _enqueue_log_once(self, text: str, key: object = None) -> None:
+        """供低级钩子回调调用：仅入队，不抢锁、不发 Qt 信号。"""
+        self._pending_logs.append((text, key))
+
+    def _drain_pending_logs(self) -> None:
+        while self._pending_logs:
+            try:
+                text, key = self._pending_logs.popleft()
+            except IndexError:
+                break
+            self._log_once(text, key=key)
+
     def _log_once(self, text: str, key: object = None) -> None:
         """同一次启用期间，同一去重键（默认整行文本）只输出一次，并限制集合上限防内存泄漏。"""
         dedup_key = text if key is None else key
@@ -275,6 +291,7 @@ class ManualForwarder:
             return False, msg
         with self._lock:
             self._seen_logs.clear()
+            self._pending_logs.clear()
             self._keys.clear()
             self._mods.clear()
             self._btn = 0
@@ -325,9 +342,12 @@ class ManualForwarder:
         send = self._send_thread
         if send is not None and send is not threading.current_thread():
             send.join(timeout=2.0)
+        if hook is None or not hook.is_alive():
+            self._tid = 0
+            self._unhook()
         self._thread = None
         self._send_thread = None
-        self._unhook()
+        self._drain_pending_logs()
         if was:
             # 停止前把最后一帧位置交给脚本：下次启动可直接从这里续接
             self._save_cursor_handoff()
@@ -361,8 +381,10 @@ class ManualForwarder:
         hook = self._thread
         if hook is not None and hook is not threading.current_thread():
             hook.join(timeout=2.0)
+        if hook is None or not hook.is_alive():
+            self._tid = 0
+            self._unhook()
         self._thread = None
-        self._unhook()
         try:
             self._core.end_manual_forward()
         except Exception:
@@ -389,6 +411,7 @@ class ManualForwarder:
             self._start_error = exc
             self._ready.set()
             self._unhook()
+            self._tid = 0
             return
         msg = wt.MSG()
         # 先建出线程消息队列：否则 stop() 的 PostThreadMessage(WM_QUIT) 会失败，
@@ -403,9 +426,10 @@ class ManualForwarder:
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
         except Exception:
-            self._log_once(f"[转发] 钩子消息循环异常：{_exc_text()}")
+            self._enqueue_log_once(f"[转发] 钩子消息循环异常：{_exc_text()}")
         finally:
             self._unhook()
+            self._tid = 0
 
     def _unhook(self) -> None:
         if self._hook_kb:
@@ -425,6 +449,7 @@ class ManualForwarder:
     def _send_loop(self) -> None:
         while not self._stop.is_set():
             try:
+                self._drain_pending_logs()
                 active, reason = self._gate()
                 if not active:
                     now = time.monotonic()
@@ -558,6 +583,17 @@ class ManualForwarder:
         self._running = False
         self._stop.set()
         self._dirty.set()
+        tid = self._tid
+        if tid:
+            try:
+                user32.PostThreadMessageW(int(tid), WM_QUIT, 0, 0)
+            except Exception:
+                pass
+        try:
+            self._core.end_manual_forward()
+        except Exception:
+            pass
+        self._drain_pending_logs()
         self._log_once(f"[转发] {message}")
         callback = self._on_fault
         if callback is not None:
@@ -687,7 +723,7 @@ class ManualForwarder:
                              bool(info.flags & LLKHF_EXTENDED),
                              int(info.vkCode))
         except Exception:
-            self._log_once(f"[转发] 键盘钩子异常：{_exc_text()}")
+            self._enqueue_log_once(f"[转发] 键盘钩子异常：{_exc_text()}")
         return user32.CallNextHookEx(self._hook_kb, code, wparam, lparam)
 
     def _mouse_proc(self, code, wparam, lparam):
@@ -701,11 +737,12 @@ class ManualForwarder:
                 # 因此这里照常按真实输入处理，仅在首次遇到时提示一次。
                 if info.flags & LLMHF_INJECTED and not self._injected_warned:
                     self._injected_warned = True
-                    self._log_once("[转发·钩] 首次收到注入鼠标事件（触摸板点按/鼠标驱动），"
-                              "已按真实输入转发")
+                    self._enqueue_log_once(
+                        "[转发·钩] 首次收到注入鼠标事件（触摸板点按/鼠标驱动），"
+                        "已按真实输入转发")
                 self._on_mouse(wparam, int(info.mouseData))
         except Exception:
-            self._log_once(f"[转发] 鼠标钩子异常：{_exc_text()}")
+            self._enqueue_log_once(f"[转发] 鼠标钩子异常：{_exc_text()}")
         return user32.CallNextHookEx(self._hook_mouse, code, wparam, lparam)
 
     def _on_key(self, down: bool, scan: int, ext: bool, vk: int) -> None:
@@ -718,11 +755,13 @@ class ManualForwarder:
                     if key not in self._mods:
                         self._mods.add(key)
                         self._dirty.set()
-                        self._log_once(f"[转发·钩] 修饰键按下 scan=0x{scan:02X} ext={ext}")
+                        self._enqueue_log_once(
+                            f"[转发·钩] 修饰键按下 scan=0x{scan:02X} ext={ext}")
                 elif key in self._mods:
                     self._mods.discard(key)
                     self._dirty.set()
-                    self._log_once(f"[转发·钩] 修饰键抬起 scan=0x{scan:02X} ext={ext}")
+                    self._enqueue_log_once(
+                        f"[转发·钩] 修饰键抬起 scan=0x{scan:02X} ext={ext}")
                 return
             if down:
                 usage = resolve_hid(key[0], key[1], int(vk))
@@ -732,14 +771,17 @@ class ManualForwarder:
                         return
                     self._keys[key] = usage
                     self._dirty.set()
-                    self._log_once(f"[转发·钩] 键按下 vk=0x{vk:02X} scan=0x{scan:02X} "
-                              f"ext={ext} hid=0x{usage:02X}")
+                    self._enqueue_log_once(
+                        f"[转发·钩] 键按下 vk=0x{vk:02X} scan=0x{scan:02X} "
+                        f"ext={ext} hid=0x{usage:02X}")
                 else:
-                    self._log_once(f"[转发·钩] 键按下 vk=0x{vk:02X} scan=0x{scan:02X} "
-                              f"ext={ext} → 未映射，跳过")
+                    self._enqueue_log_once(
+                        f"[转发·钩] 键按下 vk=0x{vk:02X} scan=0x{scan:02X} "
+                        f"ext={ext} → 未映射，跳过")
             elif self._keys.pop(key, None) is not None:
                 self._dirty.set()
-                self._log_once(f"[转发·钩] 键抬起 vk=0x{vk:02X} scan=0x{scan:02X} ext={ext}")
+                self._enqueue_log_once(
+                    f"[转发·钩] 键抬起 vk=0x{vk:02X} scan=0x{scan:02X} ext={ext}")
 
     def _on_mouse(self, msg: int, data: int) -> None:
         if msg == WM_MOUSEMOVE:
@@ -781,7 +823,7 @@ class ManualForwarder:
                 self._btn |= bit
                 self._btn_down_at[bit] = now
                 self._btn_hold.pop(bit, None)
-                self._log_once(
+                self._enqueue_log_once(
                     f"[转发·钩] {name}按下  btn=0x{self._btn:02X}  "
                     f"down_at={now:.3f}",
                     key=("btn_down", bit, self._btn))
@@ -792,13 +834,13 @@ class ManualForwarder:
                 if due > now:
                     # 短按：先保持到最短按压时间，再随整帧释放
                     self._btn_hold[bit] = due
-                    self._log_once(
+                    self._enqueue_log_once(
                         f"[转发·钩] {name}抬起  保持{hold_ms:.0f}ms  "
                         f"btn=0x{self._btn:02X}(hold中)",
                         key=("btn_up_hold", bit, self._btn))
                 else:
                     self._btn &= ~bit
-                    self._log_once(
+                    self._enqueue_log_once(
                         f"[转发·钩] {name}抬起  长按直接释放  "
                         f"btn=0x{self._btn:02X}",
                         key=("btn_up", bit, self._btn))

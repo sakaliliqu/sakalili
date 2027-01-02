@@ -333,7 +333,7 @@ def _selftest():
     # 8. 跑跳抓绳失败必须调用原地抓兜底。
     mc, drv, _ = new_mc(lambda: (0.0, 100.0))
     called = []
-    mc.static_rope_grab = lambda *args: called.append(True) or True
+    mc.static_rope_grab = lambda *args, **kwargs: called.append(True) or True
     expect(mc.jump_grab(edge, from_bounds=(-20, 50)) and called,
            "跳抓失败未转原地抓兜底")
 
@@ -1304,7 +1304,7 @@ def _patrol_selftest():
     fsm.note_combat_end()
     expect(fsm.tick(observation(1)) == PatrolPhase.VERIFY and not fsm.failures,
            "combat pause：接管结束当拍不应立刻判 VERIFY 失败（计时应被暂停）")
-    clock.sleep(0.35)
+    clock.sleep(0.35 + VERIFY_LANDING_EXTEND_S)
     expect(fsm.tick(observation(1)) == PatrolPhase.OBSERVE and not fsm.failures
            and not fsm.node_failures and not fsm.dynamic_nodes,
            "combat exempt：rope_seen + 接管干扰回原台应不计失败、不移出平台")

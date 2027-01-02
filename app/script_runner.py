@@ -374,7 +374,7 @@ class ScriptRunner:
         self._release_active = 0
         self._release_idle = threading.Event()
         self._release_idle.set()
-        # Moonlight 后台模式下，子进程把“当前按住的键”写到这里；
+        # 窗口后台模式下，子进程把“当前按住的键”写到这里；
         # 停止/急停时父进程按它补 key-up，不依赖子进程是否还活着。
         self._held_file = ""
         self.on_finished = None  # callable(path, ok, message)
@@ -492,7 +492,7 @@ class ScriptRunner:
                 self._release_async(None)
                 return True
             self._release_stuck_input()
-            self._release_moonlight_held()
+            self._release_background_held()
             return True
         # H1: 无论点「停止」按钮还是 F12，先通过 stdin 管道立即通知子进程置 stop_event 并释放键鼠
         self._send_control_cmd(proc, "STOP")
@@ -511,7 +511,7 @@ class ScriptRunner:
             pass
         # 进程可能在被杀前刚好按下新键，进程结束后再补一次
         self._release_stuck_input()
-        self._release_moonlight_held()
+        self._release_background_held()
         with self._lock:
             if self._proc is proc:
                 self._proc = None
@@ -572,7 +572,7 @@ class ScriptRunner:
         except Exception:
             pass
         try:
-            self._release_moonlight_held()
+            self._release_background_held()
         except Exception:
             pass
 
@@ -624,11 +624,10 @@ class ScriptRunner:
         except (Exception, PhysicalOutputLost):
             pass
 
-    def _release_moonlight_held(self) -> None:
-        """按子进程发布的按下集合，用对应后台通道补发 key/mouse-up。
+    def _release_background_held(self) -> None:
+        """按子进程发布的按下集合，用窗口后台 PostMessage 通道补发 key/mouse-up。
 
-        子进程可能已被强杀，所以这里不依赖它的任何配合。旧文件没有 backend
-        字段时按 Moonlight 处理；窗口后台文件带目标 hwnd/title。
+        子进程可能已被强杀，所以这里不依赖它的任何配合；窗口后台文件带目标 hwnd/title。
         """
         path = self._held_file
         if not path:
@@ -643,18 +642,15 @@ class ScriptRunner:
         if not keys and not buttons:
             self._remove_held_file()
             return
-        kind = str(data.get("backend") or "moonlight").strip().lower()
-        if kind == "background":
-            from .background_input import BackgroundInputBackend
+        kind = str(data.get("backend") or "").strip().lower()
+        if kind != "background":
+            self._remove_held_file()
+            return
+        from .background_input import BackgroundInputBackend
 
-            backend = BackgroundInputBackend(
-                hwnd=int(data.get("hwnd") or 0),
-                title=str(data.get("title") or ""), held_file="")
-        else:
-            from .moonlight_input import MoonlightKeyboardBackend
-
-            backend = MoonlightKeyboardBackend(held_file="")
-            kind = "moonlight"
+        backend = BackgroundInputBackend(
+            hwnd=int(data.get("hwnd") or 0),
+            title=str(data.get("title") or ""), held_file="")
         released = []
         expected = len(keys) + len(buttons)
         try:
@@ -714,7 +710,7 @@ class ScriptRunner:
 
         # 进程已结束：按最终发布的按下集合再补一次，覆盖“终止瞬间刚按下”的键
         try:
-            self._release_moonlight_held()
+            self._release_background_held()
         except Exception:
             pass
         self._remove_held_file()

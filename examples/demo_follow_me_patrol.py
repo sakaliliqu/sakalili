@@ -2016,44 +2016,80 @@ def _fullmap_selected_blacklist(mm):
     return pids, lids
 
 
-def _fullmap_visual_on_rope(state, mm, *, max_age_s: float = 0.35,
-                            rope_x_tol: float = 48.0):
-    """视觉优先爬绳判定（基于 realme_facing_model）：
+def _fullmap_visual_on_rope_sample(state, mm, *, max_age_s: float = 0.35,
+                                   rope_x_tol: float = 48.0,
+                                   rope_y_pad: float = 48.0):
+    """视觉优先爬绳采样，返回 (verdict, ts, seq)：
 
-    - 新鲜（<=max_age_s）且为 left/right → 明确不在绳上（False），消除绳口假挂绳；
-    - 新鲜且为 middle → 结合宽松绳轴几何（±rope_x_tol）确认在绳上（True），防平地误判；
-    - 过期或缺失（漏检/遮挡）→ 返回 None，由调用方退回小地图几何兜底。
+    - 新鲜（<=max_age_s）且为 left/right → (False, ts, seq)，消除绳口假挂绳；
+    - 新鲜且为 middle → 必须同时命中某根梯绳的 X 容差（±rope_x_tol）与
+      Y 高度区间（[min(y1,y2)-rope_y_pad, max(y1,y2)+rope_y_pad]，按脚底 y+45），
+      防止多层地图远层平地误判；无位置/无梯绳时返回 (None, ts, seq) 退回几何兜底；
+    - 过期或缺失（漏检/遮挡）→ 返回 (None, None, None)。
     """
     if not isinstance(state, dict):
-        return None
-    facing = state.get("realme_facing_model")
-    ts = state.get("realme_facing_model_at")
+        return (None, None, None)
+    import time as _time
+    sample = state.get("realme_facing_model_sample")
+    if isinstance(sample, tuple) and len(sample) >= 2:
+        facing = sample[0]
+        ts = sample[1]
+        seq = sample[2] if len(sample) >= 3 else None
+    else:
+        facing = state.get("realme_facing_model")
+        ts = state.get("realme_facing_model_at")
+        seq = None
     if not facing or ts is None:
-        return None
+        return (None, None, None)
     try:
-        age = time.monotonic() - float(ts)
+        ts_f = float(ts)
+        age = _time.monotonic() - ts_f
     except (TypeError, ValueError):
-        return None
-    if age > float(max_age_s):
-        return None
+        return (None, None, None)
+    if age < -0.5 or age > float(max_age_s):
+        return (None, None, None)
     f = str(facing).strip().lower()
     if f in ("left", "right"):
-        return False
+        return (False, ts_f, seq)
     if f != "middle":
-        return None
+        return (None, ts_f, seq)
     loc = getattr(mm, "locator", None) or {}
     if loc.get("on_rope"):
-        return True
+        return (True, ts_f, seq)
     wp = loc.get("world_pos") or loc.get("snapped_pos")
     fsm = state.get("fullmap_fsm")
     ladders = getattr(getattr(fsm, "graph", None), "ladders", None) if fsm is not None else None
-    if wp and len(wp) >= 1 and ladders:
+    if not (wp and len(wp) >= 2 and ladders):
+        return (None, ts_f, seq)
+    try:
+        wx = float(wp[0])
+        foot_y = float(wp[1]) + 45.0
+    except (TypeError, ValueError):
+        return (None, ts_f, seq)
+    ladder_items = tuple(ladders.values()) if isinstance(ladders, dict) else tuple(ladders)
+    matched = False
+    for ld in ladder_items:
         try:
-            wx = float(wp[0])
-            return any(abs(wx - float(ld.x)) <= float(rope_x_tol) for ld in ladders)
+            lx = float(ld.x)
+            y1 = float(ld.y1)
+            y2 = float(ld.y2)
         except (TypeError, ValueError, AttributeError):
-            return True
-    return True
+            continue
+        ylo, yhi = (y1, y2) if y1 <= y2 else (y2, y1)
+        if (abs(wx - lx) <= float(rope_x_tol)
+                and (ylo - float(rope_y_pad)) <= foot_y <= (yhi + float(rope_y_pad))):
+            matched = True
+            break
+    return (matched, ts_f, seq)
+
+
+def _fullmap_visual_on_rope(state, mm, *, max_age_s: float = 0.35,
+                            rope_x_tol: float = 48.0,
+                            rope_y_pad: float = 48.0):
+    """视觉优先爬绳判定（基于 realme_facing_model + 绳轴 X/Y 范围校验）。"""
+    return _fullmap_visual_on_rope_sample(
+        state, mm, max_age_s=max_age_s,
+        rope_x_tol=rope_x_tol, rope_y_pad=rope_y_pad)[0]
 
 
 def _fullmap_on_rope_now(state, mm) -> bool:
@@ -2148,13 +2184,6 @@ def _fullmap_get_motion(mm, state=None):
                     return bool(_vis)
             ls = getattr(snap, "locator", None) or {}
             return bool(ls.get("on_rope"))
-
-        def _visual_climbing():
-            snap = _minimap_snapshot()
-            _st = getattr(_FULLMAP_MOTION, "_host_state", None)
-            if _st is None:
-                return None
-            return _fullmap_visual_on_rope(_st, snap)
 
         def _platform_id():
             snap = _minimap_snapshot()
@@ -2296,15 +2325,17 @@ def _fullmap_get_motion(mm, state=None):
             get_world_scale=_fine_scale, walk_sampler=_walk_sample)
     if state is not None:
         _FULLMAP_MOTION._host_state = state
-        if getattr(_FULLMAP_MOTION, "get_visual_climbing", None) is None:
-            _FULLMAP_MOTION.get_visual_climbing = (
-                lambda: _fullmap_visual_on_rope(state, _minimap_snapshot()))
+        _FULLMAP_MOTION.get_visual_climbing = (
+            lambda: _fullmap_visual_on_rope_sample(
+                getattr(_FULLMAP_MOTION, "_host_state", None),
+                _minimap_snapshot()))
         # 跳抓/跳参专项测试期间禁用「攻击优先中断」，否则走位/跳抓会被主视口怪打断。
         _jump_only = (bool(CONFIG.get("fullmap_jump_test", False))
                       or bool(CONFIG.get("fullmap_jump_param_test", False)))
         _FULLMAP_MOTION.priority_interrupt_checker = (
             (lambda: False) if _jump_only
-            else (lambda: _fullmap_priority_interrupt(state)))
+            else (lambda: _fullmap_priority_interrupt(
+                getattr(_FULLMAP_MOTION, "_host_state", state))))
     return _FULLMAP_MOTION
 
 
@@ -2972,6 +3003,10 @@ def _patrol_tick(state, snap, mm, settings) -> None:
     # P3 特殊接管 + P8 三层护栏：先形成决策，再决定攻击、聚怪或交还拓扑巡路。
     if bool(CONFIG.get("fullmap_autopilot", False)) and not _walking:
         _combat_takeover = False
+        # 无论是否开启巡路战斗，每帧均先刷新 realme 模型姿态，确保视觉优先爬绳
+        # 与快速吸附通道在纯巡路/无战斗模式下依然有效且时间新鲜。
+        if snap is not None:
+            _update_realme_facing_model(state, snap)
         # 2026-12-21 用户口径：在绳子上或跳抓/抓绳关键期不需要攻击——
         # 绳上与跳抓期间不接管战斗；正在战斗接管中则立刻松攻击键并交还巡路。
         _rope_now = _fullmap_on_rope_now(state, mm)

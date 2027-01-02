@@ -403,6 +403,8 @@ class SerialHidBackend:
         with self._lock:
             self._ensure_ok()
             ser = self._ser
+            if ser is None:
+                raise SerialHidError("串口重连中，暂不可发送原始指令")
         self._write(ser, line + "\n")
 
     def _try_reconnect(self, exc: Exception) -> bool:
@@ -452,24 +454,46 @@ class SerialHidBackend:
                         pass
                     break
                 with self._lock:
-                    self._units.clear()
-                    self._buttons.clear()
-                    self._down_at.clear()
-                    self._release_at.clear()
-                    self._btn_down_at.clear()
-                    self._btn_release_at.clear()
-                    self._wheel = 0
-                    self._version += 1
-                    ver = self._version
-                    reset_line = self._frame_locked()
+                    if self._stop.is_set():
+                        close_now = new_ser
+                    else:
+                        close_now = None
+                        self._units.clear()
+                        self._buttons.clear()
+                        self._down_at.clear()
+                        self._release_at.clear()
+                        self._btn_down_at.clear()
+                        self._btn_release_at.clear()
+                        self._wheel = 0
+                        self._version += 1
+                        ver = self._version
+                        reset_line = self._frame_locked()
+                if close_now is not None:
+                    try:
+                        close_now.close()
+                    except Exception:
+                        pass
+                    break
                 self._write(new_ser, "\n" + reset_line)
                 with self._lock:
-                    self._ser = new_ser
-                    self._fault = None
-                    self._reconnecting = False
-                    self._written = max(self._written, ver)
-                    self._last_sent = time.monotonic()
-                    self._cv.notify_all()
+                    if self._stop.is_set():
+                        self._reconnecting = False
+                        self._cv.notify_all()
+                        aborted = new_ser
+                    else:
+                        aborted = None
+                        self._ser = new_ser
+                        self._fault = None
+                        self._reconnecting = False
+                        self._written = max(self._written, ver)
+                        self._last_sent = time.monotonic()
+                        self._cv.notify_all()
+                if aborted is not None:
+                    try:
+                        aborted.close()
+                    except Exception:
+                        pass
+                    return False
                 self._log(f"[串口] 自动重连 {self.port} 成功（第 {attempt} 次），已下发全松键零状态帧")
                 return True
             except Exception as re_exc:  # noqa: BLE001
@@ -484,6 +508,7 @@ class SerialHidBackend:
 
         with self._lock:
             self._reconnecting = False
+            self._cv.notify_all()
         return False
 
     def _fail(self, exc: Exception) -> None:
@@ -523,6 +548,12 @@ class SerialHidBackend:
             return (self._ser is not None
                     and self._fault is None
                     and not self._reconnecting)
+
+    @property
+    def is_reconnecting(self) -> bool:
+        """当前是否正处于自动重连阶段（供空闲回收线程持锁检查）。"""
+        with self._lock:
+            return bool(self._reconnecting)
 
     @property
     def has_held_inputs(self) -> bool:
@@ -608,7 +639,7 @@ class SerialHidBackend:
             return
         with self._lock:
             self._ensure_ok()
-            self._wheel += d
+            self._wheel = max(-127, min(127, self._wheel + d))
             self._wake.set()
 
     # ------------------------------ 键盘 ------------------------------ #
@@ -723,12 +754,18 @@ class SerialHidBackend:
             self._release_at.clear()
             self._btn_down_at.clear()
             self._btn_release_at.clear()
+            self._wheel = 0
+            # 重连阶段 _ser 为空且重连成功会主动补发全零帧；直接清空本地影子并返回，
+            # 避免在 _cv 上白等 800ms 后超时抛错。
+            if self._ser is None and self._reconnecting:
+                return {"keys": keys + extra_tokens, "buttons": buttons}
             self._version += 1
             target = self._version
             self._wake.set()
 
             deadline = time.monotonic() + ZERO_FLUSH_TIMEOUT_S
-            while self._written < target and self._fault is None:
+            while (self._written < target and self._fault is None
+                   and not self._stop.is_set() and self._ser is not None):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
@@ -748,12 +785,15 @@ class SerialHidBackend:
             self._log(f"[串口] 补发零状态失败：{type(exc).__name__}: {exc}")
 
     def close(self) -> None:
-        self.release_all()
+        if self.link_ok:
+            self.release_all()
         self._stop.set()
         self._wake.set()
+        with self._lock:
+            self._cv.notify_all()
         thread = getattr(self, "_thread", None)
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=1.0)
+            thread.join(timeout=1.5)
         with self._lock:
             ser = self._ser
             self._ser = None

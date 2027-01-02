@@ -21,9 +21,9 @@ class MainWindowIOMixin:
         if ok:
             self.monitor.on_panic(lambda: self.bridge.panic.emit())
             self.monitor.on_start(lambda: self.bridge.start_script.emit())
-            # H7: 主进程同步把 F10 转发到子进程 stdin 控制管道（子进程 pynput 失效时仍可人工抢权，
-            # 子进程侧带 200ms 防抖避免与自身监听重复翻转）
-            self.monitor.on_pause(lambda: self.script_runner.toggle_pause())
+            # H7: 主进程异步发信号切出 WH_KEYBOARD_LL 钩子线程再写子进程 stdin 管道，
+            # 避免钩子内抢锁/阻塞超 300ms 被系统静默卸载（子进程侧带 200ms 防抖）
+            self.monitor.on_pause(lambda: self.bridge.toggle_pause.emit())
             self._log_script(
                 f"[监听] 全局热键已就绪：{self.monitor.start_key.upper()} 启动脚本、"
                 f"{self.monitor.pause_key.upper()} 人工抢权暂停、"
@@ -285,8 +285,6 @@ class MainWindowIOMixin:
             return "物理输出（串口 ESP32-S3）"
         if v == "background":
             return "窗口后台 PostMessage"
-        if v == "moonlight":
-            return "Moonlight 后台注入（SDL_PushEvent）"
         return "前台 SendInput"
 
     def _serial_port_value(self) -> str:

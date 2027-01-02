@@ -121,14 +121,6 @@ CONFIG = {
     # 改成 False 则只保留 jc，不攻击、不移动、不注入任何按键（原有实现保留）。
     "normal_enable": True,
 
-    # ---- 断线重连（仅本脚本运行且总开关启用时接管） ----
-    "reconnect_enabled": False,
-    "reconnect_login_mode": "auto",
-    "reconnect_account": "",
-    "reconnect_password_dpapi": "",
-    "reconnect_template_dir": "",
-    "reconnect_match_threshold": 0.78,
-
     # ---- 日志 ----
     # False = 精简日志：只保留「黄菱形 / realme」两条主线、jc 结果弹窗的命中/未命中、
     # 必要的异常与启动提示；移动、按键、录像、webhook 等诊断日志静默。

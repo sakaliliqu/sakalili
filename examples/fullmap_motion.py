@@ -1742,6 +1742,8 @@ class MotionController:
         lock_y = None
         lock_xmin = lock_xmax = None
         vis_mid_hits = 0
+        last_vis_key = None
+        use_mono_guard = (self._clock is time.monotonic)
         ref_y = (float(reference[1])
                  if (reference is not None and len(reference) >= 2) else None)
         land_last_y = None
@@ -1765,19 +1767,42 @@ class MotionController:
                 # raw x 波动 ≤12px」门槛：横飞擦窗 674→690→693（波动 19）会打断重计，
                 # 29c 假阳性不复发（离线模拟：40001 假阳性 NO、真吸附 0.54s ✓、40002 真吸附 0.85s ✓）。
                 x = float(pos[0])
-                # 视觉快速吸附通道：连续 2 次轮询确认 realme=middle 且在宽松绳轴内，直接确认吸附
+                # 视觉快速吸附通道：要求 2 个不同视觉帧（按 seq/ts 去重，且不得早于起跳时刻）
+                # 均确认 realme=middle 并在宽松绳轴内，杜绝单帧滞留被 30ms 轮询连读误判。
                 if self.get_visual_climbing is not None:
                     try:
-                        _vc = self.get_visual_climbing()
+                        _raw_vc = self.get_visual_climbing()
                     except Exception:
-                        _vc = None
+                        _raw_vc = None
+                    if isinstance(_raw_vc, tuple) and len(_raw_vc) >= 2:
+                        _vc = _raw_vc[0]
+                        _vts = _raw_vc[1]
+                        _vseq = _raw_vc[2] if len(_raw_vc) >= 3 else None
+                    else:
+                        _vc = _raw_vc
+                        _vts = None
+                        _vseq = None
                     if _vc is True and abs(x - ladder_x) <= ROPE_ATTACH_X_TOL + 24.0:
-                        vis_mid_hits += 1
-                        if vis_mid_hits >= 2:
-                            self._mark_evidence("rope_seen")
-                            return True
+                        _stale_pre_jump = (
+                            use_mono_guard and _vts is not None
+                            and float(_vts) < t0 - 0.05)
+                        if not _stale_pre_jump:
+                            _vkey = (
+                                ("seq", int(_vseq)) if _vseq is not None
+                                else (("ts", round(float(_vts), 6))
+                                      if _vts is not None else None))
+                            if _vkey is None or _vkey != last_vis_key:
+                                last_vis_key = _vkey
+                                vis_mid_hits += 1
+                                if vis_mid_hits >= 2:
+                                    self._mark_evidence("rope_seen")
+                                    return True
                     else:
                         vis_mid_hits = 0
+                        if _vseq is not None:
+                            last_vis_key = ("seq", int(_vseq))
+                        elif _vts is not None:
+                            last_vis_key = ("ts", round(float(_vts), 6))
                 if abs(x - ladder_x) <= ROPE_ATTACH_X_TOL + 12.0:
                     y = float(pos[1])
                     if lock_since is None:

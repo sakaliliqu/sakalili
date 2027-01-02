@@ -52,7 +52,6 @@ from .capture import ScreenCapturer
 from .camera_capture import CameraCapturer
 from .detector import DetectorUnavailable, YoloDetector, default_model_candidates, summarize
 from .display import DisplayWidget, class_color
-from .dpapi import protect_password
 from .input_api import InputCore, PhysicalOutputLost, cursor_pos, get_monitor, virtual_screen_rect
 from .serial_input import available_ports as serial_available_ports
 from .serial_input import pick_port as pick_serial_port
@@ -784,6 +783,7 @@ class DetectWorker(QObject):
 class _Bridge(QObject):
     panic = Signal()
     start_script = Signal()
+    toggle_pause = Signal()
     script_done = Signal(str, bool, str)
     log = Signal(str)
     # 手动转发故障（串口断开等）：工作线程只发信号，界面线程负责停转发

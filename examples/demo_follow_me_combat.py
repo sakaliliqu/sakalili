@@ -625,10 +625,13 @@ def _update_realme_facing_model(state, snap):
             return
         best = max(dets, key=lambda d: float(getattr(d, "conf", 0.0)))
         facing = _realme_facing_from_name(getattr(best, "name", ""))
+        _snap_seq = getattr(snap, "seq", None)
         if facing in ("left", "right", "middle"):
+            _fm_ts = time.monotonic()
             state["realme_facing_model"] = facing
-            state["realme_facing_model_at"] = time.monotonic()
-        _update_facing_arbiter(state, dets, getattr(snap, "seq", None))
+            state["realme_facing_model_at"] = _fm_ts
+            state["realme_facing_model_sample"] = (facing, _fm_ts, _snap_seq)
+        _update_facing_arbiter(state, dets, _snap_seq)
     except Exception:
         pass
 

@@ -26,7 +26,6 @@ from ctypes import wintypes
 
 from .background_input import BackgroundInputBackend, BackgroundInputError
 from .coords import screen_point_to_abs
-from .moonlight_input import MoonlightError, MoonlightKeyboardBackend
 from .serial_input import (SerialHidBackend, SerialHidError, pick_port)
 
 
@@ -291,17 +290,16 @@ class PhysicalOutputLost(BaseException):
 class InputCore:
     """线程安全的真实输入注入器，并记录"未释放"的键与按钮。
 
-    键盘/鼠标有四个后端：
+    键盘/鼠标有三个后端：
     - ``serial``：物理输出，串口 ASCII 指令发给 ESP32-S3（默认，115200 8N1）；
     - ``foreground``：Win32 SendInput，把按键发给当前前台窗口；
-    - ``background``：Win32 PostMessage，直接投递到指定窗口；
-    - ``moonlight``：把 SDL 键盘事件投进 Moonlight 进程，失焦也能送到远端。
+    - ``background``：Win32 PostMessage，直接投递到指定窗口。
 
     ``serial`` 首次发送时才打开串口；``allow_local_fallback=False``（默认）时，
     串口不可用直接抛 ``PhysicalOutputLost``，绝不静默回退本机 ``SendInput``。
     """
 
-    BACKENDS = ("serial", "foreground", "background", "moonlight")
+    BACKENDS = ("serial", "foreground", "background")
 
     def __init__(self, backend: str = "foreground", log_fn=None,
                  serial_port: str | None = None, background_hwnd: int = 0,
@@ -317,8 +315,6 @@ class InputCore:
         self._allow_local_fallback = (
             bool(allow_local_fallback) if allow_local_fallback is not None else False
         )
-        self._ml_disabled_reason = ""
-        self._ml: MoonlightKeyboardBackend | None = None
         self._background: BackgroundInputBackend | None = None
         self._background_hwnd = int(background_hwnd or 0)
         self._background_title = str(background_title or "").strip()
@@ -328,12 +324,10 @@ class InputCore:
         self._serial_port = str(serial_port or "").strip()
         self._serial_disabled_reason = ""
         self._serial_suspended = False
-        self._ml_suspended = False
         # 手动键盘鼠标转发：整帧接管物理串口影子状态，与增量 API 互斥
         self._manual_forward = False
         self._serial_h_warned = False
         self._type_text_warned = False
-        self._move_to_warned = False
         # 串口空闲自动释放：最后一次成功发送的时间 + 收发互斥锁 + 看门狗停止信号
         self._serial_last_used = 0.0
         self._serial_io_lock = threading.RLock()
@@ -371,20 +365,15 @@ class InputCore:
             target = self._background_title or (
                 f"0x{self._background_hwnd:X}" if self._background_hwnd else "未选择")
             return f"窗口后台 PostMessage（{target}）"
-        if self._backend == "moonlight" and not self._ml_disabled_reason:
-            return "Moonlight 后台注入（SDL_PushEvent）"
-        if self._backend == "moonlight":
-            return "前台 SendInput（Moonlight 不可用，已回退）"
         return "前台 SendInput"
 
     @property
     def backend(self) -> str:
-        """请求的后端名（serial / foreground / background / moonlight）。"""
+        """请求的后端名（serial / foreground / background）。"""
         return self._backend
 
     def backend_info(self) -> dict:
-        reason = (self._ml_disabled_reason or self._background_disabled_reason
-                  or self._serial_disabled_reason)
+        reason = self._background_disabled_reason or self._serial_disabled_reason
         if self._backend == "serial" and self._serial_disabled_reason and not self._allow_local_fallback:
             active = "disabled"
         else:
@@ -409,7 +398,7 @@ class InputCore:
             name = "foreground"
         port = str(serial_port if serial_port is not None
                    else self._serial_port).strip()
-        if (name == self._backend and not self._ml_disabled_reason
+        if (name == self._backend
                 and not self._background_disabled_reason
                 and not self._serial_disabled_reason
                 and (name != "serial" or port == self._serial_port)):
@@ -419,14 +408,6 @@ class InputCore:
                 self._background.release_all()
             except Exception:
                 pass
-        if self._backend == "moonlight":
-            self._release_moonlight()
-            if self._ml is not None:
-                try:
-                    self._ml.close()
-                except Exception:
-                    pass
-                self._ml = None
         with self._serial_io_lock:
             if self._serial is not None:
                 try:
@@ -440,7 +421,6 @@ class InputCore:
                 self._serial = None
         self._backend = name
         self._serial_port = port
-        self._ml_disabled_reason = ""
         self._background_disabled_reason = ""
         self._serial_disabled_reason = ""
         if log:
@@ -450,15 +430,6 @@ class InputCore:
                     "首次发送时连接）")
             else:
                 self._log(f"[输入] 已切换输入后端：{self.backend_label()}")
-
-    def _ml_active(self) -> bool:
-        return (self._backend == "moonlight" and not self._ml_disabled_reason
-                and not self._ml_suspended)
-
-    def _ml_backend(self) -> MoonlightKeyboardBackend:
-        if self._ml is None:
-            self._ml = MoonlightKeyboardBackend(log_fn=self._log)
-        return self._ml
 
     def set_background_target(self, hwnd: int = 0, title: str = "") -> None:
         self._background_hwnd = int(hwnd or 0)
@@ -495,38 +466,26 @@ class InputCore:
         self._log(f"[输入] 窗口后台输入不可用：{self._background_disabled_reason} → "
                   "已回退前台 SendInput")
 
-    def _release_moonlight(self) -> None:
-        if self._ml is None:
-            return
-        try:
-            self._ml.release_all()
-        except Exception as exc:  # noqa: BLE001 - 兜底释放失败只记日志
-            self._log(f"[输入] Moonlight 补发抬起失败：{exc}")
-
     def _serial_active(self) -> bool:
         return (self._backend == "serial" and not self._serial_disabled_reason
                 and not self._serial_suspended)
 
     @contextmanager
     def local_input(self):
-        """临时绕过物理串口和 Moonlight，只走前台 SendInput。
+        """临时绕过物理串口与窗口后台，只走前台 SendInput。
 
-        UGP1 串口不可用时的回退路径用它，保证回退动作是前台绝对移动 + 点击，
-        不会又落到 Moonlight 后台注入。
+        UGP1 串口不可用时的回退路径用它，保证回退动作是前台绝对移动 + 点击。
         """
         with self._lock:
             prev_serial = self._serial_suspended
-            prev_ml = self._ml_suspended
             prev_background = self._background_suspended
             self._serial_suspended = True
-            self._ml_suspended = True
             self._background_suspended = True
         try:
             yield
         finally:
             with self._lock:
                 self._serial_suspended = prev_serial
-                self._ml_suspended = prev_ml
                 self._background_suspended = prev_background
 
     def physical_label(self) -> str:
@@ -764,10 +723,8 @@ class InputCore:
                 ser = self._serial
                 # H3: 底层串口仍有按住的键/鼠标按键或正在自动重连时绝不因空闲关闭串口
                 # （避免长按爬绳/持续攻击 >10s 被悄悄松开，或与 _try_reconnect 对撞关闭）
-                if (getattr(ser, "_reconnecting", False)
-                        or getattr(ser, "has_held_inputs", False)
-                        or bool(getattr(ser, "_units", None))
-                        or bool(getattr(ser, "_buttons", None))):
+                if (getattr(ser, "is_reconnecting", False)
+                        or getattr(ser, "has_held_inputs", False)):
                     self._serial_last_used = time.monotonic()
                     continue
                 idle = time.monotonic() - self._serial_last_used
@@ -829,16 +786,6 @@ class InputCore:
                 self._serial = None
         if self._background is not None:
             self._release_background()
-        if self._ml is not None:
-            try:
-                self._ml.release_all()
-            except Exception:
-                pass
-            try:
-                self._ml.close()
-            except Exception:
-                pass
-            self._ml = None
         # 仅当确实通过前台 SendInput 按下过键/鼠标键时补发抬起，不破坏 serial 后端防火墙
         if fg_buttons or fg_keys:
             release_inputs: list[INPUT] = []
@@ -855,22 +802,6 @@ class InputCore:
                     _user32.SendInput(n, arr, ctypes.sizeof(INPUT))
                 except Exception:
                     pass
-
-    def _degrade(self, exc: Exception) -> None:
-        """Moonlight 注入失败：清掉已按住键，永久回退前台 SendInput。"""
-        if self._ml_disabled_reason:
-            return
-        self._ml_disabled_reason = f"{type(exc).__name__}: {exc}"
-        self._release_moonlight()
-        if self._ml is not None:
-            try:
-                self._ml.close()      # 还原目标进程里的鼠标捕获补丁
-            except Exception:
-                pass
-            self._ml = None
-        self._log(
-            f"[输入] Moonlight 后台注入不可用：{self._ml_disabled_reason} → "
-            "已回退前台 SendInput（本次进程剩余键鼠走前台）")
 
     # ------------------------------ 底层发送 ------------------------------ #
     def _send(self, inputs: list[INPUT]) -> None:
@@ -918,11 +849,7 @@ class InputCore:
 
     # ------------------------------ 鼠标 --------------------------------- #
     def move_to(self, x: int, y: int) -> None:
-        """移动到虚拟桌面绝对坐标 (物理像素)。
-
-        Moonlight 后台通道只支持相对位移；绝对移动没有等价事件，
-        这里保持前台 SendInput，并在后台模式下首次调用时说明一次。
-        """
+        """移动到虚拟桌面绝对坐标 (物理像素)。"""
         if self._serial_active():
             vx, vy, vw, vh = virtual_screen_rect()
             vw = max(vw - 1, 1)
@@ -939,10 +866,6 @@ class InputCore:
                 return
             except Exception as exc:
                 self._degrade_background(exc)
-        if self._backend == "moonlight" and not self._move_to_warned:
-            self._move_to_warned = True
-            self._log("[输入] move_to 无后台通道，仍使用前台绝对移动；"
-                      "后台模式请用 move_by 相对位移")
         vx, vy, vw, vh = virtual_screen_rect()
         vw = max(vw - 1, 1)
         vh = max(vh - 1, 1)
@@ -1201,8 +1124,6 @@ class InputCore:
                         _env = math.sin(math.pi * t)
                         wx += (-e_dy / e_dist) * ou_off * _env
                         wy += (e_dx / e_dist) * ou_off * _env
-                if ou_on:
-                    self._ou_offset = ou_off
                     if callable(path_sink):
                         try:
                             path_sink(float(wx), float(wy))
@@ -1215,6 +1136,8 @@ class InputCore:
                             float(gap_ms[0]),
                             float(gap_ms[1]), lognorm) / 1000.0
                         time.sleep(max(0.0, gap))
+                if ou_on:
+                    self._ou_offset = ou_off
             # 两阶段修正段：1~3 次小步逼近真实目标（每次吃掉剩余误差的 40%~85%），
             # 段间停顿右偏对数正态 60~180ms，最后强制精确落点。
             if bool(ballistic) and (abs(x - e_x) > 1.5 or abs(y - e_y) > 1.5):
@@ -1299,12 +1222,6 @@ class InputCore:
                 return
             except Exception as exc:
                 self._degrade_background(exc)
-        if self._ml_active():
-            try:
-                self._ml_backend().move_by(int(dx), int(dy))
-                return
-            except Exception as exc:  # noqa: BLE001 - 统一回退前台
-                self._degrade(exc)
         self._send([self._mouse_input(MOUSEEVENTF_MOVE, int(dx), int(dy))])
 
     def mouse_down(self, button: str = "left") -> None:
@@ -1319,12 +1236,6 @@ class InputCore:
                 return
             except Exception as exc:
                 self._degrade_background(exc)
-        if self._ml_active():
-            try:
-                self._ml_backend().mouse_down(button)
-                return
-            except Exception as exc:  # noqa: BLE001
-                self._degrade(exc)
         down_flag, _, xdata = _BUTTONS[button]
         self._send([self._mouse_input(down_flag, data=xdata)])
         with self._lock:
@@ -1342,12 +1253,6 @@ class InputCore:
                 return
             except Exception as exc:
                 self._degrade_background(exc)
-        if self._ml_active():
-            try:
-                self._ml_backend().mouse_up(button)
-                return
-            except Exception as exc:  # noqa: BLE001
-                self._degrade(exc)
         _, up_flag, xdata = _BUTTONS[button]
         self._send([self._mouse_input(up_flag, data=xdata)])
         with self._lock:
@@ -1551,12 +1456,6 @@ class InputCore:
                 return
             except Exception as exc:
                 self._degrade_background(exc)
-        if self._ml_active():
-            try:
-                self._ml_backend().wheel(float(clicks), bool(horizontal))
-                return
-            except Exception as exc:  # noqa: BLE001
-                self._degrade(exc)
         flag = MOUSEEVENTF_HWHEEL if horizontal else MOUSEEVENTF_WHEEL
         self._send([self._mouse_input(flag, data=data)])
 
@@ -1567,8 +1466,8 @@ class InputCore:
             # 测谎结束按 ESC 时记录实际下发路径，便于排查「像是没按」的问题
             if serial_ok:
                 path = f"物理串口 {self._serial_port or '(自动)'}"
-            elif self._ml_active():
-                path = "Moonlight 后台注入"
+            elif self._background_active():
+                path = "窗口后台 PostMessage"
             else:
                 path = "前台 SendInput（本机，不是远端游戏）"
             self._log(f"[输入] ESC 下发路径={path}")
@@ -1581,12 +1480,6 @@ class InputCore:
                 return
             except Exception as exc:
                 self._degrade_background(exc)
-        if self._ml_active():
-            try:
-                self._ml_backend().key_down(key)
-                return
-            except Exception as exc:  # noqa: BLE001 - 统一回退前台
-                self._degrade(exc)
         self._send([self._key_input(vk, up=False)])
         with self._lock:
             self._held_keys[vk] = self._held_keys.get(vk, 0) + 1
@@ -1601,12 +1494,6 @@ class InputCore:
                 return
             except Exception as exc:
                 self._degrade_background(exc)
-        if self._ml_active():
-            try:
-                self._ml_backend().key_up(key)
-                return
-            except Exception as exc:  # noqa: BLE001 - 统一回退前台
-                self._degrade(exc)
         self._send([self._key_input(vk, up=True)])
         with self._lock:
             self._held_keys.pop(vk, None)
@@ -1654,7 +1541,7 @@ class InputCore:
             for idx, k in enumerate(reversed(pressed)):
                 try:
                     self.key_up(k)
-                except Exception:
+                except (Exception, PhysicalOutputLost):
                     pass
                 if human and idx < len(pressed) - 1:
                     time.sleep(_rand_lognorm(0.025, 0.35, 0.012, 0.055))
@@ -1663,7 +1550,7 @@ class InputCore:
         """以 Unicode 方式输入任意文本 (支持中文/emoji，不受键盘布局影响)。
 
         物理输出（串口）只支持可打印 ASCII，非 ASCII 字符会跳过并提示一次。
-        窗口后台用 WM_CHAR；Moonlight 后台通道没有 Unicode 注入路径，仍走前台。
+        窗口后台用 WM_CHAR。
         """
         if self._background_active():
             try:
@@ -1713,9 +1600,6 @@ class InputCore:
                 raise
             except Exception as exc:  # noqa: BLE001 - 依 allow_local_fallback 决定抛异常或回退
                 self._degrade_serial(exc)
-        if self._backend == "moonlight" and not self._type_text_warned:
-            self._type_text_warned = True
-            self._log("[输入] type_text 无后台通道，仍使用前台 Unicode 注入")
         for ch in str(text):
             if ch == "\n":
                 self.tap("enter")
@@ -1740,22 +1624,22 @@ class InputCore:
         ctrl_down = False
         a_down = False
         try:
-            ctrl_down = True
             self.key_down("ctrl")
+            ctrl_down = True
             time.sleep(_rand_lognorm(0.025, 0.35, 0.012, 0.060))
-            a_down = True
             self.key_down("a")
+            a_down = True
             time.sleep(_rand_lognorm(0.055, 0.4, 0.030, 0.120))
         finally:
             if a_down:
                 try:
                     self.key_up("a")
-                except Exception:
+                except (Exception, PhysicalOutputLost):
                     pass
             if ctrl_down:
                 try:
                     self.key_up("ctrl")
-                except Exception:
+                except (Exception, PhysicalOutputLost):
                     pass
         time.sleep(_rand_lognorm(0.045, 0.35, 0.020, 0.100))
         for ch in str(text):
@@ -1779,10 +1663,8 @@ class InputCore:
                 ser.release_all()
             except Exception:
                 pass
-        # 两个后台后端各自保存按下集合；释放失败只记日志，继续清其它通道。
+        # 窗口后台保存按下集合；释放失败只记日志，继续清其它通道。
         self._release_background()
-        if self._ml is not None:
-            self._release_moonlight()
         with self._lock:
             keys = list(self._held_keys.keys())
             buttons = list(self._held_buttons.keys())
@@ -1802,7 +1684,7 @@ class InputCore:
                 pass
 
     def force_release_all(self, extra_keys=()) -> dict | None:
-        """停止/急停：补发完整释放（串口 + Moonlight + 系统真实按下的键）。
+        """停止/急停：补发完整释放（串口 + 窗口后台 + 系统真实按下的键）。
 
         串口段不依赖本进程是否记录过按键：脚本可能被强杀，来不及发 KU。
         会按需打开串口，按固定键表 + extra_keys 补 KU/U；返回补发清单。
@@ -1848,8 +1730,6 @@ class InputCore:
                 time.sleep(delay)
                 delay = min(0.8, delay * 1.3)
         self._release_background()
-        if self._ml is not None:
-            self._release_moonlight()
         # H5: 仅在实际生效后端为 foreground 时才扫本机 GetAsyncKeyState 并补发 SendInput，
         # 双机串口部署下不再往控制机发合成按键（也不会把用户正按着的 F12/修饰键强行抬起）。
         active_backend = self.backend_info().get("active", self._backend)

@@ -1271,15 +1271,19 @@ class Ugp1Bridge(QObject):
             if ok and action == "CLICK":
                 # 主程序转发经串口发往远端：点击也强制走物理串口（不受输入后端影响）
                 self.core.physical_click_human("left", lognorm=True)
-        except Exception as exc:  # noqa: BLE001 - 串口异常只记日志，不打断接收
+        except (Exception, BaseException) as exc:  # noqa: BLE001 - 串口异常（含 PhysicalOutputLost）只记日志，不打断接收
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            ok = False
             now = time.monotonic()
             if now - self._forward_err_at >= 5.0:
                 self._forward_err_at = now
                 self.log.emit(
                     f"[转发] 主程序串口发送失败：{type(exc).__name__}: {exc}")
-        with self._lock:
-            self._remote_pos = (int(point[0]), int(point[1]))
-            self._remote_pos_ts = time.time()
+        if ok:
+            with self._lock:
+                self._remote_pos = (int(point[0]), int(point[1]))
+                self._remote_pos_ts = time.time()
         self._traj_append(data, {
             "backend": "main-serial", "model_from": None, "delta": None,
             "send": {"abs": [nx, ny], "screen_point": [int(point[0]), int(point[1])]},
